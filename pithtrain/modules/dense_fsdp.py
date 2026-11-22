@@ -45,6 +45,9 @@ class DenseFSDPCfg(SlottedDefault):
     keep_last_groups: int = 0
     """Keep this many final decoder buckets materialized until backward."""
 
+    keep_gathered_across_microbatches: bool = False
+    """Keep the selected final buckets unsharded through intermediate backward passes."""
+
     skip_embedding_backward_gather: bool = False
     """Skip gathering the embedding weight in backward when it is its own bucket."""
 
@@ -53,8 +56,17 @@ class DenseFSDPCfg(SlottedDefault):
 
     reduce_dtype: Literal["fp32", "bf16"] = "fp32"
 
+    bf16_sharded_gradients: bool = False
+    """Accumulate reduced shards in BF16 and upcast once before AdamW."""
+
     reduce_at_step_end: bool = False
     """Accumulate unsharded gradients across microbatches and reduce them in the last backward."""
+
+    overlap_microbatch_reductions: bool = False
+    """Wait for pending reduce-scatters only on the optimizer step's final backward."""
+
+    prefetch_data_during_optimizer: bool = False
+    """Prepare the next batch while the current optimizer kernels run."""
 
     reduce_scatter_buffers: int = 1
     """Maximum number of in-flight reduce-scatter staging buffers."""
@@ -62,9 +74,16 @@ class DenseFSDPCfg(SlottedDefault):
     separate_reduce_scatter: bool = False
     """Use a dedicated communicator for reduce-scatter to allow backward all-gather overlap."""
 
-    activation_checkpoint: Literal["none", "selective", "full"] = "none"
+    collective_buffers: Literal["default", "process-group", "symmetric"] = "default"
+    """Select the allocator for all-gather and reduce-scatter staging buffers."""
+
+    activation_checkpoint: Literal["none", "selective", "full", "offload"] = "none"
 
     compile_blocks: bool = False
+
+    compile_mode: Literal[
+        "default", "max-autotune-no-cudagraphs", "max-autotune", "reduce-overhead"
+    ] = "default"
 
 
 def checkpoint_policy(ctx, op, *args, **kwargs):
@@ -80,6 +99,33 @@ def checkpoint_policy(ctx, op, *args, **kwargs):
 
 def selective_checkpoint_contexts():
     return create_selective_checkpoint_contexts(checkpoint_policy)
+
+
+def offload_saved_activations(layer, forward):
+    """Keep parameter storages on device and stage large saved activations in pinned memory."""
+
+    def call(*args, **kwargs):
+        parameter_storages = {p.untyped_storage().data_ptr() for p in layer.parameters()}
+
+        def pack(tensor):
+            if (
+                not tensor.is_cuda
+                or tensor.numel() * tensor.element_size() < 1024**2
+                or tensor.untyped_storage().data_ptr() in parameter_storages
+            ):
+                return tensor.detach(), None
+            host = torch.empty_like(tensor, device="cpu", pin_memory=True)
+            host.copy_(tensor.detach(), non_blocking=True)
+            return host, tensor.device
+
+        def unpack(saved):
+            tensor, device = saved
+            return tensor if device is None else tensor.to(device, non_blocking=True)
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            return forward(*args, **kwargs)
+
+    return call
 
 
 def log_bucket_sizes(
@@ -109,6 +155,8 @@ def shard_dense_model(model: Qwen35TextModel, mesh: DeviceMesh, cfg: DenseFSDPCf
         raise ValueError("dense_fsdp.blocks_per_group must be positive")
     if cfg.keep_last_groups < 0:
         raise ValueError("dense_fsdp.keep_last_groups must be nonnegative")
+    if cfg.keep_gathered_across_microbatches and not cfg.keep_last_groups:
+        raise ValueError("Keeping buckets across microbatches requires keep_last_groups > 0")
     if cfg.edge_sharding not in ("separate", "root"):
         raise ValueError("dense_fsdp.edge_sharding must be separate or root")
     if cfg.edge_sharding == "root" and cfg.skip_embedding_backward_gather:
@@ -117,17 +165,35 @@ def shard_dense_model(model: Qwen35TextModel, mesh: DeviceMesh, cfg: DenseFSDPCf
         raise ValueError("dense_fsdp.prefetch must be nonnegative")
     if cfg.reduce_dtype not in ("fp32", "bf16"):
         raise ValueError("dense_fsdp.reduce_dtype must be fp32 or bf16")
-    if cfg.activation_checkpoint not in ("none", "selective", "full"):
-        raise ValueError("dense_fsdp.activation_checkpoint must be none, selective or full")
+    if cfg.bf16_sharded_gradients and cfg.reduce_dtype != "bf16":
+        raise ValueError("BF16 sharded gradients require BF16 reduction")
+    if cfg.activation_checkpoint not in ("none", "selective", "full", "offload"):
+        raise ValueError(
+            "dense_fsdp.activation_checkpoint must be none, selective, full or offload"
+        )
+
+    if cfg.collective_buffers not in ("default", "process-group", "symmetric"):
+        raise ValueError(
+            "dense_fsdp.collective_buffers must be default, process-group or symmetric"
+        )
+    if cfg.collective_buffers == "symmetric" and cfg.reduce_scatter_buffers != 1:
+        raise ValueError("Symmetric reduce-scatter requires one input buffer")
 
     reduce_dtype = torch.float32 if cfg.reduce_dtype == "fp32" else torch.bfloat16
+    if cfg.bf16_sharded_gradients:
+        for param in model.parameters():
+            param.grad_dtype = torch.bfloat16
     mp = MixedPrecisionPolicy(
         param_dtype=training.PARAM_DTYPE,
         reduce_dtype=reduce_dtype,
         cast_forward_inputs=False,
     )
+    if cfg.compile_blocks:
+        from torch._inductor import list_mode_options
+
+        compile_options = list_mode_options(cfg.compile_mode) | stage_compile_options()
     for layer in model.layers:
-        if cfg.activation_checkpoint != "none":
+        if cfg.activation_checkpoint in ("selective", "full"):
             ctx = (
                 {"context_fn": selective_checkpoint_contexts}
                 if cfg.activation_checkpoint == "selective"
@@ -141,8 +207,10 @@ def shard_dense_model(model: Qwen35TextModel, mesh: DeviceMesh, cfg: DenseFSDPCf
                 layer.forward,
                 fullgraph=True,
                 dynamic=False,
-                options=stage_compile_options() or None,
+                options=compile_options or None,
             )
+        if cfg.activation_checkpoint == "offload":
+            layer.forward = offload_saved_activations(layer, layer.forward)
 
     decoder_groups = [
         list(group)
@@ -175,6 +243,10 @@ def shard_dense_model(model: Qwen35TextModel, mesh: DeviceMesh, cfg: DenseFSDPCf
             reshard_after_forward=reshard,
             mp_policy=mp,
         )
+    if cfg.keep_gathered_across_microbatches:
+        model.retained_decoder_units = tuple(
+            group[0] for group in decoder_groups[-cfg.keep_last_groups :]
+        )
 
     # One FSDP state per communication bucket, even when several blocks share it.
     order = [group[0] for group in decoder_groups]
@@ -199,3 +271,10 @@ def shard_dense_model(model: Qwen35TextModel, mesh: DeviceMesh, cfg: DenseFSDPCf
         model.set_reduce_scatter_max_input_buffers(cfg.reduce_scatter_buffers)
     if cfg.separate_reduce_scatter:
         model.set_separate_reduce_scatter_group()
+    if cfg.collective_buffers != "default":
+        for unit in (*order, model):
+            if cfg.collective_buffers == "symmetric":
+                unit.set_force_sum_reduction_for_comms(True)
+                unit.set_symm_mem_for_comm()
+            else:
+                unit.set_allocate_memory_from_process_group_for_comm(True)

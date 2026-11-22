@@ -137,7 +137,13 @@ def objective(
     return loss, loss.detach()
 
 
-def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
+def train_step(
+    cfg: PretrainLMCfg,
+    dataset: ConcatDataset,
+    step: int,
+    *,
+    prefetched_batches: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
     start = cfg.training.nsys_start
     if start is not None and step == start:
         torch.cuda.cudart().cudaProfilerStart()
@@ -159,6 +165,10 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     step_start_time = time.time()
 
     torch.cuda.memory.reset_peak_memory_stats()
+    dense_fsdp = cfg.training.dense_fsdp
+    initial_alloc_retries = (
+        torch.cuda.memory_stats()["num_alloc_retries"] if dense_fsdp is not None else 0
+    )
 
     model, optimizers, schedulers = training.model, training.optimizers, training.schedulers
     model.train()
@@ -169,18 +179,32 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     assert global_batch_size % (micro_batch_size * dp_size) == 0
 
     cp_size = distributed.cp_size
-    dense_fsdp = cfg.training.dense_fsdp
     if dense_fsdp is not None:
-        batches = get_batch_tensors(cfg, dataset, step, device)
+        batches = prefetched_batches
+        if batches is None:
+            batches = get_batch_tensors(cfg, dataset, step, device)
         delay_reduce = dense_fsdp.reduce_at_step_end and len(batches) > 1
+        finalize_once = len(batches) > 1 and (
+            delay_reduce or dense_fsdp.overlap_microbatch_reductions
+        )
+        retain = dense_fsdp.keep_gathered_across_microbatches and len(batches) > 1
         if delay_reduce:
             model.set_requires_gradient_sync(False)
+        if finalize_once:
             model.set_is_last_backward(False)
+        if retain:
+            for group in model.retained_decoder_units:
+                group.set_reshard_after_backward(False, recurse=False)
         losses, counts = [], []
         for i, (tokens, labels) in enumerate(batches):
-            if delay_reduce and i == len(batches) - 1:
-                model.set_requires_gradient_sync(True)
-                model.set_is_last_backward(True)
+            if i == len(batches) - 1:
+                if delay_reduce:
+                    model.set_requires_gradient_sync(True)
+                if finalize_once:
+                    model.set_is_last_backward(True)
+                if retain:
+                    for group in model.retained_decoder_units:
+                        group.set_reshard_after_backward(True, recurse=False)
             loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
@@ -209,6 +233,15 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         num_tokens = local_count * dp_size * cp_size
 
     # FSDP reduces with a plain sum. Normalize by the global token count before clipping.
+    upcast_params = []
+    if dense_fsdp is not None and dense_fsdp.bf16_sharded_gradients:
+        for param in model.parameters():
+            if param.grad is not None:
+                grad = param.grad.to(torch.float32)
+                param.grad = None
+                param.grad_dtype = torch.float32
+                param.grad = grad
+                upcast_params.append(param)
     scale_grads_(local_grads(model), 1.0 / num_tokens)
 
     gradient_norm = clip_grad_norm(
@@ -219,6 +252,15 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         scheduler.step()
+    for param in upcast_params:
+        param.grad_dtype = torch.bfloat16
+    next_batches = None
+    if (
+        dense_fsdp is not None
+        and dense_fsdp.prefetch_data_during_optimizer
+        and step + 1 < cfg.training.max_steps
+    ):
+        next_batches = get_batch_tensors(cfg, dataset, step + 1, device)
     if training.fp8:
         precompute_fp8_param_scales()
     MoELoadBalanceLossTracker.reset()
@@ -229,9 +271,15 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     torch.distributed.all_reduce(elapsed_tensor, op=torch.distributed.ReduceOp.MAX)
     elapsed = elapsed_tensor.item()
 
-    peak_gpu_mem = torch.cuda.max_memory_allocated() / 1024**3
-    peak_gpu_mem = torch.tensor(peak_gpu_mem, device=device)
-    torch.distributed.all_reduce(peak_gpu_mem, op=torch.distributed.ReduceOp.MAX)
+    memory = [torch.cuda.max_memory_allocated() / 1024**3]
+    if dense_fsdp is not None:
+        memory += [
+            torch.cuda.max_memory_reserved() / 1024**3,
+            torch.cuda.memory_stats()["num_alloc_retries"] - initial_alloc_retries,
+        ]
+    peak_gpu_stats = torch.tensor(memory, device=device)
+    torch.distributed.all_reduce(peak_gpu_stats, op=torch.distributed.ReduceOp.MAX)
+    peak_gpu_mem = peak_gpu_stats[0]
 
     # The tracked values include the coefficient; dividing it out logs E * dot(f, p), where 1.0
     # is perfect balance (the Megatron-LM convention).
@@ -259,6 +307,10 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         statements.append("gradient-norm %.4f" % gradient_norm.item())
         statements.append("tokens-per-second %s" % format(tokens_per_second, ",.0f"))
         statements.append("peak-gpu-memory %.2f GB" % peak_gpu_mem)
+        if dense_fsdp is not None:
+            reserved, retries = peak_gpu_stats[1:].tolist()
+            statements.append("peak-gpu-reserved %.2f GB" % reserved)
+            statements.append("cuda-alloc-retries %d" % retries)
         logger.info(" | ".join(statements))
         activate_wandb(cfg)
         if logging.wandb is not None:
@@ -298,6 +350,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
     # Collect here so cyclic collection never fires mid-forward or mid-backward.
     gc.collect()
+    return next_batches
 
 
 @record
@@ -326,8 +379,9 @@ def launch(cfg: PretrainLMCfg) -> None:
     # Install the cached kernel launch configs now; tune the ones the first step lacked after it.
     tune_kernels()
     first_step = step
+    prefetched_batches = None
     while step < cfg.training.max_steps:
-        train_step(cfg, dataset, step)
+        prefetched_batches = train_step(cfg, dataset, step, prefetched_batches=prefetched_batches)
         if step == first_step:
             tune_kernels()
         step += 1

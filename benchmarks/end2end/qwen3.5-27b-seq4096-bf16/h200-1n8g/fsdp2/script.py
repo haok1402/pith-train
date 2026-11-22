@@ -31,14 +31,30 @@ if __name__ == "__main__":
     parser.add_argument("--reshard", type=reshard, default=True)
     parser.add_argument("--keep-last-groups", type=int, default=0)
     parser.add_argument("--keep-last-group", dest="keep_last_groups", action="store_const", const=1)
+    parser.add_argument("--keep-gathered-across-microbatches", action="store_true")
     parser.add_argument("--skip-embedding-backward-gather", action="store_true")
     parser.add_argument("--prefetch", type=int, default=0)
     parser.add_argument("--reduce-dtype", choices=("fp32", "bf16"), default="fp32")
+    parser.add_argument("--bf16-sharded-gradients", action="store_true")
     parser.add_argument("--reduce-at-step-end", action="store_true")
+    parser.add_argument("--overlap-microbatch-reductions", action="store_true")
+    parser.add_argument("--prefetch-data-during-optimizer", action="store_true")
     parser.add_argument("--reduce-scatter-buffers", type=int, default=1)
     parser.add_argument("--separate-reduce-scatter", action="store_true")
-    parser.add_argument("--checkpoint", choices=("none", "selective", "full"), default="none")
+    parser.add_argument(
+        "--collective-buffers", choices=("default", "process-group", "symmetric"), default="default"
+    )
+    parser.add_argument(
+        "--checkpoint", choices=("none", "selective", "full", "offload"), default="none"
+    )
     parser.add_argument("--compile-blocks", action="store_true")
+    parser.add_argument(
+        "--compile-mode",
+        choices=("default", "max-autotune-no-cudagraphs", "max-autotune", "reduce-overhead"),
+        default="default",
+    )
+    parser.add_argument("--nsys-start", type=int)
+    parser.add_argument("--nsys-stop", type=int)
     parser.add_argument("--unfused-adamw", action="store_true")
     args = parser.parse_args()
 
@@ -58,6 +74,8 @@ if __name__ == "__main__":
     train.global_batch_size = args.batch
     train.micro_batch_size = args.micro_batch
     train.max_steps = args.steps
+    train.nsys_start = args.nsys_start
+    train.nsys_stop = args.nsys_stop
     train.lr = 1e-5
     train.optimizer = partial(make_adamw_optimizer, fused=not args.unfused_adamw)
     train.scheduler = make_constant_scheduler
@@ -67,12 +85,18 @@ if __name__ == "__main__":
     train.dense_fsdp.edge_sharding = args.edge_sharding
     train.dense_fsdp.reshard_after_forward = args.reshard
     train.dense_fsdp.keep_last_groups = args.keep_last_groups
+    train.dense_fsdp.keep_gathered_across_microbatches = args.keep_gathered_across_microbatches
     train.dense_fsdp.skip_embedding_backward_gather = args.skip_embedding_backward_gather
     train.dense_fsdp.prefetch = args.prefetch
     train.dense_fsdp.reduce_dtype = args.reduce_dtype
+    train.dense_fsdp.bf16_sharded_gradients = args.bf16_sharded_gradients
     train.dense_fsdp.reduce_at_step_end = args.reduce_at_step_end
+    train.dense_fsdp.overlap_microbatch_reductions = args.overlap_microbatch_reductions
+    train.dense_fsdp.prefetch_data_during_optimizer = args.prefetch_data_during_optimizer
     train.dense_fsdp.reduce_scatter_buffers = args.reduce_scatter_buffers
     train.dense_fsdp.separate_reduce_scatter = args.separate_reduce_scatter
+    train.dense_fsdp.collective_buffers = args.collective_buffers
     train.dense_fsdp.activation_checkpoint = args.checkpoint
     train.dense_fsdp.compile_blocks = args.compile_blocks
+    train.dense_fsdp.compile_mode = args.compile_mode
     launch(cfg)
