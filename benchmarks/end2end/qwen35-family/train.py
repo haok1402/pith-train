@@ -74,6 +74,7 @@ def main():
     family = argparse.ArgumentParser(add_help=False)
     family.add_argument("--fsdp-group-size", type=int, default=2)
     family.add_argument("--memory-log-dir", required=True, type=Path)
+    family.add_argument("--packed-weights", type=Path)
     options, sys.argv[1:] = family.parse_known_args()
     if options.fsdp_group_size < 1:
         family.error("--fsdp-group-size must be positive")
@@ -82,6 +83,13 @@ def main():
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
 
     from pithtrain.tasks import pretrain_lm
+
+    if options.packed_weights is not None:
+        from packed_weights import load_packed_hf
+
+        if args.weights is None:
+            family.error("--packed-weights requires --weights")
+        pretrain_lm.load_hf_into_model = partial(load_packed_hf, options.packed_weights)
 
     cfg = pretrain_lm.PretrainLMCfg()
     shard = stock["customize"](cfg, args)

@@ -14,13 +14,26 @@ steps=$5
 recipe=$6
 fp8_recipe=${7:-}
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
-revision=$(git -C "$source_dir" rev-parse --verify "${QWEN35_REVISION:-HEAD}^{commit}")
+staged_source=${QWEN35_STAGED_SOURCE:-}
+if [[ -n $staged_source ]]; then
+    staged_source=$(realpath -e "$staged_source")
+    read -r revision < "$staged_source/.qwen35-revision"
+    [[ $revision =~ ^[0-9a-f]{40}$ && $revision == "${QWEN35_REVISION:-$revision}" ]]
+else
+    revision=$(git -C "$source_dir" rev-parse --verify "${QWEN35_REVISION:-HEAD}^{commit}")
+fi
 
 : "${SLURM_JOB_ID:?launch this script inside Slurm}"
 : "${QWEN35_TORCHRUN:?set QWEN35_TORCHRUN to the verified virtualenv launcher}"
 [[ -x $QWEN35_TORCHRUN && -f $model/config.json && -f $corpus && $corpus == *.bin ]]
 [[ ${CUDA_HOME:?}/bin/ptxas -ef $(command -v ptxas) ]]
 [[ $steps =~ ^[1-9][0-9]*$ ]]
+packed_flags=()
+if [[ -n ${QWEN35_PACKED_WEIGHTS:-} ]]; then
+    packed=$(realpath -e "$QWEN35_PACKED_WEIGHTS")
+    [[ -f $packed/manifest.json ]]
+    packed_flags=(--packed-weights "$packed")
+fi
 case $mode in
     bf16|fp8|matched) [[ -z $fp8_recipe ]] ;;
     tuned|stack) [[ -n $fp8_recipe ]] ;;
@@ -29,8 +42,13 @@ esac
 
 mkdir -p -- "$(dirname -- "$out")"
 mkdir -- "$out"
-mkdir -- "$out/source" "$out/tmp"
-git -C "$source_dir" archive "$revision" | tar -xf - -C "$out/source"
+mkdir -- "$out/tmp"
+if [[ -n $staged_source ]]; then
+    ln -s -- "$staged_source" "$out/source"
+else
+    mkdir -- "$out/source"
+    git -C "$source_dir" archive "$revision" | tar -xf - -C "$out/source"
+fi
 cp -- "$model/config.json" "$out/config.json"
 printf 'node=%s\njob=%s\nticket=%s\nrevision=%s\nmode=%s\nsteps=%s\n' \
     "$(hostname)" "$SLURM_JOB_ID" "${E2EFP8_GPU_RUN_ID:-$SLURM_JOB_ID}" "$revision" "$mode" "$steps" > "$out/run.txt"
@@ -78,7 +96,7 @@ run_arm() {
         --seq 4096 --batch 64 --steps "$steps" --micro-batch "$mb" \
         --checkpoint-mlp-tail "$mlp" --checkpoint-keep-tail "$keep" \
         --checkpoint-replay-mixers "$mixers" --fsdp-group-size "$group" \
-        "${flags[@]}" > "$arm/train.log" 2>&1 || rc=$?
+        "${packed_flags[@]}" "${flags[@]}" > "$arm/train.log" 2>&1 || rc=$?
     if (( rc != 0 )); then
         tail -n 30 "$arm/train.log" >&2
         echo "$label failed with exit $rc" >&2

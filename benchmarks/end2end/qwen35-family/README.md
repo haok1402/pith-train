@@ -31,6 +31,28 @@ For the smaller models each pair runs in BF16/FP8 and FP8/BF16 order, with its o
 `QWEN35_ARM_TIMEOUT` bounds each arm and defaults to 12 minutes. The runner checks that each
 arm's sample-index and offset hashes match.
 
+For follow-up jobs, prepare rank-local weights on a CPU allocation before requesting GPUs.
+The packer streams the text tensors from the released checkpoint and checks every shard
+against an independent safetensors read. Use a fresh directory on shared storage.
+
+```bash
+python "$runner/packed_weights.py" "$model_dir" "$packed_dir" --world-size 8
+export QWEN35_PACKED_WEIGHTS="$packed_dir"
+```
+
+The GPU runner validates the packs against the stock FSDP copy plan and transfers one
+contiguous buffer per rank. Prepare a separate one-rank pack for a one-GPU preflight.
+Keep the checkpoint and pack in shared storage for the duration of the run.
+
+Stage the exact launcher and source on the CPU allocation as well. Give every job a
+fresh, immutable source directory and execute its copy of `recipes.sh`.
+
+```bash
+git archive "$revision" | tar -xf - -C "$staged_source"
+git rev-parse "$revision^{commit}" > "$staged_source/.qwen35-revision"
+export QWEN35_STAGED_SOURCE="$staged_source"
+```
+
 Throughput is the median of the two arm medians, and speedup is the median of the paired
 ratios. The 27B runner uses the original convention of dividing tokens by median logged
 step time. BF16 MFU uses Megatron's causal BSHD dense Gated DeltaNet FLOP estimate and
