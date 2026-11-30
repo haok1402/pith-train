@@ -15,7 +15,6 @@ from transformers import AutoConfig
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, logging, training
 from pithtrain.kernels import tune_kernels
-from pithtrain.models.qwen35 import Qwen35TextModel
 from pithtrain.modules.checkpoint import (
     find_checkpoint,
     load_checkpoint,
@@ -31,7 +30,7 @@ from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads
 from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
-from pithtrain.pipeline import Microbatch
+from pithtrain.pipeline import DualPipeV, Microbatch
 
 __all__ = [
     "PretrainLMCfg",
@@ -172,7 +171,21 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     assert global_batch_size % (micro_batch_size * dp_size) == 0
 
     cp_size = distributed.cp_size
-    if isinstance(model, Qwen35TextModel):
+    if isinstance(model, DualPipeV):
+        microbatches = get_global_batch(cfg, dataset, step, device)
+        objective_outputs = model.step(microbatches, objective)
+        counted = 0
+        for microbatch in microbatches:
+            (labels,) = microbatch.objective_inputs
+            counted = counted + (labels != -100).sum()
+        local_count = counted.clamp_min(1).to(device=device, dtype=torch.float32)
+        if distributed.pp_rank == 0:
+            loss = torch.stack(objective_outputs).sum() / local_count
+            if cp_size > 1:
+                torch.distributed.all_reduce(loss, group=distributed.cp_group)
+                loss /= cp_size
+        num_tokens = local_count * dp_size * cp_size
+    else:
         losses, counts = [], []
         amp = (
             nullcontext()
@@ -191,24 +204,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         loss_sum, num_tokens = totals.unbind()
         num_tokens = num_tokens.clamp_min(1)
         loss = loss_sum / num_tokens
-    else:
-        microbatches = get_global_batch(cfg, dataset, step, device)
-        # One detached loss per micro-batch on pipeline rank 0, an empty list elsewhere.
-        objective_outputs = model.step(microbatches, objective)
-        counted = 0
-        for microbatch in microbatches:
-            (labels,) = microbatch.objective_inputs
-            counted = counted + (labels != -100).sum()
-        local_count = counted.clamp_min(1).to(device=device, dtype=torch.float32)
-        if distributed.pp_rank == 0:
-            loss = torch.stack(objective_outputs).sum() / local_count
-            if cp_size > 1:
-                torch.distributed.all_reduce(loss, group=distributed.cp_group)
-                loss /= cp_size
-        # Pretraining gives each DP/CP rank the same number of valid tokens.
-        num_tokens = local_count * dp_size * cp_size
 
-    # FSDP reduces with a plain sum. Normalize by the global token count before clipping.
     scale_grads_(local_grads(model), 1.0 / num_tokens)
     gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
