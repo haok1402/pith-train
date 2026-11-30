@@ -59,22 +59,11 @@ def test_dense_main_grad(mesh, uses, mode):
     model = Dense()
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
-    install_wgrad_accumulation(model, overwrite=True)
+    install_wgrad_accumulation(model, lazy=True)
     if mode == "compiled":
-        model.project = torch.compile(model.project, fullgraph=True, backend="aot_eager")
+        model.project = torch.compile(model.project, fullgraph=True)
     if model.tied is not None:
         assert model.tied.main_grad is model.fp8.main_grad
-
-    group = fully_shard.state(model)._fsdp_param_groups[0]
-    pre_backward = group.pre_backward
-
-    def poison_fresh_fp8_buffer(*args):
-        fresh = not model.fp8.main_grad.untyped_storage().size()
-        pre_backward(*args)
-        if fresh:
-            model.fp8.main_grad.fill_(torch.nan)
-
-    group.pre_backward = poison_fresh_fp8_buffer
 
     def samples():
         return torch.randn((128, 128), device="cuda", dtype=torch.bfloat16)

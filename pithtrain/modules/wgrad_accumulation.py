@@ -8,8 +8,8 @@ bf16 and no bf16 temporary is allocated. setup_model enables it for every run, B
 
 install_wgrad_accumulation connects these layers to FSDP2 after fully_shard by extending two methods
 of each parameter group:
-- pre_backward allocates main_grad. In dense overwrite mode the first wgrad writes it directly,
-  and later wgrads accumulate in fp32 until reduction. A weight skipped in backward contributes zero.
+- pre_backward allocates and zeroes main_grad at the first backward of the step. Direct dense
+  training instead allocates on the first write and uses a zero buffer for an unused weight.
 - post_backward, when the group reduces, hands main_grad to FSDP2 as the gradient of the parameter
   and releases its memory once FSDP2 has copied it into the reduce-scatter input.
 
@@ -48,13 +48,13 @@ from pithtrain.operators.main_grad import MAIN_GRADS
 __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumulation"]
 
 
-def install_wgrad_accumulation(model: nn.Module, *, overwrite: bool = False) -> None:
+def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     """
     Give every BF16Linear, GroupedLinear and FP8GroupedLinear weight in the model a main_grad,
-    after fully_shard. The dense overwrite path also installs FP8Linear buffers.
+    after fully_shard. The dense first-write path also installs FP8Linear buffers.
     """
     linear_types = (BF16Linear, GroupedLinear, FP8GroupedLinear)
-    if overwrite:
+    if lazy:
         linear_types += (FP8Linear,)
     seen_groups = set()
     for module in model.modules():
@@ -70,7 +70,7 @@ def install_wgrad_accumulation(model: nn.Module, *, overwrite: bool = False) -> 
                 assert isinstance(fsdp_param, FSDPParam)
                 info = fsdp_param._module_info
                 module_params = [(info.module, info.param_name)]
-                if overwrite:
+                if lazy:
                     module_params.extend(zip(info.shared_modules, info.shared_param_names))
                 owners = [
                     owner
@@ -79,10 +79,8 @@ def install_wgrad_accumulation(model: nn.Module, *, overwrite: bool = False) -> 
                 ]
                 if not owners:
                     continue
-                if overwrite and any(
-                    not isinstance(owner, (BF16Linear, FP8Linear)) for owner in owners
-                ):
-                    raise ValueError("Overwriting wgrad requires dense linears")
+                if lazy and any(not isinstance(owner, (BF16Linear, FP8Linear)) for owner in owners):
+                    raise ValueError("First-write wgrad requires dense linears")
                 size, device = fsdp_param._orig_size, fsdp_param.device
                 if isinstance(owners[0], FP8GroupedLinear):
                     # Laid out as the k-grouped FP8 wgrad accumulates in place (transposed where
@@ -91,33 +89,32 @@ def install_wgrad_accumulation(model: nn.Module, *, overwrite: bool = False) -> 
                 else:
                     main_grad = torch.empty(size, dtype=torch.float32, device=device)
                 main_grad.untyped_storage().resize_(0)
-                written = None
-                if overwrite:
-                    # A CPU scalar tracks writes in eager and compiled backward without a sync.
-                    written = torch.zeros((), dtype=torch.bool, device="cpu")
                 for owner in owners:
                     owner.main_grad = main_grad
-                    if written is not None:
-                        owner.main_grad_written = written
-                pairs.append((fsdp_param, main_grad, written))
+                    if lazy and isinstance(owner, BF16Linear):
+                        owner.overwrite_main_grad = None
+                pairs.append((fsdp_param, main_grad))
             if pairs:
-                _attach_main_grads(group, pairs)
+                _attach_main_grads(group, pairs, lazy=lazy)
 
 
 def _attach_main_grads(
-    group: FSDPParamGroup, pairs: List[Tuple[FSDPParam, torch.Tensor, torch.Tensor | None]]
+    group: FSDPParamGroup,
+    pairs: List[Tuple[FSDPParam, torch.Tensor]],
+    *,
+    lazy: bool = False,
 ) -> None:
     """
-    Make the group allocate main_grad at the start of backward and reduce it in place of a .grad.
+    Make the group reduce main_grad in place of a .grad.
     """
     orig_pre_backward, orig_post_backward = group.pre_backward, group.post_backward
 
     def pre_backward(*args: Any) -> None:
-        for _, main_grad, written in pairs:
-            if main_grad.untyped_storage().size() == 0:
-                main_grad.untyped_storage().resize_(main_grad.numel() * main_grad.element_size())
-                if written is None:
-                    main_grad.zero_()
+        for _, main_grad in pairs:
+            storage = main_grad.untyped_storage()
+            if storage.nbytes() == 0:
+                storage.resize_(main_grad.numel() * main_grad.element_size())
+                main_grad.zero_()
         orig_pre_backward(*args)
 
     def post_backward(*args: Any) -> None:
@@ -125,30 +122,32 @@ def _attach_main_grads(
             orig_post_backward(*args)
             return
         # Keep any gradient the weight got outside its layer, e.g. kv_b_proj in MLA ring attention.
-        for fsdp_param, main_grad, written in pairs:
-            if main_grad.untyped_storage().size() > 0:
-                param = fsdp_param.unsharded_param
-                grad = param.grad
-                if written is not None and not written.item():
-                    if grad is None:
-                        main_grad.zero_()
-                    else:
-                        main_grad.copy_(grad)
-                elif grad is not None:
-                    main_grad.add_(grad)
-                # A transposed main_grad is made contiguous once per step for the reduce-scatter.
-                # Keep the GEMM result in FP32 until reduce-scatter copy-in.
-                if fsdp_param.unsharded_grad_dtype != torch.float32:
-                    param.grad_dtype = None
-                param.grad = main_grad.contiguous()
+        for fsdp_param, main_grad in pairs:
+            storage = main_grad.untyped_storage()
+            if storage.nbytes() == 0:
+                # FSDP may call post_backward on a group that has never been unsharded.
+                if not lazy or not hasattr(fsdp_param, "_unsharded_param"):
+                    continue
+                if not fsdp_param.unsharded_param.requires_grad:
+                    continue
+                # Keep the reduce-scatter inputs consistent across ranks for unused weights.
+                storage.resize_(main_grad.numel() * main_grad.element_size())
+                main_grad.zero_()
+            param = fsdp_param.unsharded_param
+            if param.grad is not None:
+                main_grad.add_(param.grad)
+            # A transposed main_grad is made contiguous once per step for the reduce-scatter.
+            # Keep the GEMM result in FP32 until reduce-scatter copy-in.
+            if fsdp_param.unsharded_grad_dtype != torch.float32:
+                param.grad_dtype = None
+            param.grad = main_grad.contiguous()
         orig_post_backward(*args)
         # FSDP2 has copied main_grad into the reduce-scatter input on this stream.
-        for _, main_grad, written in pairs:
+        for _, main_grad in pairs:
             main_grad.untyped_storage().resize_(0)
-            if written is not None:
-                written.fill_(False)
 
-    group.pre_backward = pre_backward
+    if not lazy:
+        group.pre_backward = pre_backward
     group.post_backward = post_backward
 
 

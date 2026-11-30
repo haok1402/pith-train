@@ -27,6 +27,7 @@ def test_dense_main_grad_routes_to_fp32_wgrad(monkeypatch):
 
     layer.weight.grad = None
     layer.main_grad = torch.full((256, 256), torch.nan, device="cuda")
+    layer.main_grad.untyped_storage().resize_(0)
     layer(x).sum().backward()
     assert len(calls) == 1 and calls[0] is layer.main_grad
     assert layer.weight.grad is None
