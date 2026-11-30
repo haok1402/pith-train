@@ -445,7 +445,7 @@ def setup_model(
                 precompute=not from_hf,
                 retain_shard_bytes=cfg.fp8_shard_cache_bytes,
             )
-        install_wgrad_accumulation(model, overwrite=True)
+        install_wgrad_accumulation(model, lazy=True)
         training.model = model
         return
 
