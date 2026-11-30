@@ -431,7 +431,7 @@ def setup_model(cfg: TrainingCfg) -> None:
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
             init_dense_weights(model, module_config, cfg)
-        install_wgrad_accumulation(model, overwrite=True)
+        install_wgrad_accumulation(model, lazy=True)
         training.model = model
         return
 
