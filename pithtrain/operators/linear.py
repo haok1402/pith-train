@@ -229,18 +229,23 @@ class FP8Linear(nn.Linear):
 # Inductor has no single-GEMM lowering for addmm with out_dtype, so the fused GEMM is its own op.
 wgrad_accumulate_library = torch.library.Library("pithtrain", "FRAGMENT")
 wgrad_accumulate_library.define(
-    "wgrad_accumulate_(Tensor(a!) main_grad, Tensor a, Tensor b, bool overwrite=False) -> ()"
+    "wgrad_accumulate_(Tensor(a!) main_grad, Tensor a, Tensor b, bool? overwrite=False) -> ()"
 )
 
 
 def wgrad_accumulate_cuda(
-    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, overwrite: bool = False
+    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, overwrite: bool | None = False
 ) -> None:
+    if overwrite is None:
+        storage = main_grad.untyped_storage()
+        overwrite = storage.nbytes() == 0
+        if overwrite:
+            storage.resize_(main_grad.numel() * main_grad.element_size())
     torch.addmm(main_grad, a, b, beta=0 if overwrite else 1, out_dtype=torch.float32, out=main_grad)
 
 
 def wgrad_accumulate_meta(
-    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, overwrite: bool = False
+    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, overwrite: bool | None = False
 ) -> None:
     return None
 
@@ -248,10 +253,17 @@ def wgrad_accumulate_meta(
 wgrad_accumulate_library.impl("wgrad_accumulate_", wgrad_accumulate_cuda, "CUDA")
 wgrad_accumulate_library.impl("wgrad_accumulate_", wgrad_accumulate_meta, "Meta")
 addmm_dtype_out_fallback = fallback_handler(torch.ops.aten.addmm.dtype_out, add_to_fallback_set=False)  # fmt: skip
+wgrad_accumulate_fallback = fallback_handler(
+    torch.ops.pithtrain.wgrad_accumulate_.default, add_to_fallback_set=False
+)
 
 
 @register_lowering(torch.ops.pithtrain.wgrad_accumulate_.default, type_promotion_kind=None)
-def lower_wgrad_accumulate(main_grad: Any, a: Any, b: Any, overwrite: bool = False) -> None:
+def lower_wgrad_accumulate(main_grad: Any, a: Any, b: Any, overwrite: bool | None = False) -> None:
+    if overwrite is None:
+        # The same compiled backward sees both empty and allocated storage across microbatches.
+        wgrad_accumulate_fallback(main_grad, a, b, overwrite)
+        return
     addmm_dtype_out_fallback(
         main_grad, a, b, torch.float32, beta=0 if overwrite else 1, alpha=1, out=main_grad
     )
@@ -264,7 +276,7 @@ class BF16LinearFunc(torch.autograd.Function):
         input: torch.Tensor,
         weight: torch.Tensor,
         main_grad: torch.Tensor,
-        overwrite: bool,
+        overwrite: bool | None,
     ) -> torch.Tensor:
         ctx.save_for_backward(input, weight)
         # Kept off the saved tensors: other micro-batches update main_grad in place meanwhile.
@@ -293,7 +305,8 @@ class BF16Linear(nn.Linear):
     """
 
     main_grad: Optional[torch.Tensor] = None
-    overwrite_main_grad: bool = False
+    # None selects the GEMM epilogue at runtime from the presence of main_grad storage.
+    overwrite_main_grad: bool | None = False
 
     @staticmethod
     def quantize_input(x: torch.Tensor) -> None:
