@@ -63,7 +63,7 @@ def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
     return float(1 - 2 * (x * y).sum() / denom) if denom > 0 else 0.0
 
 
-@pytest.mark.parametrize("target", ["layer", "linear_attn", "self_attn"])
+@pytest.mark.parametrize("target", ["layer", "linear_attn", "self_attn", "mlp"])
 def test_selective_checkpoint_replay(monkeypatch, target):
     from functools import partial
 

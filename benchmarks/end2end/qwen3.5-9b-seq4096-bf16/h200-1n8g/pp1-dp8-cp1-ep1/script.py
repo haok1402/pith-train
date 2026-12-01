@@ -21,7 +21,9 @@ def customize(model: nn.Module) -> None:
     embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
-    mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+    mp = MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
+    )
     for layers in batched(model.layers, 8):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)
     for module in (model.embed_tokens, model.lm_head):

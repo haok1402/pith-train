@@ -67,6 +67,7 @@ def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
 def recompute_policy(ctx, func, *args, **kwargs) -> CheckpointPolicy:
     ops = torch.ops.pithtrain
     if func in (
+        torch.ops.aten.mm.out,  # Inductor can reuse the temporary output buffer.
         ops.qwen35_causal_conv1d.default,
         ops.fp8_linear_fwd_prequantized.default,
     ):  # fmt: skip
