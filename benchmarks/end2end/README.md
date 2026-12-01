@@ -17,7 +17,8 @@ per token from Megatron's `num_floating_point_operations`.
 
 The Qwen3.5-9B and Qwen3.5-27B cases use 48,725,753,856 and 157,065,412,608 model FLOPs per token,
 respectively. Run the 9B case with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. Synthetic
-initialization builds a full FP32 model in host memory on each rank, using about 35 GiB per rank.
+initialization builds a full FP32 model in host memory on each rank. The 9B case uses about 35 GiB
+of host memory per rank.
 
 ### 4K
 
