@@ -20,9 +20,8 @@ respectively. Run the 9B case with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:
 initialization builds a full FP32 model in host memory on each rank. The 9B case uses about 35 GiB
 of host memory per rank.
 
-The two dense BF16 rows were measured at `ebc094b7556933557fb74c820496a2fe7087a9ef` in Slurm job `1493802`.
-Both recipes ran back to back in one eight-H200 allocation with synthetic data. Each rank
-loaded its CPU-staged FP32 shard with sequential reads.
+The dense BF16 measurements used CPU-staged seed weights. Each rank loaded its FP32 shard
+with sequential reads.
 
 ### 4K
 
