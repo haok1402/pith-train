@@ -20,6 +20,10 @@ respectively. Run the 9B case with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:
 initialization builds a full FP32 model in host memory on each rank. The 9B case uses about 35 GiB
 of host memory per rank.
 
+The two dense BF16 rows were measured at `ebc094b7556933557fb74c820496a2fe7087a9ef` in Slurm job `1493802`.
+Both recipes ran back to back in one eight-H200 allocation with synthetic data. Each rank
+loaded its CPU-staged FP32 shard with sequential reads.
+
 ### 4K
 
 | Model | Nodes | Case | Micro-batch | Throughput (tok/s/gpu) | MFU | Memory (GiB) |
@@ -34,8 +38,8 @@ of host memory per rank.
 | qwen3-30b-a3b | 1 | `pp2-dp4-cp1-ep4` | 2 | 14,731 | 34.4% | 100.3 |
 | qwen3-30b-a3b | 2 | `pp2-dp8-cp1-ep4` | 2 | 14,713 | 34.3% | 85.5 |
 | qwen3-30b-a3b | 4 | `pp1-dp32-cp1-ep8` | 2 | 14,317 | 33.4% | 90.7 |
-| qwen3.5-9b | 1 | `pp1-dp8-cp1-ep1` | 4 | 10,381 | 51.1% | 123.7 |
-| qwen3.5-27b | 1 | `pp1-dp8-cp1-ep1` | 2 | 2,859 | 45.4% | 125.4 |
+| qwen3.5-9b | 1 | `pp1-dp8-cp1-ep1` | 4 | 10,204 | 50.3% | 123.4 |
+| qwen3.5-27b | 1 | `pp1-dp8-cp1-ep1` | 2 | 2,845 | 45.2% | 124.6 |
 | qwen3.5-35b-a3b | 1 | `pp1-dp8-cp1-ep8` | 1 | 14,358 | 27.6% | 99.4 |
 | qwen3.5-35b-a3b | 2 | `pp2-dp8-cp1-ep8` | 2 | 14,907 | 28.7% | 94.4 |
 | qwen3.5-35b-a3b | 4 | `pp2-dp16-cp1-ep8` | 2 | 14,475 | 27.9% | 86.2 |
