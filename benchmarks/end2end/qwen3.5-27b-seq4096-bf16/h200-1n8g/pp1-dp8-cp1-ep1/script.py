@@ -22,8 +22,7 @@ def customize(model: nn.Module) -> None:
     memory; the last 12 replay only the MLP.
 
     Sharding: FSDP2 over all data-parallel ranks, in groups of two decoder layers plus the
-    embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction. The
-    gradient divide factor is 1.0 because the training step normalizes by the global token count.
+    embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
     saved_ops = [
@@ -39,20 +38,16 @@ def customize(model: nn.Module) -> None:
         context_fn=partial(create_selective_checkpoint_contexts, saved_ops),
     )
     for i, layer in enumerate(model.layers):
-        layer.forward = layer.forward_stock_stages
         if i < len(model.layers) - 12:
-            layer.forward = partial(selective_checkpoint, layer.forward)
+            layer.checkpoint_layer = selective_checkpoint
         else:
-            layer.forward_stage3 = partial(selective_checkpoint, layer.forward_stage3)
+            layer.checkpoint_mlp = selective_checkpoint
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     for layers in batched(model.layers, 2):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)
-        layers[0].set_gradient_divide_factor(1.0)
     for module in (model.embed_tokens, model.lm_head):
         fully_shard(module, mp_policy=mp, reshard_after_forward=True)
-        module.set_gradient_divide_factor(1.0)
     fully_shard(model, mp_policy=mp, reshard_after_forward=False)
-    model.set_gradient_divide_factor(1.0)
 
 
 cfg = PretrainLMCfg()

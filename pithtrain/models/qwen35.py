@@ -14,6 +14,7 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeTextStage,
 )
 from pithtrain.operators.cp_sequence import contiguous_to_zigzag, zigzag_to_contiguous
+from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.silu_mul import silu_mul
 
@@ -37,6 +38,9 @@ class Qwen35MLP(nn.Module):
 
 
 class Qwen35DecoderLayer(nn.Module):
+    checkpoint_layer = None
+    checkpoint_mlp = None
+
     def __init__(self, config: Qwen3_5TextConfig, layer_idx: int):
         super().__init__()
         self.idx = layer_idx
@@ -60,7 +64,13 @@ class Qwen35DecoderLayer(nn.Module):
         self.to_contiguous = sharded and self.is_linear and not linear_at(layer_idx - 1)
         self.to_zigzag = sharded and self.is_linear and not linear_at(layer_idx + 1)
 
-    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
+    @torch.compile(
+        fullgraph=True,
+        options={
+            **stage_compile_options(),
+            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
+        },
+    )
     def forward_stage1(self, hidden_states, rotary_posemb, cu_seqlens=None):
         if self.to_contiguous:
             hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
@@ -85,22 +95,28 @@ class Qwen35DecoderLayer(nn.Module):
             hidden_states = contiguous_to_zigzag(hidden_states, distributed.cp_group)
         return hidden_states
 
-    def reference_forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
-        return self.forward(hidden_states, rotary_posemb, cu_seqlens, checkpoint_delta=True)
+    def forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
+        if self.checkpoint_layer is not None and torch.is_grad_enabled():
+            return self.checkpoint_layer(
+                self.forward_stages, hidden_states, rotary_posemb, cu_seqlens
+            )
+        return self.forward_stages(hidden_states, rotary_posemb, cu_seqlens)
 
-    def forward_stock_stages(self, hidden_states, rotary_posemb, cu_seqlens=None):
+    def forward_stages(self, hidden_states, rotary_posemb, cu_seqlens=None):
         hidden_states, residual, _ = self.forward_stage1(hidden_states, rotary_posemb, cu_seqlens)
-        hidden_states = self.forward_stage3(hidden_states)
+        if self.checkpoint_mlp is not None and torch.is_grad_enabled():
+            hidden_states = self.checkpoint_mlp(self.forward_stage3, hidden_states)
+        else:
+            hidden_states = self.forward_stage3(hidden_states)
         return self.forward_stage5(hidden_states, None, None, residual)
 
-    def forward(self, hidden_states, rotary_posemb, cu_seqlens=None, *, checkpoint_delta=False):
+    def reference_forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
         if self.to_contiguous:
             hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         if self.is_linear:
-            delta = self.linear_attn if checkpoint_delta else self.linear_attn.block
-            hidden_states = delta(hidden_states, cu_seqlens)
+            hidden_states = self.linear_attn(hidden_states, cu_seqlens)
         else:
             hidden_states = self.self_attn(hidden_states, rotary_posemb, cu_seqlens)
         hidden_states = residual + hidden_states
