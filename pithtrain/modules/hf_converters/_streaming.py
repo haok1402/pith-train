@@ -42,9 +42,8 @@ def generic_plan_param(
     moe = find_moe(local_fqn, named_modules)
     if isinstance(param, DTensor):
         local = param.detach().to_local()
-        shard_dim = param.device_mesh.ndim - 1
-        dp_rank = param.device_mesh.get_local_rank(shard_dim)
-        dp_size = param.device_mesh.size(shard_dim)
+        dp_rank = param.device_mesh.get_local_rank()
+        dp_size = param.device_mesh.size()
     else:
         local, dp_rank, dp_size = param.detach(), 0, 1
 
@@ -100,9 +99,8 @@ def fused_expert_ops(
     local = param._local_tensor
     moe = find_moe(local_fqn, named_modules)
     keys = hf_keys(strip_prefix(local_fqn).removesuffix(".weight"))
-    shard_dim = param.device_mesh.ndim - 1
-    dp_rank = param.device_mesh.get_local_rank(shard_dim)
-    dp_size = param.device_mesh.size(shard_dim)
+    dp_rank = param.device_mesh.get_local_rank()
+    dp_size = param.device_mesh.size()
     chunk = -(-moe.experts_per_rank // dp_size)
     dp_offset = min(dp_rank * chunk, moe.experts_per_rank)
     dp_len = max(0, min(chunk, moe.experts_per_rank - dp_offset))
