@@ -22,7 +22,7 @@ uv sync
 
 | Model | Total / active params | Example dir | Default mesh | GPUs |
 |---|---|---|---|---|
-| DeepSeek-V2-Lite | ~16B / ~2.4B | `deepseek-v2-lite` | `pp=1, ep=8` | 8 (1 node) |
+| DeepSeek-V2-Lite | ~16B / ~2.4B | `deepseek-v2-lite` | `pp=2, ep=2` | 8 (1 node) |
 | Qwen3-30B-A3B | ~30B / ~3B | `qwen3-30b-a3b` | `pp=1, ep=8` | 8 (1 node, H200/B200) |
 | Qwen3.5-35B-A3B | ~35B / ~3B | `qwen3.5-35b-a3b` | `pp=1, ep=8` | 8 (1 node, H200/B200) |
 | GPT-OSS-20B | ~21B / ~3.6B | `gpt-oss-20b` | `pp=1, ep=8` | 8 (1 node) |
