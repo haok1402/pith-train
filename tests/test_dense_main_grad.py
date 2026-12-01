@@ -42,26 +42,14 @@ def fsdp_mesh():
         dist.destroy_process_group()
 
 
-def weight_grad_bits(mesh, case, mode, compiled):
+def weight_grad_bits(mesh, case, lazy, backend):
     torch.manual_seed(0)
     model = TwoLinears().cuda()
-    if compiled:
-        model.forward = torch.compile(model.forward, fullgraph=True)
+    if backend is not None:
+        model.forward = torch.compile(model.forward, fullgraph=True, backend=backend)
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     fully_shard(model, mesh=mesh, mp_policy=mp)
-    install_wgrad_accumulation(model, overwrite=mode == "overwrite", lazy=mode == "lazy")
-
-    if case == "skipped" and mode == "overwrite":
-        # Give the old path's uninitialized storage known contents so the result is independent
-        # of what the allocator hands back for the weight that gets no backward call.
-        (group,) = fully_shard.state(model)._fsdp_param_groups
-        pre_backward = group.pre_backward
-
-        def poison_skipped_grad(*args):
-            pre_backward(*args)
-            model.second.main_grad.fill_(1)
-
-        group.pre_backward = poison_skipped_grad
+    install_wgrad_accumulation(model, lazy=lazy)
 
     generator = torch.Generator(device="cuda").manual_seed(1)
     steps = []
@@ -78,14 +66,9 @@ def weight_grad_bits(mesh, case, mode, compiled):
 
 
 @pytest.mark.parametrize("case", ["default", "deferred", "repeated", "skipped"])
-@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
-def test_first_write_main_grad(fsdp_mesh, case, compiled):
+@pytest.mark.parametrize("backend", [None, "inductor"], ids=["eager", "inductor"])
+def test_first_write_main_grad(fsdp_mesh, case, backend):
     with torch._dynamo.config.patch(recompile_limit=16):
-        overwrite = weight_grad_bits(fsdp_mesh, case, "overwrite", compiled)
-        first_write = weight_grad_bits(fsdp_mesh, case, "lazy", compiled)
-        if case == "default":
-            assert torch.equal(first_write, overwrite)
-        else:
-            zero_then_add = weight_grad_bits(fsdp_mesh, case, "zero", compiled)
-            assert torch.equal(first_write, zero_then_add)
-            assert not torch.equal(overwrite, zero_then_add)
+        first_write = weight_grad_bits(fsdp_mesh, case, True, backend)
+        zero_then_add = weight_grad_bits(fsdp_mesh, case, False, backend)
+    assert torch.equal(first_write, zero_then_add)

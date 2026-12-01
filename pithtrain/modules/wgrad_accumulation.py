@@ -48,9 +48,7 @@ from pithtrain.operators.main_grad import MAIN_GRADS
 __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumulation"]
 
 
-def install_wgrad_accumulation(
-    model: nn.Module, *, overwrite: bool = False, lazy: bool = False
-) -> None:
+def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     """
     Give each BF16Linear, GroupedLinear and FP8GroupedLinear weight managed by FSDP a main_grad.
     """
@@ -63,6 +61,8 @@ def install_wgrad_accumulation(
             if group in seen_groups:
                 continue
             seen_groups.add(group)
+            if lazy and group.mp_policy.reduce_dtype not in (None, torch.float32):
+                raise ValueError("First-write wgrad requires FP32 gradient reduction")
             pairs = []
             for fsdp_param in group.fsdp_params:
                 assert isinstance(fsdp_param, FSDPParam)
@@ -71,10 +71,10 @@ def install_wgrad_accumulation(
                     continue
                 if not isinstance(owner, (BF16Linear, GroupedLinear, FP8GroupedLinear)):
                     continue
-                if lazy or overwrite:
+                if lazy:
                     if not isinstance(owner, BF16Linear):
                         raise ValueError("First-write wgrad requires BF16 linears")
-                    owner.overwrite_main_grad = None if lazy else True
+                    owner.lazy_main_grad = True
                 size, device = fsdp_param._orig_size, fsdp_param.device
                 if isinstance(owner, FP8GroupedLinear):
                     # Laid out as the k-grouped FP8 wgrad accumulates in place (transposed where
@@ -85,14 +85,13 @@ def install_wgrad_accumulation(
                 owner.main_grad.untyped_storage().resize_(0)
                 pairs.append((fsdp_param, owner.main_grad))
             if pairs:
-                _attach_main_grads(group, pairs, overwrite=overwrite, lazy=lazy)
+                _attach_main_grads(group, pairs, lazy=lazy)
 
 
 def _attach_main_grads(
     group: FSDPParamGroup,
     pairs: List[Tuple[FSDPParam, torch.Tensor]],
     *,
-    overwrite: bool = False,
     lazy: bool = False,
 ) -> None:
     """
@@ -104,8 +103,7 @@ def _attach_main_grads(
         for _, main_grad in pairs:
             if main_grad.untyped_storage().size() == 0:
                 main_grad.untyped_storage().resize_(main_grad.numel() * main_grad.element_size())
-                if not overwrite:
-                    main_grad.zero_()
+                main_grad.zero_()
         orig_pre_backward(*args)
 
     def post_backward(*args: Any) -> None:
@@ -128,9 +126,6 @@ def _attach_main_grads(
             if param.grad is not None:
                 main_grad.add_(param.grad)
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.
-            # A precision ablation may round at reduce-scatter copy-in, after the FP32 GEMM.
-            if fsdp_param.unsharded_grad_dtype != torch.float32:
-                param.grad_dtype = None
             param.grad = main_grad.contiguous()
         orig_post_backward(*args)
         # FSDP2 has copied main_grad into the reduce-scatter input on this stream.

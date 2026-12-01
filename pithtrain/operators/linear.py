@@ -229,23 +229,26 @@ class FP8Linear(nn.Linear):
 # Inductor has no single-GEMM lowering for addmm with out_dtype, so the fused GEMM is its own op.
 wgrad_accumulate_library = torch.library.Library("pithtrain", "FRAGMENT")
 wgrad_accumulate_library.define(
-    "wgrad_accumulate_(Tensor(a!) main_grad, Tensor a, Tensor b, bool? overwrite=False) -> ()"
+    "wgrad_accumulate_(Tensor(a!) main_grad, Tensor a, Tensor b, bool lazy=False) -> ()"
 )
 
 
 def wgrad_accumulate_cuda(
-    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, overwrite: bool | None = False
+    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lazy: bool = False
 ) -> None:
-    if overwrite is None:
+    first_write = False
+    if lazy:
         storage = main_grad.untyped_storage()
-        overwrite = storage.nbytes() == 0
-        if overwrite:
+        first_write = storage.nbytes() == 0
+        if first_write:
             storage.resize_(main_grad.numel() * main_grad.element_size())
-    torch.addmm(main_grad, a, b, beta=0 if overwrite else 1, out_dtype=torch.float32, out=main_grad)
+    torch.addmm(
+        main_grad, a, b, beta=0 if first_write else 1, out_dtype=torch.float32, out=main_grad
+    )
 
 
 def wgrad_accumulate_meta(
-    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, overwrite: bool | None = False
+    main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lazy: bool = False
 ) -> None:
     return None
 
@@ -259,14 +262,12 @@ wgrad_accumulate_fallback = fallback_handler(
 
 
 @register_lowering(torch.ops.pithtrain.wgrad_accumulate_.default, type_promotion_kind=None)
-def lower_wgrad_accumulate(main_grad: Any, a: Any, b: Any, overwrite: bool | None = False) -> None:
-    if overwrite is None:
+def lower_wgrad_accumulate(main_grad: Any, a: Any, b: Any, lazy: bool = False) -> None:
+    if lazy:
         # The same compiled backward sees both empty and allocated storage across microbatches.
-        wgrad_accumulate_fallback(main_grad, a, b, overwrite)
+        wgrad_accumulate_fallback(main_grad, a, b, lazy)
         return
-    addmm_dtype_out_fallback(
-        main_grad, a, b, torch.float32, beta=0 if overwrite else 1, alpha=1, out=main_grad
-    )
+    addmm_dtype_out_fallback(main_grad, a, b, torch.float32, beta=1, alpha=1, out=main_grad)
 
 
 class BF16LinearFunc(torch.autograd.Function):
@@ -276,12 +277,12 @@ class BF16LinearFunc(torch.autograd.Function):
         input: torch.Tensor,
         weight: torch.Tensor,
         main_grad: torch.Tensor,
-        overwrite: bool | None,
+        lazy: bool,
     ) -> torch.Tensor:
         ctx.save_for_backward(input, weight)
         # Kept off the saved tensors: other micro-batches update main_grad in place meanwhile.
         ctx.main_grad = main_grad
-        ctx.overwrite = overwrite
+        ctx.lazy = lazy
         return F.linear(input, weight)
 
     @staticmethod
@@ -293,9 +294,7 @@ class BF16LinearFunc(torch.autograd.Function):
         grad_output_2d = grad_output.reshape(-1, grad_output.shape[-1])
         input_2d = input.reshape(-1, input.shape[-1])
         grad_input = (grad_output_2d @ weight).view(*input.shape)
-        torch.ops.pithtrain.wgrad_accumulate_(
-            main_grad, grad_output_2d.t(), input_2d, ctx.overwrite
-        )
+        torch.ops.pithtrain.wgrad_accumulate_(main_grad, grad_output_2d.t(), input_2d, ctx.lazy)
         return grad_input, None, None, None
 
 
@@ -305,8 +304,7 @@ class BF16Linear(nn.Linear):
     """
 
     main_grad: Optional[torch.Tensor] = None
-    # None selects the GEMM epilogue at runtime from the presence of main_grad storage.
-    overwrite_main_grad: bool | None = False
+    lazy_main_grad: bool = False
 
     @staticmethod
     def quantize_input(x: torch.Tensor) -> None:
@@ -315,5 +313,5 @@ class BF16Linear(nn.Linear):
     def forward(self, input: torch.Tensor, quantized_input: None = None) -> torch.Tensor:
         if self.main_grad is None or not torch.is_grad_enabled():
             return F.linear(input, self.weight, self.bias)
-        output = BF16LinearFunc.apply(input, self.weight, self.main_grad, self.overwrite_main_grad)
+        output = BF16LinearFunc.apply(input, self.weight, self.main_grad, self.lazy_main_grad)
         return output if self.bias is None else output + self.bias
