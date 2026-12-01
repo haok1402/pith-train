@@ -11,7 +11,7 @@ import torch
 import torch.distributed.fsdp
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
-from torch.distributed.tensor import DTensor, distribute_tensor
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from transformers import AutoConfig
@@ -175,7 +175,9 @@ class TrainingCfg(SlottedDefault):
     Transform the model in place before its weights are allocated, for example to add activation
     checkpointing or to shard it with FSDP2. The model is on the meta device when this runs, so
     the hook must not allocate or initialize weights. Weights are materialized and loaded after
-    it returns.
+    it returns. With multiple data-parallel ranks, fully shard the root and its parameters on a
+    one-dimensional mesh spanning those ranks, using Shard(0) and FP32 gradient reduction.
+    Training sets the gradient divide factor to 1.0.
     """
 
     model: Path
@@ -303,6 +305,13 @@ def weight_generator(seed: int, name: str, device: torch.device, *index: int) ->
     return torch.Generator(device=device).manual_seed(int(state))
 
 
+def _set_gradient_sum(model: nn.Module) -> None:
+    # The training step normalizes by the global token count.
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_gradient_divide_factor(1.0)
+
+
 def apply_fsdp(model):
     """
     Shard the two V-chunks in model with FSDP2 in place and return model. The routed expert
@@ -342,11 +351,7 @@ def apply_fsdp(model):
             register_fsdp_forward_method(layer, "forward_stage5")
         fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
 
-    # Sum, not average: the two classes reduce over groups of different size, yet each sum is the
-    # global gradient, so the step's single divide by the global token count normalizes both.
-    for module in model.modules():
-        if isinstance(module, FSDPModule):
-            module.set_gradient_divide_factor(1.0)
+    _set_gradient_sum(model)
 
     # Gathering FP8 weights in FP8 gives the same operands as quantizing the gathered bf16 weight.
     if training.fp8:
@@ -410,23 +415,27 @@ def setup_model(cfg: TrainingCfg) -> None:
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
+        cfg.customize(model)
         if any(param.dtype != torch.float32 for param in model.parameters()):
             raise ValueError("Dense BF16 training requires FP32 master parameters")
-        cfg.customize(model)
         if distributed.dp_size > 1 and not isinstance(model, FSDPModule):
             raise ValueError(
                 f"customize must fully_shard the root model or gradients will not be "
                 f"reduced across the {distributed.dp_size} data-parallel ranks"
             )
-        if any(
-            isinstance(param, DTensor)
-            and (param.device_mesh.ndim != 1 or param.device_mesh.size() != distributed.dp_size)
-            for param in model.parameters()
-        ):
-            raise ValueError(
-                f"customize requires a 1-D mesh spanning all {distributed.dp_size} "
-                "data-parallel ranks. HSDP and other mesh layouts are unsupported."
-            )
+        for name, param in model.named_parameters():
+            if not isinstance(param, DTensor):
+                if distributed.dp_size > 1 and param.requires_grad:
+                    raise ValueError(f"customize must fully shard trainable parameter {name}")
+                continue
+            if param.device_mesh.ndim != 1 or param.device_mesh.size() != distributed.dp_size:
+                raise ValueError(
+                    f"customize requires a 1-D mesh spanning all {distributed.dp_size} "
+                    "data-parallel ranks"
+                )
+            if param.placements != (Shard(0),):
+                raise ValueError(f"customize must shard {name} with Shard(0)")
+        _set_gradient_sum(model)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
