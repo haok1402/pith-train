@@ -7,8 +7,9 @@ from typing import cast
 
 import torch
 from torch import nn
+from torch.distributed._composable import checkpoint
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
+from torch.utils.checkpoint import create_selective_checkpoint_contexts
 
 from pithtrain.models.qwen35 import Qwen35TextModel
 from pithtrain.modules.training import make_adamw_optimizer, make_constant_scheduler
@@ -31,17 +32,10 @@ def customize(model: nn.Module) -> None:
         torch.ops.pithtrain.gated_delta_rule_dense_fwd.default,
         torch.ops.pithtrain.flash_attn4_mha_fwd.default,
     ]
-    selective_checkpoint = partial(
-        checkpoint,
-        use_reentrant=False,
-        preserve_rng_state=False,
-        context_fn=partial(create_selective_checkpoint_contexts, saved_ops),
-    )
+    selective = partial(create_selective_checkpoint_contexts, saved_ops)
     for i, layer in enumerate(model.layers):
-        if i < len(model.layers) - 12:
-            layer.checkpoint_layer = selective_checkpoint
-        else:
-            layer.checkpoint_mlp = selective_checkpoint
+        target = layer if i < len(model.layers) - 12 else layer.mlp
+        checkpoint(target, context_fn=selective, preserve_rng_state=False)
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     for layers in batched(model.layers, 2):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)

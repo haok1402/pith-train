@@ -34,7 +34,7 @@ from pithtrain.operators.cp_sequence import (
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
-from pithtrain.operators.gated_delta_rule import gated_delta_rule
+from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput, gated_delta_rule
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -99,6 +99,13 @@ def document_positions(cu_seqlens: torch.Tensor, S: int) -> torch.Tensor:
     return token_idx - cu_seqlens[torch.searchsorted(cu_seqlens, token_idx, right=True) - 1]
 
 
+@torch.compile(fullgraph=True, options=stage_compile_options() or None)
+def mixer_input(hidden_states, input_layernorm, to_contiguous):
+    if to_contiguous:
+        hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
+    return input_layernorm(hidden_states), hidden_states
+
+
 class Qwen35MoeRMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -143,8 +150,6 @@ class Qwen35MoeRotaryEmbedding(nn.Module):
 
 
 class Qwen35MoeGatedDeltaNet(nn.Module):
-    use_checkpoint = True
-
     def __init__(self, config: Qwen3_5MoeTextConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -186,14 +191,14 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         conv_out = causal_conv1d(mixed_qkv, self.conv1d.weight, offset)
         return self.split_qkv(F.silu(conv_out))
 
+    @torch.compile(
+        fullgraph=True,
+        options={
+            **stage_compile_options(),
+            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
+        },
+    )
     def forward(
-        self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        if not self.use_checkpoint or cu_seqlens is not None or not torch.is_grad_enabled():
-            return self.block(hidden_states, cu_seqlens)
-        return checkpoint(self.block, hidden_states, None, use_reentrant=False, context_fn=selective_recompute_contexts)  # fmt: skip
-
-    def block(
         self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
     ) -> torch.Tensor:
         B, S, _ = hidden_states.shape
@@ -268,6 +273,7 @@ class Qwen35MoeAttention(nn.Module):
         k_embed = torch.cat([(k_rot * cos) + (Qwen35MoeAttention.rotate_half(k_rot) * sin), k_pass], dim=-1)  # fmt: skip
         return q_embed, k_embed
 
+    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -456,24 +462,20 @@ class Qwen35MoeDecoderLayer(nn.Module):
         self.to_zigzag = sharded and self.is_linear and not linear_at(layer_idx + 1)
 
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def forward_stage1_compute(
+    def forward_attention_stage1(
         self,
         hidden_states: torch.Tensor,
         rotary_posemb: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor | None = None,
         replay_idx: torch.Tensor | None = None,
     ):
-        if self.to_contiguous:
-            hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
-        if self.is_linear:
-            hidden_states = self.linear_attn(hidden_states, cu_seqlens)
-        else:
-            hidden_states = self.self_attn(hidden_states, rotary_posemb, cu_seqlens)
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        mixed = self.self_attn(self.input_layernorm(hidden_states), rotary_posemb, cu_seqlens)
+        return self.finish_stage1(mixed, hidden_states, replay_idx)
+
+    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
+    def finish_stage1(self, hidden_states, residual, replay_idx):
+        residual = residual + hidden_states
+        hidden_states = self.post_attention_layernorm(residual)
         residual = residual + self.mlp.shared_out(hidden_states)
         topk_idx, topk_weight, lb_loss = self.mlp.gate(hidden_states, replay_idx)
         return hidden_states, residual, topk_idx, topk_weight, lb_loss
@@ -494,7 +496,13 @@ class Qwen35MoeDecoderLayer(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, RoutingInfo | None]:
         replay_idx = self.resolve_replay(hidden_states)
-        hidden_states, residual, topk_idx, topk_weight, lb_loss = self.forward_stage1_compute(hidden_states, rotary_posemb, cu_seqlens, replay_idx)  # fmt: skip
+        if self.is_linear:
+            hidden_states, residual = mixer_input(hidden_states, self.input_layernorm, self.to_contiguous)  # fmt: skip
+            hidden_states = self.linear_attn(hidden_states, cu_seqlens)
+            result = self.finish_stage1(hidden_states, residual, replay_idx)
+        else:
+            result = self.forward_attention_stage1(hidden_states, rotary_posemb, cu_seqlens, replay_idx)  # fmt: skip
+        hidden_states, residual, topk_idx, topk_weight, lb_loss = result
         if lb_loss is not None:
             MoELoadBalanceLossTracker.add(lb_loss)
         dispatch_tokens, routing = prepare_dispatch(hidden_states, topk_idx, topk_weight, self.mlp.num_experts, distributed.ep_size, self.mlp.experts_per_rank, distributed.ep_group)  # fmt: skip

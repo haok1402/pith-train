@@ -15,16 +15,12 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def customize(model: nn.Module) -> None:
     """
-    Recompute: all 32 decoder layers retain activations at micro-batch 4. Linear-attention
-    layers bypass the inner Gated DeltaNet checkpoint.
+    Recompute: all 32 decoder layers retain activations at micro-batch 4.
 
     Sharding: FSDP2 over all data-parallel ranks, in groups of eight decoder layers plus the
     embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
-    for layer in model.layers:
-        if layer.is_linear:
-            layer.linear_attn.use_checkpoint = False
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     for layers in batched(model.layers, 8):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)

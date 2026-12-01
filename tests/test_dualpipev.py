@@ -25,6 +25,7 @@ from pithtrain.models.qwen35 import Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeTextStage, Qwen35MoeTopKRouter
 from pithtrain.modules.checkpoint import iter_canonical_parameters
 from pithtrain.modules.distributed import DistributedCfg, setup_distributed
+from pithtrain.modules.training import checkpoint_qwen35_gdn
 from pithtrain.modules.wgrad_accumulation import (
     install_raw_main_grad,
     install_side_grads,
@@ -434,6 +435,10 @@ def main(model_name: str):
     local_modules.to(dtype=dtype)
     local_modules[0].load_state_dict(local_full_modules[0].state_dict())
     local_modules[1].load_state_dict(local_full_modules[1].state_dict())
+    if not packed:
+        for stage in local_modules:
+            if isinstance(stage, Qwen35MoeTextStage):
+                checkpoint_qwen35_gdn(stage)
     local_modules.zero_grad()
     apply_fsdp(local_modules, dtype)
     install_wgrad_accumulation(local_modules)
