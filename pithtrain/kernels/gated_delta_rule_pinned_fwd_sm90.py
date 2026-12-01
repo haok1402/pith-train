@@ -493,9 +493,8 @@ class ChunkStateOutput:
             cute.tile_to_shape(get_smem_layout_atom(BFloat16, STATE_COLS), (CHUNK_ROWS, STATE_COLS, STATE_STAGES), (0, 1, 2)), cute.tile_to_shape(get_smem_layout_atom(BFloat16, HEAD_DIM), (STATE_COLS, HEAD_DIM, 2), (0, 1, 2)),
             cute.tile_to_shape(get_smem_layout_atom(BFloat16, CHUNK_ROWS), (STATE_COLS, CHUNK_ROWS, 2), (0, 1, 2)), cute.tile_to_shape(get_smem_layout_atom(BFloat16, STATE_COLS), (CHUNK_ROWS, STATE_COLS), (0, 1)),
         )
-        score_layout = cute.tile_to_shape(get_smem_layout_atom(BFloat16, CHUNK_ROWS), (CHUNK_ROWS, CHUNK_ROWS, 2), (0, 1, 2)) if const_expr(mScores is not None) else None
-        use_tma = const_expr(mScores is not None and not self.is_ragged and not self.has_initial_state and (self.num_key_heads, self.num_value_heads) in ((16, 48), (32, 96)))
-        tma_descriptors = None
+        use_tma = const_expr(mScores is not None)
+        score_layout, tma_descriptors = None, None
         if const_expr(use_tma):
             atom = warpgroup.make_smem_layout_atom(warpgroup.SmemLayoutAtomKind.K_SW128, BFloat16)
             narrow_layout_atom = warpgroup.make_smem_layout_atom(warpgroup.SmemLayoutAtomKind.K_SW64, BFloat16)
@@ -512,12 +511,12 @@ class ChunkStateOutput:
             )
             layouts = (key_ring_layout, query_layout, wy_value_layout, *layouts[3:])
         threads = self.recurrence_threads + self.output_threads + (32 if const_expr(use_tma) else 0)
-        self.kernel(mQ, mK, mW, mU, mGateCum, mOut, mInitialState, mma, *layouts, mScores, score_layout, tma_descriptors).launch(grid=[HEAD_DIM // STATE_COLS, self.num_value_heads, 1], block=[threads, 1, 1], stream=stream)
+        self.kernel(mQ, mK, mW, mU, mGateCum, mOut, mInitialState, mma, *layouts, score_layout, tma_descriptors).launch(grid=[HEAD_DIM // STATE_COLS, self.num_value_heads, 1], block=[threads, 1, 1], stream=stream)
 
     @cute.kernel
     def kernel(
         self, mQ: cute.Tensor, mK: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor, mGateCum: cute.Tensor, mOut: cute.Tensor, mInitialState: cute.Tensor, mma: cute.TiledMma, key_ring_layout: cute.ComposedLayout,
-        query_layout: cute.ComposedLayout, wy_value_layout: cute.ComposedLayout, state_layout: cute.ComposedLayout, residual_layout: cute.ComposedLayout, out_layout: cute.ComposedLayout, mScores, score_layout, tma_descriptors,
+        query_layout: cute.ComposedLayout, wy_value_layout: cute.ComposedLayout, state_layout: cute.ComposedLayout, residual_layout: cute.ComposedLayout, out_layout: cute.ComposedLayout, score_layout, tma_descriptors,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         col_tile_idx, head_idx, _ = cute.arch.block_idx()
@@ -540,8 +539,6 @@ class ChunkStateOutput:
         s_scores = None
         if const_expr(tma_descriptors is not None):
             s_scores = allocator.allocate_tensor(BFloat16, score_layout.outer, 1024, swizzle=score_layout.inner)  # (query row, key row, double-buffer slot)
-        elif const_expr(mScores is not None):
-            s_scores = allocator.allocate_tensor(BFloat16, score_layout, 1024)  # (query row, key row, double-buffer slot)
         recurrence_buffers = (s_key, s_wy_key, s_wy_value, s_state, s_residual, s_decayed_residual, s_gate_cum)
         output_buffers = (s_key, s_query, s_state, s_residual, s_out, s_gate_cum, s_scores)
         tile_coords = (col_tile_idx, head_idx)
@@ -568,11 +565,11 @@ class ChunkStateOutput:
         else:
             if const_expr(tma_descriptors is not None):
                 if tidx < self.tma_warp * 32:
-                    self.output_loop((mQ, mOut, mScores), mma, output_buffers, tidx - self.output_warp_start * 32, tile_coords, num_chunks, (score_ready, score_released))
+                    self.output_loop((mQ, mOut), mma, output_buffers, tidx - self.output_warp_start * 32, tile_coords, num_chunks, (score_ready, score_released))
                 elif tidx == self.tma_warp * 32:
                     self.load_loop(tma_descriptors, (s_query, s_scores, s_key, s_wy_key, s_wy_value), (score_ready, score_released, state_ready, state_released), tile_coords, num_chunks)
             else:
-                self.output_loop((mQ, mOut, mScores), mma, output_buffers, tidx - self.output_warp_start * 32, tile_coords, num_chunks)
+                self.output_loop((mQ, mOut), mma, output_buffers, tidx - self.output_warp_start * 32, tile_coords, num_chunks)
 
     @cute.jit
     def load_loop(self, descriptors, input_buffers, barriers, tile_coords, num_chunks):
@@ -656,7 +653,7 @@ class ChunkStateOutput:
     def recurrence_loop(self, inputs, mInitialState: cute.Tensor, mma: cute.TiledMma, buffers, tidx, tile_coords, tma_barriers):
         mK, mW, mU, mGateCum = inputs
         col_tile_idx, head_idx = tile_coords
-        s_key, s_wy_key, s_wy_value, s_state, s_residual, s_decayed_residual, s_gate_cum = buffers
+        s_key, s_wy_key, s_wy_value, _, _, _, s_gate_cum = buffers
         num_chunks = (mGateCum.shape[0] + CHUNK_ROWS - 1) // CHUNK_ROWS if const_expr(self.is_ragged) else mGateCum.shape[0] // CHUNK_ROWS
         key_head_idx = head_idx // (self.num_value_heads // self.num_key_heads)
         threads = self.recurrence_threads
@@ -753,9 +750,9 @@ class ChunkStateOutput:
 
     @cute.jit
     def output_loop(self, tensors, mma: cute.TiledMma, buffers, tidx, tile_coords, num_chunks, score_barriers=None):
-        mQ, mOut, mScores = tensors
+        mQ, mOut = tensors
         col_tile_idx, head_idx = tile_coords
-        _, s_query, _, _, _, _, s_scores = buffers
+        _, s_query, _, _, _, _, _ = buffers
         key_head_idx = head_idx // (self.num_value_heads // self.num_key_heads)
         threads = self.output_threads
         load_chunk, _, _ = make_gdr_chunk_copies(threads, tidx)
@@ -768,12 +765,6 @@ class ChunkStateOutput:
         out_coords = mma_thread.partition_C(cute.make_identity_tensor((CHUNK_ROWS, STATE_COLS)))  # (MMA, MMA_T, MMA_V)
         if const_expr(score_barriers is None):
             query_source, s_query_target = load_chunk.partition_S(query_tiles), load_chunk.partition_D(s_query)  # global ends in chunk, shared ends in double-buffer slot
-            if const_expr(mScores is not None):
-                atom_load = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), BFloat16, num_bits_per_copy=128)
-                load_scores = cute.make_tiled_copy_tv(atom_load, cute.make_ordered_layout((threads // 8, 8), order=(1, 0)), cute.make_layout((1, 8))).get_slice(tidx)
-                score_tile = cute.local_tile(mScores[None, head_idx, None], (CHUNK_ROWS, CHUNK_ROWS), (None, 0))
-                score_source, s_score_target = load_scores.partition_S(score_tile), load_scores.partition_D(s_scores)  # global ends in chunk, shared ends in double-buffer slot
-                cute.copy(load_scores, score_source[None, None, None, 0], s_score_target[None, None, None, 0])
             if const_expr(self.is_ragged):
                 T = mQ.shape[0]
                 query_row_coords = load_chunk.partition_D(cute.make_identity_tensor((CHUNK_ROWS, HEAD_DIM)))
@@ -785,26 +776,23 @@ class ChunkStateOutput:
         matrix_ops = (mma, mma_thread, load_a, load_b, store_c)
         store_info = (store_out, out_tiles, out_coords)
         query_partitions = (query_source, s_query_target) if const_expr(score_barriers is None) else None
-        score_copy = (load_scores, score_source, s_score_target) if const_expr(score_barriers is None and mScores is not None) else None
         tail = (query_row_coords, out_row_coords, T) if const_expr(self.is_ragged) else None
-        prefetch = (load_chunk, query_partitions, score_copy, tail)
+        prefetch = (load_chunk, query_partitions, tail)
 
         for chunk_idx in cutlass.range(num_chunks, unroll=1):
             stage_idx, double_buffer_idx = chunk_idx % STATE_STAGES, chunk_idx % 2
-            self.output_step((chunk_idx, stage_idx, double_buffer_idx, num_chunks), buffers, matrix_ops, store_info, prefetch, mScores is not None, score_barriers)
+            self.output_step((chunk_idx, stage_idx, double_buffer_idx, num_chunks), buffers, matrix_ops, store_info, prefetch, score_barriers)
 
     @cute.jit
-    def output_step(self, chunk_coords, buffers, matrix_ops, store_info, prefetch, has_scores: cutlass.Constexpr[bool], score_barriers):
+    def output_step(self, chunk_coords, buffers, matrix_ops, store_info, prefetch, score_barriers):
         chunk_idx, stage_idx, double_buffer_idx, num_chunks = chunk_coords
         s_key, s_query, s_state, s_residual, s_out, s_gate_cum, s_scores = buffers
         mma, mma_thread, load_a, load_b, store_c = matrix_ops
         store_out, out_tiles, out_coords = store_info
-        load_chunk, query_partitions, score_copy, tail = prefetch
+        load_chunk, query_partitions, tail = prefetch
         threads = self.output_threads
         if const_expr(score_barriers is None):
             query_source, s_query_target = query_partitions
-            if const_expr(has_scores):
-                load_scores, score_source, s_score_target = score_copy
             if const_expr(self.is_ragged):
                 query_row_coords, out_row_coords, T = tail
             if chunk_idx + 1 < num_chunks:
@@ -812,8 +800,6 @@ class ChunkStateOutput:
                     copy_gdr_rows(load_chunk, query_source[None, None, None, chunk_idx + 1], s_query_target[None, None, None, 1 - double_buffer_idx], query_row_coords, T - (chunk_idx + 1) * CHUNK_ROWS, True)
                 else:
                     cute.copy(load_chunk, query_source[None, None, None, chunk_idx + 1], s_query_target[None, None, None, 1 - double_buffer_idx])
-                    if const_expr(has_scores):
-                        cute.copy(load_scores, score_source[None, None, None, chunk_idx + 1], s_score_target[None, None, None, 1 - double_buffer_idx])
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(1)
         else:
@@ -829,7 +815,7 @@ class ChunkStateOutput:
         gemm(mma, acc_state_output, mma_thread.make_fragment_A(mma_thread.partition_A(s_query_chunk)), mma_thread.make_fragment_B(mma_thread.partition_B(s_state_chunk)), load_a.partition_S(s_query_chunk), load_b.partition_S(s_state_chunk), load_a, load_b)
         acc_local_output = cute.make_rmem_tensor(mma_thread.partition_shape_C((CHUNK_ROWS, STATE_COLS)), Float32)
         acc_local_output.fill(0.0)
-        if const_expr(has_scores):
+        if const_expr(score_barriers is not None):
             s_score_chunk = s_scores[None, None, double_buffer_idx]
             gemm(
                 mma, acc_local_output, mma_thread.make_fragment_A(mma_thread.partition_A(s_score_chunk)), mma_thread.make_fragment_B(mma_thread.partition_B(s_residual_chunk)), load_a.partition_S(s_score_chunk),
@@ -910,7 +896,8 @@ def compute_gdr_state_output(q: torch.Tensor, k: torch.Tensor, w: torch.Tensor, 
     Return a fresh BF16 output shaped like U from the given FP32 initial state or zero.
     Queries and keys are contiguous BF16 (1, T, H, 128). W and U are contiguous BF16
     (1, T, HV, 128), the cumulative gate is FP32 (1, T, HV), and an initial state,
-    if given, is contiguous FP32 (HV, 128, 128). Optional BF16 scores are (1, T, HV, 64).
+    if given, is contiguous FP32 (HV, 128, 128). The aligned TMA path takes precomputed
+    BF16 scores of shape (1, T, HV, 64) and starts from zero state.
     """
     _, T, num_key_heads, _ = k.shape
     num_value_heads = u.shape[2]
