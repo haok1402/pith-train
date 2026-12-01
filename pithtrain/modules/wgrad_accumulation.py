@@ -61,11 +61,11 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
             if group in seen_groups:
                 continue
             seen_groups.add(group)
-            if lazy and group.mp_policy.reduce_dtype not in (None, torch.float32):
-                raise ValueError("First-write wgrad requires FP32 gradient reduction")
             pairs = []
             for fsdp_param in group.fsdp_params:
                 assert isinstance(fsdp_param, FSDPParam)
+                if lazy and fsdp_param.mp_policy.reduce_dtype not in (None, torch.float32):
+                    raise ValueError("First-write wgrad requires FP32 gradient reduction")
                 owner = fsdp_param._module_info.module
                 if fsdp_param._module_info.param_name != "weight":
                     continue
