@@ -10,8 +10,8 @@ install_wgrad_accumulation connects these layers to FSDP2 after fully_shard by e
 of each parameter group:
 - pre_backward allocates and zeroes main_grad at the first backward of the step. Direct dense
   BF16 training instead allocates on the first write and uses a zero buffer for an unused weight.
-- post_backward, when the group reduces, hands main_grad to FSDP2 as the gradient of the parameter
-  and releases its memory once FSDP2 has copied it into the reduce-scatter input.
+- post_backward, when the group reduces, hands main_grad to FSDP2 as the gradient of the parameter.
+  An eligible LM head uses this buffer directly as the reduce-scatter input.
 
 main_grad keeps the same tensor object across steps, so compiled graphs that take it as an input
 stay valid. Without install, main_grad is None and the layer behaves like its torch.nn version.
@@ -32,8 +32,14 @@ from typing import Any, Dict, List, Tuple
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule, fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
+    DefaultReduceScatter,
+    _default_reduce_scatter_input_fn,
+)
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.tensor import Shard
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from pithtrain.contexts import training
 from pithtrain.kernels import (
@@ -48,12 +54,67 @@ from pithtrain.operators.main_grad import MAIN_GRADS
 __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumulation"]
 
 
+class _HeadReduceScatterInput(TorchDispatchMode):
+    """
+    Replace FSDP2's input allocation and packing for one eligible head reduction.
+    """
+
+    def __init__(self, group: FSDPParamGroup) -> None:
+        self.group = group
+        self.grad = None
+        self.flat = None
+
+    def prepare(self, params, grads, world_size):
+        # FSDP2 2.15 calls this immediately before allocating and packing the input.
+        sizes = _default_reduce_scatter_input_fn(params, grads, world_size)
+        if (
+            len(grads) == 1
+            and type(params[0].fsdp_placement) is Shard
+            and params[0].fsdp_placement.dim == 0
+            and type(self.group._reduce_scatter_comm) is DefaultReduceScatter
+        ):
+            (grad,) = grads
+            if grad.numel() and grad.is_contiguous() and grad.size() == sizes[0]:
+                self.grad = grad
+        return sizes
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        grad = self.grad
+        if grad is not None:
+            if (
+                func is torch.ops.aten.empty.memory_format
+                and self.flat is None
+                and args[0] == [grad.numel()]
+                and kwargs.get("dtype") == grad.dtype
+                and kwargs.get("device") == grad.device
+            ):
+                if grad.is_cuda:
+                    # main_grad's storage is shrunk after post_backward. Keep its allocation
+                    # live on the collective stream until the allocator's event completes.
+                    grad.record_stream(self.group.comm_ctx.reduce_scatter_stream)
+                self.flat = grad.view(-1)
+                return self.flat
+            if (
+                func is torch.ops.fsdp.chunk_cat_mixed_dtype.default
+                and self.flat is not None
+                and args[0][0] is grad
+                and kwargs["out"].data_ptr() == self.flat.data_ptr()
+            ):
+                return None
+        return func(*args, **kwargs)
+
+    def __exit__(self, *args):
+        self.grad = self.flat = None
+        return super().__exit__(*args)
+
+
 def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     """
     Give each BF16Linear, GroupedLinear and FP8GroupedLinear weight managed by FSDP a main_grad.
     """
     seen_groups = set()
-    for module in model.modules():
+    for name, module in model.named_modules():
         if not isinstance(module, FSDPModule):
             continue
         for group in fully_shard.state(module)._fsdp_param_groups:
@@ -85,7 +146,12 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 owner.main_grad.untyped_storage().resize_(0)
                 pairs.append((fsdp_param, owner.main_grad))
             if pairs:
-                _attach_main_grads(group, pairs, lazy=lazy)
+                head = (
+                    name.rsplit(".", 1)[-1] == "lm_head"
+                    and len(group.fsdp_params) == 1
+                    and pairs[0][0]._module_info.module is module
+                )
+                _attach_main_grads(group, pairs, lazy=lazy, head=head)
 
 
 def _attach_main_grads(
@@ -93,11 +159,16 @@ def _attach_main_grads(
     pairs: List[Tuple[FSDPParam, torch.Tensor]],
     *,
     lazy: bool = False,
+    head: bool = False,
 ) -> None:
     """
     Make the group reduce main_grad in place of a .grad.
     """
     orig_pre_backward, orig_post_backward = group.pre_backward, group.post_backward
+    direct_input = None
+    if head and group._prepare_reduce_scatter_inputs is _default_reduce_scatter_input_fn:
+        direct_input = _HeadReduceScatterInput(group)
+        group._prepare_reduce_scatter_inputs = direct_input.prepare
 
     def pre_backward(*args: Any) -> None:
         for _, main_grad in pairs:
@@ -127,8 +198,11 @@ def _attach_main_grads(
                 main_grad.add_(param.grad)
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.
             param.grad = main_grad.contiguous()
-        orig_post_backward(*args)
-        # FSDP2 has copied main_grad into the reduce-scatter input on this stream.
+        if direct_input is None:
+            orig_post_backward(*args)
+        else:
+            with direct_input:
+                orig_post_backward(*args)
         for _, main_grad in pairs:
             main_grad.untyped_storage().resize_(0)
 
