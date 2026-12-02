@@ -16,9 +16,8 @@ allocated. MFU is throughput × model FLOPs per token / 989.4 TFLOP/s (H200 dens
 per token from Megatron's `num_floating_point_operations`.
 
 The Qwen3.5-9B and Qwen3.5-27B cases use 48,725,753,856 and 157,065,412,608 model FLOPs per token,
-respectively. Synthetic
-initialization builds a full FP32 model in host memory on each rank. The 9B case uses about 35 GiB
-of host memory per rank.
+respectively. Synthetic initialization builds a full FP32 model in host memory on each rank. The 9B
+case uses about 35 GiB of host memory per rank.
 
 The dense BF16 measurements used CPU-staged seed weights. Each rank loaded its FP32 shard
 with sequential reads.
