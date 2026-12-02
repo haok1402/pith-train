@@ -15,13 +15,13 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def prepare(model: nn.Module) -> None:
     """
-    Shard with FSDP2 over all data-parallel ranks in groups of eight decoder layers, plus the
+    Shard with FSDP2 over all data-parallel ranks in groups of four decoder layers, plus the
     embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
     bf16, fp32 = torch.bfloat16, torch.float32
     mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False)
-    for layers in batched(model.layers, 8):
+    for layers in batched(model.layers, 4):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)
     for module in (model.embed_tokens, model.lm_head):
         fully_shard(module, mp_policy=mp, reshard_after_forward=True)
