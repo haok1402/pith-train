@@ -10,7 +10,6 @@ import numpy as np
 import torch
 import torch.distributed.fsdp
 import torch.nn as nn
-from torch.distributed._composable import checkpoint
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.optim import AdamW, Optimizer
@@ -23,11 +22,7 @@ from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
-from pithtrain.models.qwen35_moe import (
-    Qwen35MoeRotaryEmbedding,
-    Qwen35MoeTextStage,
-    selective_recompute_contexts,
-)
+from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
 from pithtrain.modules import imbalance
 from pithtrain.modules.fp8_param_gather import (
     install_fp8_param_gather,
@@ -55,7 +50,6 @@ __all__ = [
     "make_constant_scheduler",
     "init_weights",
     "apply_fsdp",
-    "checkpoint_qwen35_gdn",
     "setup_model",
     "offload_training_state",
     "reload_training_state",
@@ -389,13 +383,6 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
             param.copy_(weight)
 
 
-def checkpoint_qwen35_gdn(stage: Qwen35MoeTextStage) -> None:
-    """Apply the Gated DeltaNet policy for unpacked DualPipeV training."""
-    for layer in stage.layers.values():
-        if layer.is_linear:
-            checkpoint(layer.linear_attn, context_fn=selective_recompute_contexts)
-
-
 def setup_model(cfg: TrainingCfg) -> None:
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
@@ -472,10 +459,6 @@ def setup_model(cfg: TrainingCfg) -> None:
 
     modules.append(ModelClass(module_config, phase=0))
     modules.append(ModelClass(module_config, phase=1))
-
-    for stage in modules:
-        if isinstance(stage, Qwen35MoeTextStage):
-            checkpoint_qwen35_gdn(stage)
 
     modules = nn.Sequential(*modules)
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
