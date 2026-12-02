@@ -36,9 +36,8 @@ def customize(model: nn.Module) -> None:
     for i, layer in enumerate(model.layers):
         target = layer if i < len(model.layers) - 12 else layer.mlp
         checkpoint(target, context_fn=selective, preserve_rng_state=False)
-    mp = MixedPrecisionPolicy(
-        param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
-    )
+    bf16, fp32 = torch.bfloat16, torch.float32
+    mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False)
     for layers in batched(model.layers, 2):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)
     for module in (model.embed_tokens, model.lm_head):
