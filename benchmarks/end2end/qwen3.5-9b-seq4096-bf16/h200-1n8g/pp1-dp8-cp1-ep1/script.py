@@ -21,7 +21,6 @@ def customize(model: nn.Module) -> None:
     embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
-    # Inputs are already BF16, so FSDP's input cast does nothing.
     mp = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
     )
