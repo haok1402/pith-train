@@ -18,12 +18,10 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def customize(model: nn.Module) -> None:
     """
-    Recompute: selective activation checkpointing saves the matmul, Gated DeltaNet and FA4 forward
-    outputs. The first 52 of 64 layers replay the rest of each layer, the fewest that fit in
-    memory; the last 12 replay only the MLP.
-
-    Sharding: FSDP2 over all data-parallel ranks, in groups of two decoder layers plus the
-    embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
+    Selectively checkpoint the first 52 of 64 decoder layers, the fewest that fit in memory, and
+    the MLPs of the last 12, saving the matmul, Gated DeltaNet and FA4 forward outputs. Shard with
+    FSDP2 over all data-parallel ranks in groups of two decoder layers, plus the embedding, the LM
+    head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
     saved_ops = [

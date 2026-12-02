@@ -15,7 +15,7 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def customize(model: nn.Module) -> None:
     """
-    Sharding: FSDP2 over all data-parallel ranks, in groups of eight decoder layers plus the
+    Shard with FSDP2 over all data-parallel ranks in groups of eight decoder layers, plus the
     embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
     """
     model = cast(Qwen35TextModel, model)
