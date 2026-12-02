@@ -128,7 +128,7 @@ def _attach_main_grads(
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.
             param.grad = main_grad.contiguous()
         orig_post_backward(*args)
-        # FSDP2 has copied main_grad into the reduce-scatter input on this stream.
+        # FSDP has packed main_grad or registered the direct reduce-scatter reader stream.
         for _, main_grad in pairs:
             main_grad.untyped_storage().resize_(0)
 

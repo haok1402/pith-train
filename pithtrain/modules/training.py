@@ -29,6 +29,7 @@ from pithtrain.modules.fp8_param_gather import (
     install_raw_fp8_param_gather,
 )
 from pithtrain.modules.fsdp_forward import install_lean_hooks, register_fsdp_forward_method
+from pithtrain.modules.fsdp_no_copy import enable_fsdp_no_copy
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
 from pithtrain.modules.wgrad_accumulation import (
@@ -230,6 +231,9 @@ class TrainingCfg(SlottedDefault):
     """
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
+
+    fsdp_no_copy: bool = False
+    """Use direct NCCL endpoints for eligible FSDP2 parameter groups."""
 
     init_std: float = 0.02
 
@@ -441,6 +445,8 @@ def setup_model(cfg: TrainingCfg) -> None:
         if not from_hf:
             init_dense_weights(model, module_config, cfg)
         install_wgrad_accumulation(model, lazy=True)
+        if cfg.fsdp_no_copy:
+            enable_fsdp_no_copy(model)
         training.model = model
         return
 
@@ -466,6 +472,8 @@ def setup_model(cfg: TrainingCfg) -> None:
     install_wgrad_accumulation(modules)
     install_raw_main_grad(modules)  # gpt-oss raw expert weights; no-op elsewhere
     install_side_grads(modules)  # after the main_grad installs: its post_backward runs first
+    if cfg.fsdp_no_copy:
+        enable_fsdp_no_copy(modules)
 
     # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
