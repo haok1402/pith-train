@@ -41,7 +41,7 @@ from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
 
 __all__ = [
-    "Customize",
+    "Prepare",
     "TrainingCfg",
     "is_muon_param",
     "make_muon_optimizer",
@@ -58,7 +58,7 @@ __all__ = [
 
 PIPELINE_STAGES = (DeepSeekV2Stage, GptOssStage, Qwen3MoeStage, Qwen35MoeTextStage, Qwen35TextStage)
 
-type Customize = Callable[[nn.Module], None]
+type Prepare = Callable[[nn.Module], None]
 
 
 def is_muon_param(name: str, param: torch.Tensor) -> bool:
@@ -170,7 +170,7 @@ class TrainingCfg(SlottedDefault):
     make_constant_scheduler or your own.
     """
 
-    customize: Customize | None = None
+    prepare: Prepare | None = None
     """
     Transform the model in place before its weights are allocated, for example to add activation
     checkpointing or to shard it with FSDP2. The model is on the meta device when this runs, so
@@ -406,7 +406,7 @@ def setup_model(cfg: TrainingCfg) -> None:
             f"splits the sequence into 2*cp_size equal chunks"
         )
 
-    if cfg.customize is not None:
+    if cfg.prepare is not None:
         if module_config.model_type != "qwen3_5_text" or cfg.fp8 or cfg.moe_load_balance_coef:
             raise ValueError("Direct dense training requires BF16 dense Qwen3.5")
         if (distributed.pp_size, distributed.cp_size, distributed.ep_size) != (1, 1, 1):
@@ -415,26 +415,26 @@ def setup_model(cfg: TrainingCfg) -> None:
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
-        cfg.customize(model)
+        cfg.prepare(model)
         if any(param.dtype != torch.float32 for param in model.parameters()):
             raise ValueError("Dense BF16 training requires FP32 master parameters")
         if distributed.dp_size > 1 and not isinstance(model, FSDPModule):
             raise ValueError(
-                f"customize must fully_shard the root model or gradients will not be "
+                f"prepare must fully_shard the root model or gradients will not be "
                 f"reduced across the {distributed.dp_size} data-parallel ranks"
             )
         for name, param in model.named_parameters():
             if not isinstance(param, DTensor):
                 if distributed.dp_size > 1 and param.requires_grad:
-                    raise ValueError(f"customize must fully shard trainable parameter {name}")
+                    raise ValueError(f"prepare must fully shard trainable parameter {name}")
                 continue
             if param.device_mesh.ndim != 1 or param.device_mesh.size() != distributed.dp_size:
                 raise ValueError(
-                    f"customize requires a 1-D mesh spanning all {distributed.dp_size} "
+                    f"prepare requires a 1-D mesh spanning all {distributed.dp_size} "
                     "data-parallel ranks"
                 )
             if param.placements != (Shard(0),):
-                raise ValueError(f"customize must shard {name} with Shard(0)")
+                raise ValueError(f"prepare must shard {name} with Shard(0)")
         _set_gradient_sum(model)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)

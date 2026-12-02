@@ -16,7 +16,7 @@ from pithtrain.modules.training import make_adamw_optimizer, make_constant_sched
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 
-def customize(model: nn.Module) -> None:
+def prepare(model: nn.Module) -> None:
     """
     Selectively checkpoint the first 52 of 64 decoder layers, the fewest that fit in memory, and
     the MLPs of the last 12, saving the matmul, Gated DeltaNet and FA4 forward outputs. Shard with
@@ -55,7 +55,7 @@ training = cfg.training
 training.model = Path("examples/pretrain_lm/qwen3.5-27b")
 training.optimizer = make_adamw_optimizer
 training.scheduler = make_constant_scheduler
-training.customize = customize
+training.prepare = prepare
 training.lr = 1e-5
 training.max_steps = 12
 training.micro_batch_size = 2

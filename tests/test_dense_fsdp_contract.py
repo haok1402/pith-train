@@ -1,4 +1,4 @@
-"""Exercise gradient normalization for a dense customize hook on two data-parallel ranks."""
+"""Exercise gradient normalization for a dense prepare hook on two data-parallel ranks."""
 
 from datetime import timedelta
 from pathlib import Path
@@ -52,7 +52,7 @@ def check_gradients(rank, rendezvous):
         cfg.hf_import_path = cfg.model
         cfg.sequence_length = 4
 
-        def customize(model, *, head_placement=None, mp_policy=MixedPrecisionPolicy()):
+        def prepare(model, *, head_placement=None, mp_policy=MixedPrecisionPolicy()):
             model.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
             fully_shard(model.embed_tokens, mesh=mesh)
             fully_shard(
@@ -63,7 +63,7 @@ def check_gradients(rank, rendezvous):
             for module in (model, model.embed_tokens, model.lm_head):
                 module.set_force_sum_reduction_for_comms(True)
 
-        cfg.customize = customize
+        cfg.prepare = prepare
         with patch.object(training_module.AutoConfig, "from_pretrained", return_value=config):
             training_module.setup_model(cfg)
 
@@ -86,10 +86,10 @@ def check_gradients(rank, rendezvous):
             torch.testing.assert_close(param.grad.full_tensor() / token_count, weights[name].grad)
 
         with patch.object(training_module.AutoConfig, "from_pretrained", return_value=config):
-            cfg.customize = lambda model: customize(model, head_placement=lambda _: Shard(1))
+            cfg.prepare = lambda model: prepare(model, head_placement=lambda _: Shard(1))
             with pytest.raises(ValueError, match=r"lm_head.weight with Shard\(0\)"):
                 training_module.setup_model(cfg)
-            cfg.customize = lambda model: customize(
+            cfg.prepare = lambda model: prepare(
                 model, mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.bfloat16)
             )
             with pytest.raises(ValueError, match="requires FP32 gradient reduction"):
@@ -98,6 +98,6 @@ def check_gradients(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def test_customize_sums_gradients_across_ranks(tmp_path):
+def test_prepare_sums_gradients_across_ranks(tmp_path):
     rendezvous = (tmp_path / "rendezvous").as_uri()
     torch.multiprocessing.spawn(check_gradients, args=(rendezvous,), nprocs=2)

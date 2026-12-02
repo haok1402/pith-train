@@ -13,7 +13,7 @@ from pithtrain.modules.training import make_adamw_optimizer, make_constant_sched
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 
-def customize(model: nn.Module) -> None:
+def prepare(model: nn.Module) -> None:
     """
     Shard with FSDP2 over all data-parallel ranks in groups of eight decoder layers, plus the
     embedding, the LM head and the root, with BF16 parameters and FP32 gradient reduction.
@@ -40,7 +40,7 @@ training = cfg.training
 training.model = Path("examples/pretrain_lm/qwen3.5-9b")
 training.optimizer = make_adamw_optimizer
 training.scheduler = make_constant_scheduler
-training.customize = customize
+training.prepare = prepare
 training.lr = 1e-5
 training.max_steps = 12
 training.micro_batch_size = 4
