@@ -66,7 +66,14 @@ __all__ = [
     "layer_sizes",
     "min_chunks",
     "overlapped_forward_backward",
+    "set_gradient_sync",
 ]
+
+
+def set_gradient_sync(model: FSDPModule, enabled: bool) -> None:
+    """Set whether an FSDP root and its descendants reshard and synchronize after backward."""
+    model.set_reshard_after_backward(enabled)
+    model.set_requires_gradient_sync(enabled)
 
 
 def layer_sizes(num_layers: int, stage_count: int) -> list[int]:
@@ -551,8 +558,7 @@ class DualPipeV(nn.Module):
         for module in self.module:
             if isinstance(module, FSDPModule):
                 module.set_is_last_backward(False)
-                module.set_reshard_after_backward(False)
-                module.set_requires_gradient_sync(False)
+                set_gradient_sync(module, False)
                 if not self.forward_only:
                     state_ctx = fully_shard.state(module)._state_ctx
                     assert hasattr(state_ctx, "post_backward_final_callback_queued")
@@ -666,8 +672,7 @@ class DualPipeV(nn.Module):
             comm_ctx = fully_shard.state(module)._comm_ctx
             comm_ctx.reduce_scatter_stream = torch.cuda.current_stream()
             module.set_is_last_backward(True)
-            module.set_reshard_after_backward(True)
-            module.set_requires_gradient_sync(True)
+            set_gradient_sync(module, True)
             fsdp_state = fully_shard.state(module)
             for state in fsdp_state._state_ctx.all_states:
                 if state._fsdp_param_group:

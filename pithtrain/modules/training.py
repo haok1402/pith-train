@@ -159,6 +159,12 @@ class TrainingCfg(SlottedDefault):
     micro-batches that make it up.
     """
 
+    defer_gradient_sync: bool = False
+    """
+    Keep dense FSDP parameters unsharded after intermediate backwards and sync gradients
+    on the final micro-batch.
+    """
+
     optimizer: Callable[[TrainingCfg], tuple[Optimizer, ...]]
     """
     Builds the optimizers from this config: make_muon_optimizer, make_adamw_optimizer or your own.
@@ -384,6 +390,9 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
 
 
 def setup_model(cfg: TrainingCfg) -> None:
+    if cfg.defer_gradient_sync and cfg.prepare is None:
+        raise ValueError("defer_gradient_sync requires prepare to fully_shard the dense root")
+
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
@@ -416,6 +425,8 @@ def setup_model(cfg: TrainingCfg) -> None:
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
         cfg.prepare(model)
+        if cfg.defer_gradient_sync and not isinstance(model, FSDPModule):
+            raise ValueError("defer_gradient_sync requires a fully_shard'ed dense root")
         if any(param.dtype != torch.float32 for param in model.parameters()):
             raise ValueError("Dense BF16 training requires FP32 master parameters")
         if distributed.dp_size > 1 and not isinstance(model, FSDPModule):

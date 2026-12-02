@@ -31,6 +31,7 @@ from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
+from pithtrain.pipeline.dualpipev import set_gradient_sync
 
 __all__ = [
     "PretrainLMCfg",
@@ -187,12 +188,13 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         num_tokens = local_count * dp_size * cp_size
     else:
         losses, counts = [], []
-        amp = (
-            nullcontext()
-            if isinstance(model, FSDPModule)
-            else torch.autocast("cuda", torch.bfloat16)
-        )
-        for tokens, labels in get_batch_tensors(cfg, dataset, step, device):
+        fsdp = model if isinstance(model, FSDPModule) else None
+        amp = nullcontext() if fsdp is not None else torch.autocast("cuda", torch.bfloat16)
+        batches = get_batch_tensors(cfg, dataset, step, device)
+        deferred = fsdp if cfg.training.defer_gradient_sync else None
+        for index, (tokens, labels) in enumerate(batches, start=1):
+            if deferred is not None:
+                set_gradient_sync(deferred, index == len(batches))
             with amp:
                 loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
