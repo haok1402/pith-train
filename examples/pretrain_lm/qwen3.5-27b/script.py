@@ -9,7 +9,7 @@ import runpy
 from functools import partial
 from pathlib import Path
 
-from pithtrain.modules.training import make_muon_optimizer, make_wsd_scheduler
+from pithtrain.modules.training import make_wsd_scheduler
 from pithtrain.tasks.pretrain_lm import launch
 
 repo_root = Path(__file__).resolve().parents[3]
@@ -22,10 +22,8 @@ cfg.dataset = Path("workspace/datasets/dclm-baseline/toktxt/qwen3.5")
 
 training = cfg.training
 training.benchmark = False
-training.optimizer = make_muon_optimizer
-kwargs = dict(start_lr=1.0e-5, warmup_ratio=0.03, final_lr=1.0e-5)
+kwargs = dict(start_lr=1.0e-6, warmup_ratio=0.03, final_lr=1.0e-6)
 training.scheduler = partial(make_wsd_scheduler, **kwargs)
-training.lr = 3.0e-4
 training.max_steps = 4096
 training.global_batch_size = 1024
 training.save_interval = 256

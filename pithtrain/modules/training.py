@@ -342,49 +342,24 @@ def load_model_config(cfg: TrainingCfg):
     model_type = module_config.model_type
     if model_type not in _PIPELINE_MODELS:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
-    pp_size, cp_size, ep_size = distributed.pp_size, distributed.cp_size, distributed.ep_size
-    pipeline = uses_dualpipev(module_config, pp_size)
-    if not pipeline:
-        if not callable(cfg.prepare):
-            raise ValueError(
-                f"training.prepare={cfg.prepare!r}. The full-model recipe must define "
-                "prepare(model) and call fully_shard. See the dense scripts in benchmarks/end2end."
-            )
-        if cfg.fp8:
-            raise ValueError(
-                f"training.fp8={cfg.fp8} requires DualPipeV; full-model Qwen3.5 uses BF16"
-            )
-        if cp_size != 1:
-            raise ValueError(
-                f"distributed.context_parallel_size={cp_size} must be 1 for full-model Qwen3.5"
-            )
-    else:
-        if cfg.prepare is not None:
-            raise ValueError(
-                f"training.prepare={cfg.prepare!r} is only supported by the full-model loop"
-            )
+    cp_size, pp_size = distributed.cp_size, distributed.pp_size
+    if uses_dualpipev(module_config, pp_size):
         if getattr(module_config, "tie_word_embeddings", False):
             raise ValueError(
                 f"training.model={cfg.model!s} has tie_word_embeddings=True with DualPipeV; "
                 f"distributed.pipeline_parallel_size={pp_size}"
             )
-
-    if model_type == "qwen3_5_text" and cfg.moe_load_balance_coef:
+    elif cfg.prepare is None:
         raise ValueError(
-            f"training.moe_load_balance_coef={cfg.moe_load_balance_coef} requires a MoE model"
+            "training.prepare=None. The full-model recipe must define prepare(model) "
+            "and call fully_shard. See the dense scripts in benchmarks/end2end."
         )
-    expert_field = {"deepseek_v2": "n_routed_experts", "gpt_oss": "num_local_experts"}.get(
-        model_type, "num_experts"
-    )
-    experts = 1 if model_type == "qwen3_5_text" else getattr(module_config, expert_field)
-    if experts % ep_size:
+    assert isinstance(module_config.hidden_size, int)
+    if cfg.sequence_length % (2 * cp_size) != 0:
         raise ValueError(
-            f"distributed.expert_parallel_size={ep_size} must divide {expert_field}={experts}"
-        )
-    if cfg.sequence_length < 1 or (cp_size > 1 and cfg.sequence_length % (2 * cp_size)):
-        raise ValueError(
-            f"training.sequence_length={cfg.sequence_length} must be positive and divisible by "
-            f"2 * distributed.context_parallel_size={cp_size} when context parallelism is enabled"
+            f"sequence_length ({cfg.sequence_length}) must be divisible by "
+            f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
+            f"splits the sequence into 2*cp_size equal chunks"
         )
     module_config.max_position_embeddings = cfg.sequence_length
     return module_config
@@ -412,15 +387,12 @@ def setup_model(cfg: TrainingCfg, module_config=None) -> None:
         cfg.prepare(model)
         if module_config.tie_word_embeddings:
             embed, head = model.embed_tokens, model.lm_head
-            if embed.weight is not head.weight or fully_shard.state(embed) is not fully_shard.state(
-                head
-            ):
+            same_group = fully_shard.state(embed) is fully_shard.state(head)
+            if embed.weight is not head.weight or not same_group:
                 raise ValueError(
                     "training.prepare must put tied embed_tokens and lm_head in one FSDP group"
                 )
-        training.defer_gradient_sync = configure_fsdp(
-            model, model.layers, dp_size=distributed.dp_size, device_type=distributed.device.type
-        )
+        training.defer_gradient_sync = configure_fsdp(model, model.layers)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:

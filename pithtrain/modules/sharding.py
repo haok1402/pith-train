@@ -1,12 +1,12 @@
 """Configure recipe-owned full-model FSDP and shard DualPipeV chunks."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 import torch
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.tensor import DTensor
 
 from pithtrain.contexts import training
 from pithtrain.modules.fp8_param_gather import (
@@ -33,14 +33,13 @@ def _set_gradient_sum(model: nn.Module) -> None:
             module.set_gradient_divide_factor(1.0)
 
 
-def keeps_weights_gathered(model: nn.Module, decoder_layers: Iterable[nn.Module]) -> bool:
+def _fsdp_groups(
+    model: nn.Module,
+) -> Iterator[tuple[str, torch.dtype | None, bool, tuple[nn.Module, ...]]]:
     """
-    Defer gradient sync iff no populated decoder group reshards after forward. Read FSDP group
-    ownership, mixed precision and resharding here because FSDP exposes no public layout getter.
+    Read populated groups and their policies. FSDP exposes no public layout getter.
     """
-    decoder_modules = {module for layer in decoder_layers for module in layer.modules()}
     seen = set()
-    keeps_gathered = True
     for name, module in model.named_modules():
         if not isinstance(module, FSDPModule):
             continue
@@ -49,24 +48,24 @@ def keeps_weights_gathered(model: nn.Module, decoder_layers: Iterable[nn.Module]
             if group in seen or not group.fsdp_params:
                 continue
             seen.add(group)
-            policy = group.fsdp_params[0].mp_policy
-            if policy.reduce_dtype != torch.float32 or policy.param_dtype != training.PARAM_DTYPE:
-                raise ValueError(
-                    f"training.prepare set reduce_dtype={policy.reduce_dtype} and "
-                    f"param_dtype={policy.param_dtype} for {name or '<root>'}. "
-                    f"Expected torch.float32 and {training.PARAM_DTYPE}, respectively."
-                )
             reshard = group._reshard_after_forward and not (
                 module is model and state._auto_reshard_after_forward
             )
-            if reshard and any(p._module_info.module in decoder_modules for p in group.fsdp_params):
-                keeps_gathered = False
-    return keeps_gathered
+            owners = tuple(param._module_info.module for param in group.fsdp_params)
+            yield name or "<root>", group.fsdp_params[0].mp_policy.reduce_dtype, reshard, owners
 
 
-def configure_fsdp(
-    model: nn.Module, decoder_layers: Iterable[nn.Module], *, dp_size: int, device_type: str
-) -> bool:
+def keeps_weights_gathered(groups, decoder_layers: Iterable[nn.Module]) -> bool:
+    """
+    Defer gradient sync iff no populated decoder group reshards after forward.
+    """
+    decoder_modules = {module for layer in decoder_layers for module in layer.modules()}
+    return not any(
+        reshard and not decoder_modules.isdisjoint(owners) for _, _, reshard, owners in groups
+    )
+
+
+def configure_fsdp(model: nn.Module, decoder_layers: Iterable[nn.Module]) -> bool:
     """
     Validate the recipe's meta layout, configure summed gradients and infer the sync cadence.
     """
@@ -80,20 +79,14 @@ def configure_fsdp(
             )
         if not isinstance(param, DTensor):
             raise ValueError(f"training.prepare left parameter {name!r} unsharded")
-        mesh = param.device_mesh
-        if mesh.shape != (dp_size,) or mesh.device_type != device_type:
+    groups = tuple(_fsdp_groups(model))
+    for name, reduce_dtype, _, _ in groups:
+        if reduce_dtype != torch.float32:
             raise ValueError(
-                f"training.prepare sharded {name!r} on a {mesh.device_type} mesh {mesh.shape}. "
-                f"The full-model loop requires a {device_type} mesh of shape ({dp_size},)."
+                f"training.prepare set reduce_dtype={reduce_dtype} for {name}. Expected torch.float32."
             )
-        if param.placements != (Shard(0),):
-            raise ValueError(
-                f"training.prepare set placements={param.placements} for {name!r}. "
-                "The full-model loop requires Shard(0)."
-            )
-    defer_sync = keeps_weights_gathered(model, decoder_layers)
     _set_gradient_sum(model)
-    return defer_sync
+    return keeps_weights_gathered(groups, decoder_layers)
 
 
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:

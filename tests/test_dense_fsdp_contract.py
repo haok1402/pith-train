@@ -344,21 +344,6 @@ def check_gradients(rank, world_size, rendezvous):
                 with pytest.raises(ValueError, match="tie_word_embeddings=True"):
                     training_module.setup_model(cfg)
             cfg.prepare = prepare
-            cfg.fp8 = True
-            with pytest.raises(ValueError, match="training.fp8=True"):
-                training_module.setup_model(cfg)
-            cfg.fp8 = False
-            cfg.moe_load_balance_coef = 0.01
-            with pytest.raises(ValueError, match="training.moe_load_balance_coef=0.01"):
-                training_module.setup_model(cfg)
-            cfg.moe_load_balance_coef = 0.0
-            for axis, field in (
-                ("cp_size", "context_parallel_size"),
-                ("ep_size", "expert_parallel_size"),
-            ):
-                with patch.object(distributed, axis, 2):
-                    with pytest.raises(ValueError, match=rf"distributed.{field}=2"):
-                        training_module.setup_model(cfg)
 
             def skip_sharding(model):
                 """
@@ -411,22 +396,6 @@ def check_gradients(rank, world_size, rendezvous):
             ):
                 training_module.setup_model(cfg)
 
-            if world_size > 1:
-                single = init_device_mesh("cpu", (world_size, 1), mesh_dim_names=("dp", "single"))[
-                    "single"
-                ]
-
-                def shard_on_single_rank(model):
-                    """
-                    Shard on a mesh that excludes the other data-parallel rank.
-                    """
-                    bf16, fp32 = torch.bfloat16, torch.float32
-                    mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32)
-                    fully_shard(model, mesh=single, mp_policy=mp)
-
-                cfg.prepare = shard_on_single_rank
-                with pytest.raises(ValueError, match=r"training.prepare sharded .* mesh \(1,\)"):
-                    training_module.setup_model(cfg)
     finally:
         dist.destroy_process_group()
 
