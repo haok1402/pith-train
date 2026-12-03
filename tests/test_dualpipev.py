@@ -88,6 +88,10 @@ def records_empty(model: DualPipeV) -> bool:
 
 
 def reference_step(chunks, model: DeepSeekV2Stage):
+    """
+    Run each reference micro-batch and its backward in order, returning stacked losses and the model
+    outputs.
+    """
     outputs, losses = [], []
     for i, (micro_x, micro_labels, cu_seqlens) in enumerate(chunks):
         training.current_microbatch = i

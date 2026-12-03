@@ -12,12 +12,23 @@ from pithtrain.operators.linear import BF16Linear
 
 
 class TwoLinears(nn.Module):
+    """
+    Two BF16 projections for testing repeated and skipped weight-gradient contributions.
+    """
+
     def __init__(self):
+        """
+        Create two independent bias-free BF16 projections.
+        """
         super().__init__()
         self.first = BF16Linear(32, 32, bias=False)
         self.second = BF16Linear(32, 32, bias=False)
 
     def forward(self, x, case):
+        """
+        Return the sum of both projections, optionally reusing the first weight or detaching the
+        second branch.
+        """
         first = self.first(x)
         if case == "repeated":
             first = first + self.first(2 * x)
@@ -29,6 +40,9 @@ class TwoLinears(nn.Module):
 
 @pytest.fixture(scope="module")
 def fsdp_mesh():
+    """
+    Provide a one-rank CUDA mesh and tear down its process group after the tests.
+    """
     dist.init_process_group(
         "nccl-legacy",
         store=dist.HashStore(),
@@ -43,6 +57,10 @@ def fsdp_mesh():
 
 
 def weight_grad_bits(mesh, case, lazy, backend):
+    """
+    Return local weight-gradient bits across two steps for the selected case, accumulation mode and
+    backend. Check that the accumulation buffers are released after each step.
+    """
     torch.manual_seed(0)
     model = TwoLinears().cuda()
     if backend is not None:
@@ -68,6 +86,10 @@ def weight_grad_bits(mesh, case, lazy, backend):
 @pytest.mark.parametrize("case", ["default", "deferred", "repeated", "skipped"])
 @pytest.mark.parametrize("backend", [None, "inductor"], ids=["eager", "inductor"])
 def test_first_write_main_grad(fsdp_mesh, case, backend):
+    """
+    Check that lazy first-write accumulation matches zero-then-add bit for bit in eager and compiled
+    backward.
+    """
     with torch._dynamo.config.patch(recompile_limit=16):
         first_write = weight_grad_bits(fsdp_mesh, case, True, backend)
         zero_then_add = weight_grad_bits(fsdp_mesh, case, False, backend)

@@ -27,38 +27,59 @@ __all__ = ["keep_weights_gathered", "reshard_weights"]
 
 @dataclass(frozen=True, slots=True)
 class ShardingPolicy:
+    """
+    Specify whether FSDP2 reshards after forward and how many decoder layers each shard group holds.
+    """
+
     reshard_after_forward: bool
     layers_per_group: int
 
     def __post_init__(self) -> None:
+        """
+        Require a positive integer number of decoder layers per shard group.
+        """
         if type(self.layers_per_group) is not int or self.layers_per_group < 1:
             raise ValueError("layers_per_group must be a positive integer")
 
 
 def keep_weights_gathered(*, layers_per_group: int = 1) -> ShardingPolicy:
-    """Keep weights gathered and reduce gradients at the last backward of each step."""
+    """
+    Keep weights gathered between micro-batches and reduce gradients at the final backward of each
+    step.
+    """
     return ShardingPolicy(False, layers_per_group)
 
 
 def reshard_weights(*, layers_per_group: int = 1) -> ShardingPolicy:
-    """Reshard weights and reduce gradients at each micro-batch's backward."""
+    """
+    Reshard weights after forward and reduce gradients at each micro-batch's backward.
+    """
     return ShardingPolicy(True, layers_per_group)
 
 
 def _mixed_precision(*, cast: bool) -> MixedPrecisionPolicy:
+    """
+    Gather parameters in BF16 and reduce gradients in FP32, with optional forward input casting.
+    """
     bf16, fp32 = training.PARAM_DTYPE, torch.float32
     return MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=cast)
 
 
 def _set_gradient_sum(model: nn.Module) -> None:
-    # The training step normalizes by the global token count.
+    """
+    Set every FSDP module to sum gradients so the training step can normalize by the global token
+    count.
+    """
     for module in model.modules():
         if isinstance(module, FSDPModule):
             module.set_gradient_divide_factor(1.0)
 
 
 def shard_dense(model: nn.Module, policy: ShardingPolicy) -> None:
-    """Shard the decoder groups and model edges over the dense DP world."""
+    """
+    Shard decoder layer groups over the dense data-parallel world. Shard untied model edges
+    separately and keep tied weights together on the root.
+    """
     mp = _mixed_precision(cast=False)
     reshard = policy.reshard_after_forward
     for layers in batched(model.layers, policy.layers_per_group):
@@ -71,7 +92,10 @@ def shard_dense(model: nn.Module, policy: ShardingPolicy) -> None:
 
 
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:
-    """Shard the V-chunks and install their gradient and FP8 gather hooks."""
+    """
+    Shard each V-chunk on the attention mesh and routed experts on the expert mesh. Register staged
+    forwards and gradient hooks, and install FP8 gather hooks when FP8 training is enabled.
+    """
     mp = _mixed_precision(cast=True)
     install_lean_hooks()
     # FSDP2 shards submodules before their parents; the walk stops at a sharded submodule, so

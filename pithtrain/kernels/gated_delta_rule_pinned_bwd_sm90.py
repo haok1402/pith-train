@@ -30,18 +30,30 @@ GRAD_THREADS = 256  # ChunkGradients: 8 warps, 4 along the rows and 2 along the 
 
 
 def make_head_tma_atom(operation, tensor, layout, width):
+    """
+    Build a TMA descriptor for a 64-row head tile of the given width. Present the token-major input
+    as (token, feature, head) without moving data.
+    """
     reordered = cute.make_tensor(tensor.iterator, cute.select(tensor.layout, mode=[0, 2, 1]))  # (token, feature, head)
     return cpasync.make_tiled_tma_atom(operation, reordered, layout, (CHUNK_ROWS, width))
 
 
 @cute.jit
 def load_tma_tile(atom: cute.CopyAtom, source: cute.Tensor, target: cute.Tensor, barrier):
+    """
+    Queue an asynchronous copy of one global tile into the supplied shared tile, with completion
+    tracked by the given barrier.
+    """
     target_partition, source_partition = cpasync.tma_partition(atom, 0, cute.make_layout(1), cute.group_modes(target, 0, 2), cute.group_modes(source, 0, 2))
     cute.copy(atom, source_partition, target_partition, tma_bar_ptr=barrier)
 
 
 @cute.jit
 def store_tma_tile(atom: cute.CopyAtom, source: cute.Tensor, target: cute.Tensor):
+    """
+    Queue an asynchronous copy of one shared tile into the supplied global tile. The caller commits
+    the copy group.
+    """
     source_partition, target_partition = cpasync.tma_partition(atom, 0, cute.make_layout(1), cute.group_modes(source, 0, 2), cute.group_modes(target, 0, 2))
     cute.copy(atom, source_partition, target_partition)
 
@@ -52,6 +64,9 @@ class BwdPrologue:
     """
 
     def __init__(self, H: int, HV: int, ragged: bool = False, tma: bool = False):
+        """
+        Set the key and value head counts and select partial-chunk or TMA handling for the prologue.
+        """
         self.H, self.HV, self.ragged = H, HV, ragged
         self.tma = tma
         self.scale = HEAD_DIM ** -0.5
@@ -80,6 +95,10 @@ class BwdPrologue:
         self, mQ: cute.Tensor, mK: cute.Tensor, mV: cute.Tensor, mDo: cute.Tensor, mGcum: cute.Tensor, mBeta: cute.Tensor, mA: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor,
         mDvLocal: cute.Tensor, mma: cute.TiledMma, chunk_layout: cute.ComposedLayout, a_layout: cute.ComposedLayout, tma_inputs, tma_outputs
     ):
+        """
+        Recompute BF16 W/U and the local value gradient into the supplied output buffers. Each CTA
+        handles one 64-token chunk and value head.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         chunk_idx, head_idx, _ = cute.arch.block_idx()
         key_head_idx = head_idx // (self.HV // self.H)
@@ -114,6 +133,11 @@ class BwdPrologue:
 
     @cute.jit
     def load_inputs(self, coords, inputs, tiles, copies, tma_inputs, ready):
+        """
+        Stage BF16 Q/K/V, output gradients and the saved WY factor, along with FP32 gate and beta.
+        For a partial chunk, zero-pad the BF16 rows and beta and extend the last gate. Return the
+        row mask for stores.
+        """
         tidx, chunk_idx, head_idx, key_head_idx = coords
         mK, mQ, mV, mDo, mA, mGcum, mBeta = inputs
         s_k, s_q, s_v, s_do, s_a, s_gcum, s_beta = tiles
@@ -175,6 +199,10 @@ class BwdPrologue:
 
     @cute.jit
     def compute_local_value_gradient(self, tiles, mma_copies, ready):
+        """
+        Compute the chunk-local value gradient from BF16 Q/K and output gradients and FP32
+        cumulative gates. Overwrite the 64 x 128 shared query tile with the BF16 result.
+        """
         s_k, s_q, _, s_do, _, s_gcum, _ = tiles
         mma, thread_mma, load_a, load_b, load_b_t, store_c = mma_copies
         if const_expr(self.tma):
@@ -215,6 +243,10 @@ class BwdPrologue:
 
     @cute.jit
     def store_local_value_gradient(self, coords, s_q, mDvLocal, store_wide, tma_outputs, tail):
+        """
+        Store the valid rows of the 64 x 128 BF16 local value gradient for this chunk and value
+        head.
+        """
         tidx, chunk_idx, head_idx, _ = coords
         wide_rows, num_valid_rows = tail
         if const_expr(self.tma):
@@ -230,6 +262,10 @@ class BwdPrologue:
 
     @cute.jit
     def recompute_wy_operands(self, coords, tiles, outputs, copies, tma_outputs, tail):
+        """
+        Recompute the BF16 W and U tiles from the saved 64 x 64 WY factor and the gated, beta-scaled
+        operands. Overwrite the shared key and value tiles and store valid output rows.
+        """
         tidx, chunk_idx, head_idx, _ = coords
         s_k, s_v, s_a, s_gcum, s_beta = tiles
         mU, mW = outputs
@@ -283,6 +319,10 @@ class StateRecompute:
         self, mK: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor, mGcum: cute.Tensor, mH: cute.Tensor, mVnew: cute.Tensor, mH0: cute.Tensor, mHt: cute.Tensor, mma: cute.TiledMma,
         ring_layout: cute.ComposedLayout, u_layout: cute.ComposedLayout, h_layout: cute.ComposedLayout, v_layout: cute.ComposedLayout, o_layout: cute.ComposedLayout
     ):
+        """
+        Recompute states from BF16 K and W/U and FP32 cumulative gates for one value head and 32
+        state columns. Write the requested chunk states, residuals and final state.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         column_tile_idx, head_idx, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
@@ -295,6 +335,11 @@ class StateRecompute:
 
     @cute.jit
     def recompute_states(self, coords, inputs, outputs, mma, buffers):
+        """
+        Run the FP32 state recurrence over all chunks starting at zero or the supplied initial
+        state. Write BF16 chunk-entry states in value-first order and BF16 residuals when requested,
+        and optionally write the FP32 final state in key-first order.
+        """
         tidx, column_tile_idx, head_idx = coords
         mK, mW, mU, mGcum = inputs
         mH, mVnew, mH0, mHt = outputs
@@ -354,6 +399,10 @@ class StateRecompute:
 
     @cute.jit
     def prefetch_chunks(self, copies, sources, targets, tail, num_chunks, tidx):
+        """
+        Queue the first BF16 K and W/U tiles and FP32 gates into the shared ring. Commit one copy
+        group for each prefetch slot, including empty slots.
+        """
         for stage in cutlass.range_constexpr(STATE_STAGES - 1):
             if stage < num_chunks:
                 self.load_chunk(copies, sources, targets, tail, stage, stage, tidx)
@@ -361,6 +410,10 @@ class StateRecompute:
 
     @cute.jit
     def load_chunk(self, copies, sources, targets, tail, chunk, stage, tidx):
+        """
+        Queue one chunk of BF16 K and W/U and FP32 gates into the supplied shared ring slot. Partial
+        chunks zero-pad operands and extend the last valid gate.
+        """
         load, load_u, load_gate = copies
         if const_expr(self.ragged):
             rows_wide, rows_narrow, mGcum, s_gcum, head_idx = tail
@@ -376,6 +429,10 @@ class StateRecompute:
 
     @cute.jit
     def recompute_chunk(self, coords, chunk, buffers, views, mma_copies, store_copies, state, outputs, tail):
+        """
+        Update the 128 x 32 FP32 state in place for one chunk. When requested, write the BF16
+        incoming state in value-first order and the valid rows of the BF16 value residual.
+        """
         _, column_tile_idx, head_idx = coords
         s_k, s_w, s_u, s_h, s_vscaled, s_vnew, s_gcum = buffers
         s_h_kv, s_vscaled_t = views
@@ -425,6 +482,10 @@ class StateRecompute:
 
     @cute.jit
     def store_final_state(self, coords, mHt, acc_h, h_coords):
+        """
+        Write the 128 x 32 FP32 final state tile into the supplied (value head, key, value) output
+        view.
+        """
         _, column_tile_idx, head_idx = coords
         for elem in cutlass.range_constexpr(cute.size(acc_h)):
             mHt[head_idx, h_coords[elem][0], column_tile_idx * STATE_COLS + h_coords[elem][1]] = acc_h[elem]
@@ -457,12 +518,19 @@ class StateRecomputeTma:
     stages, gate_tile_width = 2, 4
 
     def __init__(self, H: int, HV: int):
+        """
+        Set the key and value head counts for the full-chunk TMA recurrence.
+        """
         self.H, self.HV = H, HV
         self.num_compute_warps = STATE_THREADS // 32
         self.load_warp = self.num_compute_warps
 
     @cute.jit
     def __call__(self, mK, mW, mU, mGcum, mH, mVnew, stream):
+        """
+        Launch the TMA recurrence on the given stream and fill the BF16 chunk-entry states and value
+        residuals. The sequence length must be a multiple of 64.
+        """
         mmas = (sm90_utils.make_tiled_mma(BFloat16, "K", "K", STATE_COLS), sm90_utils.make_tiled_mma(BFloat16, "MN", "K", STATE_COLS),)
         wide = sm90_utils.make_smem_layout(BFloat16, LayoutEnum.ROW_MAJOR, (CHUNK_ROWS, HEAD_DIM), self.stages, major_mode_size=64)
         narrow = sm90_utils.make_smem_layout(BFloat16, LayoutEnum.ROW_MAJOR, (CHUNK_ROWS, STATE_COLS), self.stages, major_mode_size=STATE_COLS)
@@ -476,6 +544,10 @@ class StateRecomputeTma:
 
     @cute.kernel
     def kernel(self, operands, gates, mH, mVnew, mmas, layouts, num_chunks):
+        """
+        Recompute the dense recurrence for one value head and 32 state columns. Fill the supplied
+        BF16 chunk-entry states and value residuals.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         column_tile_idx, head_idx, _ = cute.arch.block_idx()
         wide, narrow, gate, states, scaled, output = layouts
@@ -501,6 +573,10 @@ class StateRecomputeTma:
 
     @cute.jit
     def load_loop(self, operands, gates, buffers, barriers, num_chunks, coords):
+        """
+        Stream the dense sequence's BF16 operands and FP32 gates through shared TMA slots, reusing
+        each slot after the consumer releases it.
+        """
         tidx, column_tile_idx, head_idx = coords
         full, free = barriers
         key_head_idx = head_idx // (self.HV // self.H)
@@ -512,6 +588,10 @@ class StateRecomputeTma:
 
     @cute.jit
     def load_chunk(self, operands, gates, buffers, barrier, coords, chunk, slot):
+        """
+        Load one chunk's 64 x 128 BF16 K and W tiles, 64 x 32 BF16 U tile and 64 x 4 FP32 gate tile
+        into the shared ring slot.
+        """
         tidx, column_tile_idx, head_idx, key_head_idx = coords
         s_k, s_w, s_u, s_gate_ring = buffers
         (atom_k, coords_k), (atom_w, coords_w), (atom_u, coords_u) = operands
@@ -531,6 +611,10 @@ class StateRecomputeTma:
 
     @cute.jit
     def compute_loop(self, outputs, mmas, buffers, barriers, num_chunks, coords):
+        """
+        Carry the 128 x 32 FP32 state from zero through the dense sequence and write each chunk's
+        BF16 incoming state and value residual.
+        """
         tidx, column_tile_idx, head_idx = coords
         mH, mVnew = outputs
         _, _, _, _, s_h, s_vscaled, s_vnew = buffers
@@ -557,6 +641,10 @@ class StateRecomputeTma:
 
     @cute.jit
     def recompute_chunk(self, output, mmas, buffers, barriers, coords, store_copies, slices, views, state):
+        """
+        Write one chunk's 32 x 128 BF16 incoming state and 64 x 32 BF16 value residual. Advance the
+        FP32 state in place and release the consumed shared input slot.
+        """
         mH, chunk = output
         tidx, column_tile_idx, head_idx = coords
         s_k, s_w, s_u, s_gate_ring, s_h, s_vscaled, s_vnew = buffers
@@ -616,6 +704,10 @@ class StateGradient:
     """
 
     def __init__(self, H: int, HV: int, ragged: bool = False, has_dht: bool = False, has_dh0: bool = False, store_states: bool = True, use_tma: bool = False):
+        """
+        Set head counts, partial-chunk and TMA handling, and the optional state-gradient inputs and
+        outputs for the reverse recurrence.
+        """
         self.H, self.HV, self.ragged = H, HV, ragged
         self.has_dht, self.has_dh0, self.store_states = has_dht, has_dh0, store_states
         self.use_tma = use_tma
@@ -660,6 +752,10 @@ class StateGradient:
         mDh0: cute.Tensor, mma: cute.TiledMma, mma_tf32: cute.TiledMma, tma_inputs, gate_layout, ring_layout: cute.ComposedLayout, cols_layout: cute.ComposedLayout, dh_layout: cute.ComposedLayout,
         du_t_layout: cute.ComposedLayout, du_layout: cute.ComposedLayout
     ):
+        """
+        Run the reverse recurrence for one value head and 32 state columns. Write requested BF16
+        chunk-state gradients and du and the optional FP32 initial-state gradient.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         column_tile_idx, head_idx, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
@@ -711,6 +807,10 @@ class StateGradient:
 
     @cute.jit
     def load_loop(self, inputs, tiles, full, num_chunks, coords):
+        """
+        Load full chunks in reverse order into the shared TMA ring, reusing each slot after the
+        chain releases it.
+        """
         _, _, head_idx = coords
         key_head_idx = head_idx // (self.HV // self.H)
         for step in cutlass.range(num_chunks, unroll=1):
@@ -722,6 +822,10 @@ class StateGradient:
 
     @cute.jit
     def load_reverse_chunk(self, inputs, tiles, barrier, coords, key_head_idx, chunk, slot):
+        """
+        Queue BF16 K/W/Q and gradient tiles and a 64 x 4 FP32 gate tile for one reverse chunk into
+        the supplied shared ring slot.
+        """
         tidx, column_tile_idx, head_idx = coords
         if tidx == self.load_warp * 32:
             cute.arch.mbarrier_arrive_and_expect_tx(barrier, 2 * CHUNK_ROWS * (3 * HEAD_DIM + 2 * GRAD_BV) + 4 * CHUNK_ROWS * 4)
@@ -768,6 +872,10 @@ class StateGradient:
 
     @cute.jit
     def product_loop(self, inputs, mma_tf32, buffers, coords, tma_barriers):
+        """
+        Compute the FP32 query/output product for each chunk in reverse order and publish it to the
+        reverse recurrence. Stage the BF16 operands and FP32 gates when TMA is disabled.
+        """
         mQ, mK, mW, mDo, mDvLocal, mGcum = inputs
         tidx, column_tile_idx, head_idx = coords
         s_k, s_w, s_q, s_dv_local, s_do, _, _, _, s_gcum, s_query_product, s_decay = buffers
@@ -823,6 +931,10 @@ class StateGradient:
 
     @cute.jit
     def compute_query_product(self, mma_tf32, mma_slice, fragments, buffers, stage, step, tidx):
+        """
+        Write the scaled 128 x 32 FP32 product of transposed decayed queries and output gradients
+        into its shared slot. Read the product operands as TF32.
+        """
         thread_mma, a_coords = mma_slice
         r_a, r_b, r_a_tf32, r_b_tf32 = fragments
         s_q, s_do, s_gcum, s_decay, s_query_product = buffers
@@ -851,6 +963,10 @@ class StateGradient:
 
     @cute.jit
     def chain_loop(self, outputs, mma, buffers, coords, num_chunks, tma_barriers):
+        """
+        Carry an FP32 state-gradient tile backward from zero or the supplied final gradient. Write
+        BF16 chunk-state gradients and du when requested, and optionally the FP32 initial gradient.
+        """
         mDh, mDu, mDht, mDh0 = outputs
         tidx, column_tile_idx, head_idx = coords
         _, _, _, _, _, s_dh, s_du_t, s_du, _, _, _ = buffers
@@ -888,6 +1004,10 @@ class StateGradient:
 
     @cute.jit
     def advance_chain(self, step, num_chunks, coords, outputs, state, shared, copies, tma_barriers):
+        """
+        Advance a 128 x 32 FP32 state gradient backward through one chunk in place. When requested,
+        write the BF16 exit-state gradient in value-first order and the valid rows of BF16 du.
+        """
         _, column_tile_idx, head_idx = coords
         chunk_outputs, tail = outputs
         if const_expr(self.store_states):
@@ -956,10 +1076,16 @@ class StateGradient:
 
 
 def select_chunk_tile(tensor, head_idx, chunk_idx):
+    """
+    Return a 64 x 128 view of one head and token chunk in a (token, head, feature) tensor.
+    """
     return cute.local_tile(tensor[None, head_idx, None], (CHUNK_ROWS, HEAD_DIM), (chunk_idx, 0))
 
 
 def transpose_tile(s_tile, num_rows, num_cols):
+    """
+    Return a transposed logical view with the given dimensions, sharing the original tile storage.
+    """
     return cute.composition(s_tile, cute.make_ordered_layout((num_rows, num_cols), order=(1, 0)))
 
 
@@ -999,6 +1125,9 @@ class ChunkGradients:
     """
 
     def __init__(self, H: int, HV: int, ragged: bool = False, use_tma: bool = False):
+        """
+        Set the head counts and select partial-chunk or TMA handling for the final gradient kernel.
+        """
         self.H, self.HV, self.ragged = H, HV, ragged
         self.use_tma = use_tma
         self.scale = HEAD_DIM ** -0.5
@@ -1012,6 +1141,10 @@ class ChunkGradients:
     ):
         # warpgroup MMAs, the two warpgroups splitting N: (A major, B major) x (N 64 for the
         # (64, 128) products, N 32 for the (64, 64) ones); every operand stays in shared memory
+        """
+        Launch the final gradient kernel over 64-token chunks and value heads. Fill the supplied
+        BF16 query, key, value and beta gradients and FP32 gate gradients.
+        """
         mmas = tuple(sm90_utils.make_tiled_mma(BFloat16, a_major, b_major, tile_n, "SS", atom_layout_mnk=(1, 2, 1)) for a_major, b_major, tile_n in (("K", "MN", HEAD_DIM // 2), ("MN", "MN", HEAD_DIM // 2), ("K", "K", CHUNK_ROWS // 2), ("MN", "MN", CHUNK_ROWS // 2)))
         # row-major tiles whose swizzle atoms also serve their transposed (MN-major) use
         # per warpgroup
@@ -1036,6 +1169,10 @@ class ChunkGradients:
         mBeta: cute.Tensor, mA: cute.Tensor, mDq: cute.Tensor, mDk: cute.Tensor, mDv: cute.Tensor, mDg: cute.Tensor, mDbeta: cute.Tensor, mmas: tuple, chunk_layout: cute.ComposedLayout,
         state_layout: cute.ComposedLayout, square_layout: cute.ComposedLayout, tma_inputs, tma_outputs
     ):
+        """
+        Write one chunk's per-value-head gradients from saved BF16 WY factors, states, operands and
+        output gradients, plus FP32 cumulative gates. Only valid token rows are written.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         chunk_idx, head_idx, _ = cute.arch.block_idx()
         key_head_idx = head_idx // (self.HV // self.H)
@@ -1114,6 +1251,10 @@ class ChunkGradients:
 
     @cute.jit
     def load_inputs(self, coords, inputs, scalars, chunk_tiles, scalar_tiles, copies, tma_inputs, tma_barrier):
+        """
+        Stage the BF16 chunk, state and WY operands and FP32 gates and beta in shared memory. Return
+        the valid-row mask for partial chunks, whose operands and beta are padded with zero.
+        """
         tidx, chunk_idx, head_idx, key_head_idx, warp_idx, _ = coords
         mDu, mDo, mVnew, mK, mQ, mV, mH, mDh, mA = inputs
         mGcum, mBeta = scalars
@@ -1189,6 +1330,10 @@ class ChunkGradients:
 
     @cute.jit
     def load_state_tiles(self, tma_inputs, value_tiles, state_tiles, coords, tma_barrier):
+        """
+        Queue the 64 x 128 BF16 du, do and value-residual tiles and 128 x 128 BF16 state tiles into
+        shared memory on the state barrier.
+        """
         chunk_idx, head_idx = coords
         # CuTe elects the issuing lane inside each copy. The whole
         # producer warp must reach that election after lane 0 arms the barrier.
@@ -1203,6 +1348,10 @@ class ChunkGradients:
 
     @cute.jit
     def load_wy_tiles(self, tma_inputs, tiles, coords, tma_barrier):
+        """
+        Queue the 64 x 128 BF16 K/Q/V tiles and 64 x 64 BF16 WY factor into shared memory on the
+        operand barrier.
+        """
         chunk_idx, head_idx, key_head_idx = coords
         s_k, s_q, s_v, s_a = tiles
         cute.arch.sync_warp()
@@ -1217,6 +1366,10 @@ class ChunkGradients:
 
     @cute.jit
     def accumulate_state_products(self, chunk_tiles, mma_slices, mma_copies, load):
+        """
+        Return FP32 gradient products and a per-thread state-gradient dot product from the BF16
+        state and chunk tiles. Write the BF16 W gradient into shared memory.
+        """
         _, _, _, s_vnew, s_do, s_du, s_h, s_dh, s_dw = chunk_tiles
         mmas, warpgroup_idx, thread_mma, thread_mma_square = mma_slices
         store_c, _, _ = mma_copies
@@ -1247,6 +1400,11 @@ class ChunkGradients:
 
     @cute.jit
     def accumulate_score_gradients(self, tiles, mma_setup, gradients, gate_sums, gate_scales, state_sum, warp_coords, tma_barrier):
+        """
+        Apply gate decay to FP32 score and state contributions and accumulate the score gradients
+        into dq and dk. Store BF16 dq in the shared output-gradient tile and return the gate
+        partials and transpose views.
+        """
         chunk_tiles, wy_tiles, reductions = tiles
         mma_slices, mma_copies, fragment_coords = mma_setup
         accumulators, r_out = gradients
@@ -1312,6 +1470,10 @@ class ChunkGradients:
 
     @cute.jit
     def scale_wy_operands(self, chunk_tiles, wy_tiles, scalars, load):
+        """
+        Fill shared 64 x 128 BF16 tiles with beta-scaled keys and values and beta- and gate-scaled
+        keys for WY backward.
+        """
         _, s_k, s_v, _, _, _, _, _, _ = chunk_tiles
         _, _, _, s_k_beta_gate, s_k_beta, s_v_beta = wy_tiles
         s_gcum, s_beta = scalars
@@ -1330,6 +1492,10 @@ class ChunkGradients:
 
     @cute.jit
     def differentiate_wy_operands(self, tiles, mma_setup, gradients, row_sums, row_scales, value_output):
+        """
+        Backpropagate W and U through the saved BF16 WY factor. Write BF16 dv, accumulate dk and
+        gate and beta partials, and return the strictly lower WY factor gradient.
+        """
         chunk_tiles, wy_tiles = tiles
         mma_slices, mma_copies, square_coords = mma_setup
         accumulators, r_out = gradients
@@ -1389,6 +1555,10 @@ class ChunkGradients:
 
     @cute.jit
     def differentiate_wy_factor(self, tiles, mma_setup, gradients, row_sums, beta_rows, transposes, warp_coords):
+        """
+        Backpropagate the WY factor gradient through the triangular solve. Update the FP32 key
+        gradient and gate and beta partials and write gate column sums to shared memory.
+        """
         chunk_tiles, wy_tiles, reductions = tiles
         mma_slices, mma_copies, square_coords = mma_setup
         accumulators, (acc_da, r_da) = gradients
@@ -1459,6 +1629,10 @@ class ChunkGradients:
 
     @cute.jit
     def store_chunk_tile(self, stores, output_idx: cutlass.Constexpr[int], s_tile, mOut):
+        """
+        Write a shared 64 x 128 BF16 gradient tile to its token-major output. Restrict the store to
+        valid rows for a partial chunk.
+        """
         coords, store_wide, tma_outputs, tail = stores
         _, chunk_idx, head_idx, _, warp_idx, _ = coords
         wide_rows, num_valid_rows = tail
@@ -1475,6 +1649,10 @@ class ChunkGradients:
 
     @cute.jit
     def store_gradients(self, coords, outputs, tiles, stores, fragments, row_sums):
+        """
+        Write BF16 key and beta gradients and the FP32 gate gradient for this chunk and value head.
+        Reduce the row and column partials and store only valid token rows.
+        """
         tidx, chunk_idx, head_idx, _, warp_idx, lane = coords
         mDk, mDg, mDbeta = outputs
         s_q, s_row_sums, s_col_sums = tiles
@@ -1516,6 +1694,10 @@ class ChunkGradients:
 
     @cute.jit
     def scan_gate_gradient(self, mDg, s_row_sums, coords, num_valid_rows):
+        """
+        Write the FP32 reverse inclusive sum of the 64 cumulative gate-gradient contributions. Store
+        only valid rows for a partial chunk.
+        """
         chunk_idx, head_idx, lane = coords
         # Lane l owns rows 2l and 2l + 1, so each shuffle adds a pair of rows.
         even, odd = s_row_sums[2 * lane, 0, 0], s_row_sums[2 * lane + 1, 0, 0]
@@ -1619,6 +1801,11 @@ def state_gradient(q: torch.Tensor, k: torch.Tensor, w: torch.Tensor, do: torch.
 
 
 def launch_state_gradient(name, q, k, w, do, dv_local, g_cum, du, dht):
+    """
+    Run the named reverse recurrence for a batch of one. Return BF16 value-first chunk-state
+    gradients and BF16 du, filling the supplied du buffer if present. The optional final-state
+    gradient is FP32 and key-first.
+    """
     T, H, HV = k.shape[1], k.shape[2], do.shape[2]
     dh = k.new_empty(1, (T + CHUNK_ROWS - 1) // CHUNK_ROWS, HV, HEAD_DIM, HEAD_DIM)
     du = torch.empty_like(do) if du is None else du
@@ -1646,6 +1833,11 @@ def chunk_gradients(
 
 
 def launch_chunk_gradients(name, q, k, v, v_new, do, du, h, dh, g_cum, beta, A, dv):
+    """
+    Launch the named final gradient kernel for a batch of one. Return BF16 dq, dk and dv in
+    token-major value-head order, FP32 dg and BF16 dbeta. Write dv into the supplied buffer when
+    present.
+    """
     T, H, HV = k.shape[1], k.shape[2], v.shape[2]
     dq, dk = q.new_empty(1, T, HV, HEAD_DIM), k.new_empty(1, T, HV, HEAD_DIM)
     dv = torch.empty_like(v) if dv is None else dv
@@ -1669,10 +1861,17 @@ def chunk_gdr_bwd_pinned_sm90(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
 
 
 def has_aligned_tma_inputs(tensors):
+    """
+    Return whether every tensor is contiguous and has a 16-byte-aligned data pointer.
+    """
     return all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in tensors)
 
 
 def launch_dense_prologue(q, k, v, do, g_cum, beta, A, use_folded_tma):
+    """
+    Return fresh token-major BF16 W/U and local value gradients of shape (1, T, HV, 128). Use the
+    dense TMA prologue when requested and the input tiles are aligned.
+    """
     if use_folded_tma and has_aligned_tma_inputs((q, k, v, do, A)):
         T, H, HV = k.shape[1], k.shape[2], v.shape[2]
         w = k.new_empty(1, T, HV, HEAD_DIM)
@@ -1684,6 +1883,10 @@ def launch_dense_prologue(q, k, v, do, g_cum, beta, A, use_folded_tma):
 
 
 def launch_dense_state_recompute(k, w, u, g_cum, use_folded_tma):
+    """
+    Return BF16 value-first chunk-entry states and token-major value residuals from zero state. Use
+    the dense TMA recurrence when requested and its inputs are aligned.
+    """
     if use_folded_tma and has_aligned_tma_inputs((k, w, u, g_cum)):
         T, H, HV = k.shape[1], k.shape[2], u.shape[2]
         h = k.new_empty(1, T // CHUNK_ROWS, HV, HEAD_DIM, HEAD_DIM)
@@ -1695,12 +1898,20 @@ def launch_dense_state_recompute(k, w, u, g_cum, use_folded_tma):
 
 
 def launch_dense_state_gradient(q, k, w, do, dv_local, g_cum, u, use_folded_tma):
+    """
+    Return BF16 value-first chunk-state gradients and du from a zero final gradient. Overwrite the
+    supplied BF16 U buffer with du.
+    """
     if use_folded_tma and has_aligned_tma_inputs((q, k, w, do, dv_local, g_cum)):
         return launch_state_gradient("state_gradient_loader", q, k, w, do, dv_local, g_cum, u, None)
     return state_gradient(q, k, w, do, dv_local, g_cum, du=u)
 
 
 def launch_dense_chunk_gradients(q, k, v, v_new, do, du, h, dh, g_cum, beta, A, dv_local, use_folded_tma):
+    """
+    Return per-value-head BF16 query, key, value and beta gradients and the FP32 gate gradient.
+    Overwrite the supplied local value-gradient buffer with dv.
+    """
     name = "chunk_gradients"
     if use_folded_tma and has_aligned_tma_inputs((du, do, v_new, h, dh, k, q, v, A)):
         name = "chunk_gradients_epilogue"

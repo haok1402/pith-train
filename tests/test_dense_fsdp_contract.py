@@ -16,6 +16,10 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
 
 def check_gradients(rank, world_size, rendezvous):
+    """
+    Check dense FSDP2 sharding, gradients, optimizer state, tied weights and configuration
+    validation on one CPU worker rank.
+    """
     with (
         patch("torch.cuda.get_device_capability", return_value=(9, 0)),
         patch("torch.cuda.current_device", return_value=0),
@@ -34,17 +38,33 @@ def check_gradients(rank, world_size, rendezvous):
     from pithtrain.contexts import distributed, training
 
     class Decoder(nn.Module):
+        """
+        A BF16 decoder fixture with an unused projection and a repeated weight use in the first
+        layer.
+        """
+
         def __init__(self, config, idx):
+            """
+            Build the used and unused projections and record whether this is the first layer.
+            """
             super().__init__()
             self.linear = BF16Linear(config.hidden_size, config.hidden_size, bias=False)
             self.unused = BF16Linear(config.hidden_size, config.hidden_size, bias=False)
             self.idx = idx
 
         def forward(self, hidden, rotary):
+            """
+            Project hidden states and reuse the same projection in a residual branch for the first
+            layer.
+            """
             hidden = self.linear(hidden)
             return hidden + self.linear(hidden) if self.idx == 0 else hidden
 
     def cpu_accumulate(main_grad, a, b, lazy=False):
+        """
+        Provide a CPU reference that allocates a released main_grad buffer and adds the FP32 matrix
+        product in place.
+        """
         storage = main_grad.untyped_storage()
         if storage.nbytes() == 0:
             storage.resize_(main_grad.numel() * main_grad.element_size())
@@ -79,9 +99,15 @@ def check_gradients(rank, world_size, rendezvous):
         cfg.sequence_length = 4
 
         def groups(module):
+            """
+            Return the FSDP parameter groups registered for a module.
+            """
             return fully_shard.state(module)._fsdp_param_groups
 
         def setup_legacy(reshard):
+            """
+            Build the manually sharded CPU reference model for the selected forward reshard policy.
+            """
             with torch.device("meta"):
                 model = qwen35.Qwen35TextModel(config)
             mp = MixedPrecisionPolicy(
@@ -102,6 +128,10 @@ def check_gradients(rank, world_size, rendezvous):
             return model
 
         def run(model, optimizer, steps, n_microbatches, toggle):
+            """
+            Run training steps with rank-local token counts and return local gradients before
+            normalization and after clipping.
+            """
             results = []
             for step in range(steps):
                 for mb in range(n_microbatches):
@@ -123,6 +153,10 @@ def check_gradients(rank, world_size, rendezvous):
             return results
 
         def check_tied_weights():
+            """
+            Check tied embedding and output weights share one FSDP gradient buffer, match FP32
+            reference accumulation and stay tied across checkpoint load.
+            """
             from torch.nn import functional as F
 
             from pithtrain.modules.checkpoint import CheckpointState
@@ -142,6 +176,10 @@ def check_gradients(rank, world_size, rendezvous):
             assert sum(p.sharded_param is model.embed_tokens.weight for p in root.fsdp_params) == 1
 
             def plain_embedding(model):
+                """
+                Install a plain embedding in the reference model while preserving the tied weight
+                parameter.
+                """
                 embed = nn.Embedding(config.vocab_size, config.hidden_size, device="meta")
                 embed.weight = model.embed_tokens.weight
                 model.embed_tokens = embed
@@ -242,6 +280,10 @@ def check_gradients(rank, world_size, rendezvous):
                     ref_optim = torch.optim.AdamW(legacy.parameters(), lr=0.01, foreach=False)
 
                     def toggle_legacy(last):
+                        """
+                        Set the reference model's backward reshard and synchronization boundary when
+                        it keeps weights gathered.
+                        """
                         if not reshard:
                             set_gradient_sync(legacy, last)
 
@@ -297,5 +339,8 @@ def check_gradients(rank, world_size, rendezvous):
 
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_dense_sharding_contract(tmp_path, world_size):
+    """
+    Run the dense FSDP contract checks with the requested number of CPU ranks.
+    """
     rendezvous = (tmp_path / "rendezvous").as_uri()
     torch.multiprocessing.spawn(check_gradients, args=(world_size, rendezvous), nprocs=world_size)

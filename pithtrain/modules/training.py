@@ -52,6 +52,10 @@ type Prepare = Callable[[nn.Module], None]
 
 
 def is_muon_param(name: str, param: torch.Tensor) -> bool:
+    """
+    Return whether a parameter belongs to the Muon group. Exclude scalars, vectors, biases and
+    embedding, output head and router weights.
+    """
     if param.ndim < 2:
         return False
     if name.endswith(".bias") or name.endswith("_bias"):
@@ -314,6 +318,10 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
 
 
 def setup_model(cfg: TrainingCfg) -> None:
+    """
+    Build and publish the configured training model. Use direct FSDP2 sharding for BF16 dense
+    Qwen3.5 with PP, CP and EP all one, or construct and shard the two local DualPipeV chunks.
+    """
     policy = cfg.sharding
     if policy is None and cfg.prepare is not None:
         raise ValueError("prepare requires a direct dense sharding policy")
@@ -422,7 +430,10 @@ def setup_model(cfg: TrainingCfg) -> None:
 
 
 def set_microbatch_sync(model: FSDPModule, cfg: TrainingCfg, *, last: bool) -> None:
-    """Set the backward reshard and reduction boundary for a dense micro-batch."""
+    """
+    Set whether dense FSDP reshards and reduces gradients on this micro-batch's backward when the
+    policy keeps weights gathered across the step.
+    """
     assert cfg.sharding is not None
     if not cfg.sharding.reshard_after_forward:
         set_gradient_sync(model, last)

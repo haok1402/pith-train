@@ -30,6 +30,10 @@ RECURRENCE_BARRIER, OUTPUT_BARRIER, STATE_FULL_BARRIER, STATE_EMPTY_BARRIER = 1,
 
 @cute.jit
 def make_gdr_input_tma(tensor, layout, width: cutlass.Constexpr[int], row_stride: cutlass.Constexpr[int]):
+    """
+    Build a global-to-shared TMA descriptor for a 64-row tile of the given width. The input has unit
+    column stride and heads packed into the row stride.
+    """
     head_columns = cute.make_tensor(tensor.iterator, cute.make_layout((tensor.shape[0], row_stride), stride=(row_stride, 1)))  # (token, head * width + column)
     return cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), head_columns, layout, (CHUNK_ROWS, width))
 
@@ -138,6 +142,10 @@ def apply_gdr_wy_matrix(mma: cute.TiledMma, mma_thread: cute.ThrMma, load_a: cut
 
 @cute.jit
 def compute_causal_scores(mma, mma_thread, load_a, load_b, s_query, s_key, s_gate_cum):
+    """
+    Return a 64 x 64 BF16 register fragment of causal query-key scores from shared 64 x 128 BF16
+    tiles. Weight each valid score by the FP32 gate decay between its rows.
+    """
     acc_scores = cute.make_rmem_tensor(mma_thread.partition_shape_C((CHUNK_ROWS, CHUNK_ROWS)), Float32)
     acc_scores.fill(0.0)
     gemm(mma, acc_scores, mma_thread.make_fragment_A(mma_thread.partition_A(s_query)), mma_thread.make_fragment_B(mma_thread.partition_B(s_key)), load_a.partition_S(s_query), load_b.partition_S(s_key), load_a, load_b)
@@ -158,10 +166,17 @@ class WyRepresentation:
     Solve A = (I + L)^-1 and form W and U with one CTA per chunk and value head.
     """
     def __init__(self, num_key_heads: int, num_value_heads: int, is_ragged: bool = False):
+        """
+        Set the key and value head counts and whether the WY kernel handles a partial last chunk.
+        """
         self.num_key_heads, self.num_value_heads, self.is_ragged = num_key_heads, num_value_heads, is_ragged
 
     @cute.jit
     def __call__(self, mK: cute.Tensor, mV: cute.Tensor, mGate: cute.Tensor, mBeta: cute.Tensor, mGateCum: cute.Tensor, mWy: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor, stream, mQ=None, mScores=None):
+        """
+        Launch the WY solve over 64-token chunks and value heads on the given stream. Fill the FP32
+        cumulative gates and BF16 inverse and W/U buffers, plus the optional BF16 score buffer.
+        """
         mma_bf16 = cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (4, 1, 1), permutation_mnk=(64, 16, 16))
         mma_tf32 = cute.make_tiled_mma(warp.MmaTF32Op((16, 8, 8)), (1, 1, 1), permutation_mnk=(16, 16, 8))
         chunk_layout = cute.tile_to_shape(get_smem_layout_atom(BFloat16, HEAD_DIM), (CHUNK_ROWS, HEAD_DIM), (0, 1))
@@ -174,6 +189,10 @@ class WyRepresentation:
         self, mK: cute.Tensor, mV: cute.Tensor, mGate: cute.Tensor, mBeta: cute.Tensor, mGateCum: cute.Tensor, mWy: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor, mma_bf16: cute.TiledMma, mma_tf32: cute.TiledMma,
         chunk_layout: cute.ComposedLayout, wy_layout: cute.ComposedLayout, mQ, mScores,
     ):
+        """
+        Fill the cumulative gates, WY inverse and W/U for one 64-token chunk and value head. The
+        inputs are BF16 key/value rows of width 128, FP32 gates and BF16 beta.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         chunk_idx, head_idx, _ = cute.arch.block_idx()
         key_head_idx = head_idx // (self.num_value_heads // self.num_key_heads)
@@ -209,6 +228,11 @@ class WyRepresentation:
 
     @cute.jit
     def load_chunk_inputs(self, mGate, mQ, tiles, buffers, copies, tile_coords):
+        """
+        Queue BF16 key and value loads into 64 x 128 shared tiles, using the value tile for queries
+        when supplied on the aligned path. For a partial chunk, zero-pad the tiles and return the
+        row masks.
+        """
         key_tile, value_tile = tiles
         s_key, s_value = buffers
         load_chunk, _, store_square = copies
@@ -234,6 +258,10 @@ class WyRepresentation:
 
     @cute.jit
     def prepare_chunk_scores(self, mScores, value_tile, buffers, copies, tile_coords, wy_layout, tidx):
+        """
+        When a score buffer is supplied, write the chunk's BF16 causal scores to it and queue the
+        BF16 value load into the query tile's storage. Otherwise wait for the key tile.
+        """
         s_key, s_value, s_lower, s_gate_cum, s_beta = buffers
         load_chunk, _, store_square = copies
         chunk_idx, head_idx, _ = tile_coords
@@ -256,6 +284,10 @@ class WyRepresentation:
 
     @cute.jit
     def solve_chunk_inverse(self, has_scores: cutlass.Constexpr[bool], operands, buffers, mma_tf32, tidx):
+        """
+        Write the 64 x 64 BF16 WY inverse to shared memory from the BF16 keys and FP32 cumulative
+        gate and beta. The FP32 lower-triangle and inverse buffers are scratch.
+        """
         mma_bf16, mma_thread, load_a, load_b, _ = operands
         s_key, s_lower, s_inverse, s_wy, s_gate_cum, s_beta = buffers
         if const_expr(has_scores):
@@ -269,6 +301,10 @@ class WyRepresentation:
 
     @cute.jit
     def form_wy_operands(self, outputs, tiles, buffers, copies, operands, tile_coords, tail):
+        """
+        Write the BF16 WY inverse and W/U operands for this chunk and value head. The inverse has 64
+        columns, W and U have 128, and a partial chunk writes only valid rows.
+        """
         mW, mU = outputs
         key_tile, wy_tile = tiles
         s_key_reload, s_value, s_wy, s_gate_cum, s_beta = buffers
@@ -336,6 +372,10 @@ class WyRepresentation:
 
     @cute.jit
     def compute_triangular_product(self, s_left, s_key, s_triangle, s_gate_cum, s_beta, tidx, use_score: cutlass.Constexpr[bool]):
+        """
+        Fill a shared 64 x 64 tile with decay-weighted dots of BF16 rows. Score mode includes the
+        diagonal. WY mode includes strictly lower entries and scales each row by beta.
+        """
         mma = cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (1, 1, 1), permutation_mnk=(16, 16, 16))
         warp_idx, lane = tidx // 32, tidx % 32
         mma_thread = mma.get_slice(lane)
@@ -479,6 +519,10 @@ class ChunkStateOutput:
     Ragged chunks read zero-padded inputs, repeat the last cumulative gate, and store valid rows.
     """
     def __init__(self, num_key_heads: int, num_value_heads: int, has_initial_state: bool, is_ragged: bool = False):
+        """
+        Set head counts and specialize the recurrence for an optional FP32 initial state and a
+        partial last chunk.
+        """
         self.num_key_heads, self.num_value_heads, self.has_initial_state, self.is_ragged = num_key_heads, num_value_heads, has_initial_state, is_ragged
         self.scale = HEAD_DIM ** -0.5
         self.recurrence_threads, self.output_threads = STATE_THREADS, STATE_THREADS
@@ -487,6 +531,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def __call__(self, mQ: cute.Tensor, mK: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor, mGateCum: cute.Tensor, mOut: cute.Tensor, mInitialState: cute.Tensor, stream, mScores=None):
+        """
+        Launch the recurrence and output on the given stream, writing BF16 output into the supplied
+        buffer. Each CTA handles one value head and 32 of its output columns.
+        """
         mma = cute.make_tiled_mma(warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (4, 1, 1), permutation_mnk=(64, 16, 16))
         layouts = (
             cute.tile_to_shape(get_smem_layout_atom(BFloat16, HEAD_DIM), (CHUNK_ROWS, HEAD_DIM, STATE_STAGES), (0, 1, 2)), cute.tile_to_shape(get_smem_layout_atom(BFloat16, HEAD_DIM), (CHUNK_ROWS, HEAD_DIM, 2), (0, 1, 2)),
@@ -518,6 +566,10 @@ class ChunkStateOutput:
         self, mQ: cute.Tensor, mK: cute.Tensor, mW: cute.Tensor, mU: cute.Tensor, mGateCum: cute.Tensor, mOut: cute.Tensor, mInitialState: cute.Tensor, mma: cute.TiledMma, key_ring_layout: cute.ComposedLayout,
         query_layout: cute.ComposedLayout, wy_value_layout: cute.ComposedLayout, state_layout: cute.ComposedLayout, residual_layout: cute.ComposedLayout, out_layout: cute.ComposedLayout, score_layout, tma_descriptors,
     ):
+        """
+        Write the output for one value head and 32 state columns across all chunks. Consume BF16 Q/K
+        and W/U and FP32 cumulative gates, starting from zero or the supplied FP32 state.
+        """
         tidx, _, _ = cute.arch.thread_idx()
         col_tile_idx, head_idx, _ = cute.arch.block_idx()
         allocator = cutlass.utils.SmemAllocator()
@@ -573,6 +625,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def load_loop(self, descriptors, input_buffers, barriers, tile_coords, num_chunks):
+        """
+        Stream BF16 query, score, key and W/U tiles from global memory into shared slots for one
+        value head and state-column tile. Publish the slots to the recurrence and output groups.
+        """
         col_tile_idx, head_idx = tile_coords
         (query_atom, query_tensor), (score_atom, score_tensor), (key_atom, key_tensor), (wy_key_atom, wy_key_tensor), (wy_value_atom, wy_value_tensor) = descriptors
         s_query, s_scores, s_key, s_wy_key, s_wy_value = input_buffers
@@ -599,6 +655,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def load_step(self, chunk_idx, atoms, tile_pairs, barriers):
+        """
+        Queue the BF16 inputs for one chunk into the shared TMA ring and score slots when the
+        consumers have released them.
+        """
         query_atom, score_atom, key_atom, wy_key_atom, wy_value_atom = atoms
         (s_query_partition, query_partition), (s_score_partition, score_partition), (s_key_partition, key_partition), (s_wy_key_partition, wy_key_partition), (s_wy_value_partition, wy_value_partition) = tile_pairs
         score_ready, score_released, state_ready, state_released = barriers
@@ -651,6 +711,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def recurrence_loop(self, inputs, mInitialState: cute.Tensor, mma: cute.TiledMma, buffers, tidx, tile_coords, tma_barriers):
+        """
+        Carry the 128 x 32 FP32 state tile through all chunks from the optional initial state.
+        Publish each chunk's BF16 incoming state and value residual to the output group.
+        """
         mK, mW, mU, mGateCum = inputs
         col_tile_idx, head_idx = tile_coords
         s_key, s_wy_key, s_wy_value, _, _, _, s_gate_cum = buffers
@@ -698,6 +762,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def recurrence_step(self, chunk_idx, stages, buffers, matrix_ops, acc_state, residual_coords, tma_barriers):
+        """
+        Update the 128 x 32 FP32 state tile in place and publish BF16 incoming state and 64 x 32
+        residual tiles for one chunk.
+        """
         stage_idx, double_buffer_idx = stages
         s_key, s_wy_key, s_wy_value, s_state, s_residual, s_decayed_residual, s_gate_cum = buffers
         mma, mma_thread, load_a, load_b, load_a_t, store_c_t, load_c = matrix_ops
@@ -750,6 +818,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def output_loop(self, tensors, mma: cute.TiledMma, buffers, tidx, tile_coords, num_chunks, score_barriers=None):
+        """
+        Write all BF16 output chunks for one value head and 32 output columns. Read each chunk's
+        incoming state and residual and use precomputed scores when supplied.
+        """
         mQ, mOut = tensors
         col_tile_idx, head_idx = tile_coords
         _, s_query, _, _, _, _, _ = buffers
@@ -785,6 +857,10 @@ class ChunkStateOutput:
 
     @cute.jit
     def output_step(self, chunk_coords, buffers, matrix_ops, store_info, prefetch, score_barriers):
+        """
+        Write the valid rows of a 64 x 32 BF16 output tile from its incoming-state and causal-score
+        contributions, then release the shared inputs for reuse.
+        """
         chunk_idx, stage_idx, double_buffer_idx, num_chunks = chunk_coords
         s_key, s_query, s_state, s_residual, s_out, s_gate_cum, s_scores = buffers
         mma, mma_thread, load_a, load_b, store_c = matrix_ops
@@ -845,6 +921,10 @@ COMPILED: dict[tuple, object] = {}
 
 
 def compile_gdr_wy(num_key_heads: int, num_value_heads: int, is_ragged: bool = False, has_scores: bool = False) -> object:
+    """
+    Compile the SM90 WY kernel for the head counts and optional score output. Its contiguous
+    token-major inputs are BF16 keys, values and beta and FP32 gates, with symbolic token count.
+    """
     T = cute.sym_int()
     key_shape, value_shape, gate_shape = (T, num_key_heads, HEAD_DIM), (T, num_value_heads, HEAD_DIM), (T, num_value_heads)
     key_stride, value_stride, gate_stride = (num_key_heads * HEAD_DIM, HEAD_DIM, 1), (num_value_heads * HEAD_DIM, HEAD_DIM, 1), (num_value_heads, 1)
@@ -858,6 +938,10 @@ def compile_gdr_wy(num_key_heads: int, num_value_heads: int, is_ragged: bool = F
 
 
 def compile_gdr_state_output(num_key_heads: int, num_value_heads: int, has_initial_state: bool, is_ragged: bool = False, has_scores: bool = False) -> object:
+    """
+    Compile the SM90 state and output kernel for the head counts and optional initial state and
+    scores. Its token-major operands are BF16 apart from the FP32 gates and initial state.
+    """
     T = cute.sym_int()
     keys = fake(BFloat16, (T, num_key_heads, HEAD_DIM), (num_key_heads * HEAD_DIM, HEAD_DIM, 1))
     values = fake(BFloat16, (T, num_value_heads, HEAD_DIM), (num_value_heads * HEAD_DIM, HEAD_DIM, 1))

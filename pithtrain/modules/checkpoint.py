@@ -253,7 +253,9 @@ def restack_optim(by_idx: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _parameter_aliases(model: nn.Module) -> Dict[str, str]:
-    """Map duplicate parameter names to their first registered name."""
+    """
+    Map duplicate parameter names to their first registered name.
+    """
     names = {param: name for name, param in model.named_parameters()}
     return {
         name: names[param]
