@@ -81,11 +81,9 @@ bash examples/pretrain_lm/launch.sh qwen3-30b-a3b
 bash examples/convert_checkpoint/launch.sh qwen3-30b-a3b
 ```
 
-### Memory Estimation
+### GPU Memory
 
-```bash
-python -m tools.memory_estimator --help   # peak-memory simulator for a given parallelism mesh
-```
+Use the [measured benchmark table and scripts](benchmarks/end2end/README.md) to choose a starting mesh.
 
 ## Architecture
 

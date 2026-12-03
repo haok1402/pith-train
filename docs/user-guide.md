@@ -107,11 +107,7 @@ The hard constraints: **`pp` must divide your total GPU count**, and `cp` and `e
 srun -N 4 --ntasks-per-node=1 -W 0 examples/pretrain_lm/launch.sh gpt-oss-120b
 ```
 
-**Sizing memory before you launch.** Use the estimator to check a mesh fits before spending GPU time:
-
-```bash
-python -m tools.memory_estimator --help
-```
+Use the [measured benchmark table and scripts](../benchmarks/end2end/README.md) to choose a starting mesh.
 
 ## FSDP recipes
 
@@ -170,7 +166,7 @@ Set `training.fp8 = True` to train in FP8 (128-element block scaling via DeepGEM
 
 **`world_size not divisible by pp_size`**, or **`stage_size (world_size // pp_size) not divisible by cp_size`/`ep_size`.** Adjust the mesh so `pp` divides your GPU count and `cp` and `ep` each divide the stage size (see [Scaling](#scaling-a-run)).
 
-**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8. Run `tools.memory_estimator` to find a mesh that fits.
+**Out of memory.** Lower `micro_batch_size` first (several examples use 2 or 4); from 1, increase `ep` (or `pp`, or add nodes for more DP), shorten `sequence_length`, or enable FP8. See the [measured benchmark table and scripts](../benchmarks/end2end/README.md) for configurations that fit.
 
 **`deep_gemm` import error.** The FP8 path needs DeepGEMM installed. Either install it or set `training.fp8 = False`.
 
