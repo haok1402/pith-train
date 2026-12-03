@@ -20,7 +20,6 @@ and drops the debug log and profiler ranges of a post-backward that reduces noth
 """
 
 import functools
-from collections.abc import Iterable, Iterator
 from typing import Any
 
 import torch
@@ -41,7 +40,6 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import (
     RegisterPostBackwardFunction,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
-from torch.distributed.tensor import DTensor
 
 from pithtrain.contexts import training
 from pithtrain.modules.fp8_param_gather import (
@@ -57,70 +55,25 @@ from pithtrain.operators.grouped_linear import FP8GroupedLinear
 from pithtrain.operators.linear import FP8Linear
 
 
-def _set_gradient_sum(model: nn.Module) -> None:
+def configure_fsdp(model: nn.Module) -> bool:
     """
-    Set every FSDP module to sum gradients so the training step can normalize by the global token
-    count.
+    Sum gradients and defer sync to the last micro-batch when decoder groups retain weights.
+    Use the root's forward policy when it owns the decoder. PyTorch retains the root by default.
     """
+    if not isinstance(model, FSDPModule):
+        raise ValueError("training.prepare must call fully_shard on the model itself")
     for module in model.modules():
         if isinstance(module, FSDPModule):
             module.set_gradient_divide_factor(1.0)
-
-
-def _fsdp_groups(
-    model: nn.Module,
-) -> Iterator[tuple[str, torch.dtype | None, bool, tuple[nn.Module, ...]]]:
-    """
-    Read populated groups and their policies. FSDP exposes no public layout getter.
-    """
-    seen = set()
-    for name, module in model.named_modules():
-        if not isinstance(module, FSDPModule):
-            continue
-        state = fully_shard.state(module)
-        for group in state._fsdp_param_groups:
-            if group in seen or not group.fsdp_params:
-                continue
-            seen.add(group)
-            reshard = group._reshard_after_forward and not (
-                module is model and state._auto_reshard_after_forward
-            )
-            owners = tuple(param._module_info.module for param in group.fsdp_params)
-            yield name or "<root>", group.fsdp_params[0].mp_policy.reduce_dtype, reshard, owners
-
-
-def keeps_weights_gathered(groups, decoder_layers: Iterable[nn.Module]) -> bool:
-    """
-    Defer gradient sync iff no populated decoder group reshards after forward.
-    """
-    decoder_modules = {module for layer in decoder_layers for module in layer.modules()}
-    return not any(
-        reshard and not decoder_modules.isdisjoint(owners) for _, _, reshard, owners in groups
-    )
-
-
-def configure_fsdp(model: nn.Module, decoder_layers: Iterable[nn.Module]) -> bool:
-    """
-    Validate the recipe's meta layout, configure summed gradients and infer the sync cadence.
-    """
-    if not isinstance(model, FSDPModule):
-        raise ValueError("training.prepare must fully_shard the full-model root")
-    for name, param in model.named_parameters():
-        if not param.is_meta or param.dtype != torch.float32:
-            raise ValueError(
-                f"training.prepare left parameter {name!r} with device={param.device} "
-                f"and dtype={param.dtype}. Expected meta and torch.float32."
-            )
-        if not isinstance(param, DTensor):
-            raise ValueError(f"training.prepare left parameter {name!r} unsharded")
-    groups = tuple(_fsdp_groups(model))
-    for name, reduce_dtype, _, _ in groups:
-        if reduce_dtype != torch.float32:
-            raise ValueError(
-                f"training.prepare set reduce_dtype={reduce_dtype} for {name}. Expected torch.float32."
-            )
-    _set_gradient_sum(model)
-    return keeps_weights_gathered(groups, decoder_layers)
+    groups = [
+        group
+        for layer in model.layers
+        if isinstance(layer, FSDPModule)
+        for group in fully_shard.state(layer)._fsdp_param_groups
+    ]
+    root = fully_shard.state(model)
+    groups = groups or (() if root._auto_reshard_after_forward else root._fsdp_param_groups)
+    return not any(group._reshard_after_forward for group in groups)
 
 
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:
@@ -151,7 +104,9 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
             register_fsdp_forward_method(layer, "forward_stage5")
         fully_shard(chunk, mesh=attn_mesh, reshard_after_forward=False, mp_policy=mp)
 
-    _set_gradient_sum(model)
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_gradient_divide_factor(1.0)
 
     if training.fp8:
         install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))

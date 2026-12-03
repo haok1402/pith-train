@@ -352,19 +352,8 @@ def check_gradients(rank, world_size, rendezvous):
 
             cfg.prepare = skip_sharding
             with pytest.raises(
-                ValueError, match="training.prepare must fully_shard the full-model root"
+                ValueError, match="training.prepare must call fully_shard on the model itself"
             ):
-                training_module.setup_model(cfg)
-
-            def materialize(model):
-                """
-                Move the meta weights to CPU inside the callback.
-                """
-                prepare(model)
-                model.to_empty(device="cpu")
-
-            cfg.prepare = materialize
-            with pytest.raises(ValueError, match="training.prepare left parameter .* device=cpu"):
                 training_module.setup_model(cfg)
 
             def bf16_reduction(model):
@@ -377,7 +366,7 @@ def check_gradients(rank, world_size, rendezvous):
 
             cfg.prepare = bf16_reduction
             with pytest.raises(
-                ValueError, match="training.prepare set reduce_dtype=torch.bfloat16"
+                ValueError, match="First-write wgrad requires FP32 gradient reduction"
             ):
                 training_module.setup_model(cfg)
 

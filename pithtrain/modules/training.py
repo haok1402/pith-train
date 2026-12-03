@@ -392,7 +392,7 @@ def setup_model(cfg: TrainingCfg, module_config=None) -> None:
                 raise ValueError(
                     "training.prepare must put tied embed_tokens and lm_head in one FSDP group"
                 )
-        training.defer_gradient_sync = configure_fsdp(model, model.layers)
+        training.defer_gradient_sync = configure_fsdp(model)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
