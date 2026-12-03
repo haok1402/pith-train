@@ -109,7 +109,8 @@ def main():
         train_step(cfg, samples, 0)
     if distributed.rank == 0:
         message = log.call_args.args[0]
-        assert f"cross-entropy-loss {expected_loss.item():.4f}" in message, message
+        logged_loss = float(message.split("cross-entropy-loss ")[1].split()[0])
+        assert abs(logged_loss - expected_loss.item()) < 1e-4, message
         print("Unequal valid-token counts match the single-process gradients and loss.")
 
 

@@ -224,7 +224,7 @@ def check_gradients(rank, world_size, rendezvous):
                 tokens = torch.tensor([[rank, rank, mb, mb]])
                 n_valid = 2 if rank == 0 else 4
                 for replica in (model, legacy):
-                    training_module.set_microbatch_sync(replica, cfg, last=mb == 3)
+                    training_module.set_microbatch_sync(replica, last=mb == 3)
                     output = replica(tokens)
                     output[:, :n_valid].float().square().sum().backward()
                 if mb == 0:
