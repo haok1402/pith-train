@@ -25,15 +25,11 @@ from pithtrain.modules.hf_loader import load_hf_into_model
 from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
-from pithtrain.modules.training import (
-    TrainingCfg,
-    load_model_config,
-    set_microbatch_sync,
-    setup_training,
-)
+from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
+from pithtrain.pipeline.dualpipev import set_gradient_sync
 
 __all__ = [
     "PretrainLMCfg",
@@ -153,8 +149,6 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     start = cfg.training.nsys_start
     if start is not None and step == start:
         torch.cuda.cudart().cudaProfilerStart()
-        # The first NVTX range in the profile window names each thread's mesh coordinates; a range,
-        # not a mark, so the nsys UI shows it on the thread row.
         mesh, train_cfg, parts = distributed, cfg.training, list()
         parts.append(f"rank={mesh.rank}")
         parts.append(
@@ -188,26 +182,25 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
             torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
         )
         totals = torch.stack((loss_sum.double(), counted.double()))
-        torch.distributed.all_reduce(totals, group=distributed.attn_mesh.get_group("dp_cp"))
-        loss_sum, num_tokens = totals.unbind()
-        num_tokens = num_tokens.float().clamp_min(1)
-        loss = loss_sum / num_tokens
+        group = distributed.attn_mesh.get_group("dp_cp")
     else:
         losses, counts = [], []
         batches = get_batch_tensors(cfg, dataset, step, device)
         for index, (tokens, labels) in enumerate(batches, start=1):
-            set_microbatch_sync(model, last=index == len(batches))
+            if training.defer_gradient_sync:
+                set_gradient_sync(model, index == len(batches))
             loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())
 
         totals = torch.stack((torch.stack(losses).sum(), torch.stack(counts).sum()))
-        torch.distributed.all_reduce(totals)
-        loss_sum, num_tokens = totals.unbind()
-        num_tokens = num_tokens.clamp_min(1)
-        loss = loss_sum / num_tokens
+        group = None
 
+    torch.distributed.all_reduce(totals, group=group)
+    loss_sum, num_tokens = totals.unbind()
+    num_tokens = num_tokens.float().clamp_min(1)
+    loss = loss_sum / num_tokens
     scale_grads_(local_grads(model), 1.0 / num_tokens)
     gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
@@ -229,8 +222,6 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     peak_gpu_mem = torch.tensor(peak_gpu_mem, device=device)
     torch.distributed.all_reduce(peak_gpu_mem, op=torch.distributed.ReduceOp.MAX)
 
-    # The tracked values include the coefficient; dividing it out logs E * dot(f, p), where 1.0
-    # is perfect balance (the Megatron-LM convention).
     moe_load_balance_coef = cfg.training.moe_load_balance_coef
     lb_total, lb_count = MoELoadBalanceLossTracker.get_total_count_and_clear()
     if moe_load_balance_coef > 0:
@@ -284,15 +275,12 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         torch.cuda.memory._dump_snapshot(str(path))
         torch.cuda.memory._record_memory_history(enabled=None)
 
-    if cfg.training.save_interval is not None:
-        should_save = False
-        should_save |= completed % cfg.training.save_interval == 0
-        should_save |= completed == cfg.training.max_steps
-        if should_save:
-            assert cfg.training.save_location is not None
-            save_checkpoint(cfg.training.save_location, completed)
+    if cfg.training.save_interval is not None and (
+        completed % cfg.training.save_interval == 0 or completed == cfg.training.max_steps
+    ):
+        assert cfg.training.save_location is not None
+        save_checkpoint(cfg.training.save_location, completed)
 
-    # Collect here so cyclic collection never fires mid-forward or mid-backward.
     gc.collect()
 
 
@@ -303,27 +291,21 @@ def launch(cfg: PretrainLMCfg) -> None:
     """
     setup_logging(cfg)
     setup_distributed(cfg)
-    module_config = load_model_config(cfg.training)
-    setup_training(cfg, module_config)
+    setup_training(cfg)
     dataset = setup_dataset(cfg)
     logger = logging.stdout
     logger.info("launch(cfg=%s)" % cfg)
     step = find_checkpoint(cfg.training.save_location)
     if step is not None:
         load_checkpoint(cfg.training.save_location, step)
-        if training.fp8:
-            precompute_fp8_param_scales()
     elif cfg.training.hf_import_path is not None:
         load_hf_into_model(cfg.training.hf_import_path, training.model)
-        if training.fp8:
-            precompute_fp8_param_scales()
+    if training.fp8 and (step is not None or cfg.training.hf_import_path is not None):
+        precompute_fp8_param_scales()
     step = step or 0
-    # Freeze the startup heap (model, datasets, compiled graphs) out of the collector, so the
-    # per-step gc.collect() in train_step scans only what the step allocated.
     gc.collect()
     gc.freeze()
     gc.disable()
-    # Install the cached kernel launch configs now; tune the ones the first step lacked after it.
     tune_kernels()
     first_step = step
     while step < cfg.training.max_steps:

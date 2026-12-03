@@ -30,7 +30,6 @@ from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
-from pithtrain.pipeline.dualpipev import set_gradient_sync
 
 __all__ = [
     "Prepare",
@@ -41,9 +40,7 @@ __all__ = [
     "make_wsd_scheduler",
     "make_constant_scheduler",
     "init_weights",
-    "load_model_config",
     "setup_model",
-    "set_microbatch_sync",
     "offload_training_state",
     "reload_training_state",
     "setup_training",
@@ -318,69 +315,41 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
             param.copy_(weight)
 
 
-_PIPELINE_MODELS = {
-    "deepseek_v2": DeepSeekV2Stage,
-    "qwen3_moe": Qwen3MoeStage,
-    "gpt_oss": GptOssStage,
-    "qwen3_5_moe_text": Qwen35MoeTextStage,
-    "qwen3_5_text": Qwen35TextStage,
-}
-
-
-def uses_dualpipev(model_config, pp_size: int) -> bool:
+def setup_model(cfg: TrainingCfg) -> None:
     """
-    Choose DualPipeV for MoE architectures and models spread across pipeline ranks.
-    """
-    return pp_size > 1 or model_config.model_type != "qwen3_5_text"
-
-
-def load_model_config(cfg: TrainingCfg):
-    """
-    Read the text model config and check recipe compatibility before constructing the model.
+    Prepare a full Qwen3.5 model at PP=1 or build the two local DualPipeV chunks.
     """
     module_config = AutoConfig.from_pretrained(cfg.model).get_text_config()
     model_type = module_config.model_type
-    if model_type not in _PIPELINE_MODELS:
+    ModelClass = {
+        "deepseek_v2": DeepSeekV2Stage,
+        "qwen3_moe": Qwen3MoeStage,
+        "gpt_oss": GptOssStage,
+        "qwen3_5_moe_text": Qwen35MoeTextStage,
+        "qwen3_5_text": Qwen35TextStage,
+    }.get(model_type)
+    if ModelClass is None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
-    cp_size, pp_size = distributed.cp_size, distributed.pp_size
-    if uses_dualpipev(module_config, pp_size):
-        if getattr(module_config, "tie_word_embeddings", False):
-            raise ValueError(
-                f"training.model={cfg.model!s} has tie_word_embeddings=True with DualPipeV; "
-                f"distributed.pipeline_parallel_size={pp_size}"
-            )
-    elif cfg.prepare is None:
-        raise ValueError(
-            "training.prepare=None. The full-model recipe must define prepare(model) "
-            "and call fully_shard. See the dense scripts in benchmarks/end2end."
-        )
-    assert isinstance(module_config.hidden_size, int)
-    if cfg.sequence_length % (2 * cp_size) != 0:
+
+    cp_size = distributed.cp_size
+    if cfg.sequence_length % (2 * cp_size):
         raise ValueError(
             f"sequence_length ({cfg.sequence_length}) must be divisible by "
             f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
             f"splits the sequence into 2*cp_size equal chunks"
         )
     module_config.max_position_embeddings = cfg.sequence_length
-    return module_config
-
-
-def setup_model(cfg: TrainingCfg, module_config=None) -> None:
-    """
-    Apply training.prepare to the dense meta model or build the two local DualPipeV chunks.
-    """
-    if module_config is None:
-        module_config = load_model_config(cfg)
 
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
-    cp_size = distributed.cp_size
-    cp_group = distributed.cp_group
-
-    if not uses_dualpipev(module_config, distributed.pp_size):
-        # The HF loader fills every parameter shard when there is no resumable DCP location.
+    if model_type == "qwen3_5_text" and distributed.pp_size == 1:
+        if cfg.prepare is None:
+            raise ValueError(
+                "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
+                "See the dense scripts in benchmarks/end2end."
+            )
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
@@ -401,13 +370,16 @@ def setup_model(cfg: TrainingCfg, module_config=None) -> None:
         training.model = model
         return
 
-    ModelClass = _PIPELINE_MODELS[module_config.model_type]
+    if getattr(module_config, "tie_word_embeddings", False):
+        raise ValueError(
+            f"training.model={cfg.model!s} has tie_word_embeddings=True with DualPipeV; "
+            f"distributed.pipeline_parallel_size={distributed.pp_size}"
+        )
     modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
 
-    # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
         modules[1].rotary_emb = modules[0].rotary_emb
 
@@ -424,7 +396,7 @@ def setup_model(cfg: TrainingCfg, module_config=None) -> None:
                         cfg.moe_load_balance_coef,
                         lb_group,
                         sequence_length=local_seq_len,
-                        cp_group=cp_group,
+                        cp_group=distributed.cp_group,
                     )
                     if hasattr(loss_fn, "init_buffers"):
                         loss_fn.init_buffers(gate.num_experts, gate.weight.device)
@@ -437,15 +409,6 @@ def setup_model(cfg: TrainingCfg, module_config=None) -> None:
                 module.router_replay = imbalance.replay(module.num_experts, layer)
 
     training.model = DualPipeV(modules)
-
-
-def set_microbatch_sync(model: FSDPModule, *, last: bool) -> None:
-    """
-    Set whether dense FSDP reshards and reduces gradients on this micro-batch's backward when the
-    policy keeps weights gathered across the step.
-    """
-    if training.defer_gradient_sync:
-        set_gradient_sync(model, last)
 
 
 offloaded_state: list[tuple[torch.UntypedStorage, torch.Tensor]] = []
@@ -543,7 +506,7 @@ def reload_training_state() -> None:
     training.offloaded = False
 
 
-def setup_training(cfg: object, module_config=None) -> None:
+def setup_training(cfg: object) -> None:
     """
     Seed the training process and publish the prepared model, optimizers and schedulers.
     """
@@ -552,6 +515,6 @@ def setup_training(cfg: object, module_config=None) -> None:
     np.random.seed(cfg.training.seed)
     torch.manual_seed(cfg.training.seed)
     torch.cuda.manual_seed_all(cfg.training.seed)
-    setup_model(cfg.training, module_config)
+    setup_model(cfg.training)
     training.optimizers = cfg.training.optimizer(cfg.training)
     training.schedulers = cfg.training.scheduler(cfg.training)
