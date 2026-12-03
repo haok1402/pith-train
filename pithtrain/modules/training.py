@@ -8,10 +8,9 @@ from typing import Callable, Literal, Optional
 
 import numpy as np
 import torch
-import torch.distributed.fsdp
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
-from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from transformers import AutoConfig
@@ -24,21 +23,14 @@ from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
 from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
 from pithtrain.modules import imbalance
-from pithtrain.modules.fp8_param_gather import (
-    install_fp8_param_gather,
-    install_raw_fp8_param_gather,
-)
-from pithtrain.modules.fsdp_forward import install_lean_hooks, register_fsdp_forward_method
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
-from pithtrain.modules.wgrad_accumulation import (
-    install_raw_main_grad,
-    install_side_grads,
-    install_wgrad_accumulation,
-)
+from pithtrain.modules.sharding import ShardingPolicy, shard_dense, shard_pipeline
+from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
+from pithtrain.pipeline.dualpipev import set_gradient_sync
 
 __all__ = [
     "Prepare",
@@ -49,14 +41,12 @@ __all__ = [
     "make_wsd_scheduler",
     "make_constant_scheduler",
     "init_weights",
-    "apply_fsdp",
     "setup_model",
+    "prepare_dense_microbatch",
     "offload_training_state",
     "reload_training_state",
     "setup_training",
 ]
-
-PIPELINE_STAGES = (DeepSeekV2Stage, GptOssStage, Qwen3MoeStage, Qwen35MoeTextStage, Qwen35TextStage)
 
 type Prepare = Callable[[nn.Module], None]
 
@@ -159,11 +149,8 @@ class TrainingCfg(SlottedDefault):
     micro-batches that make it up.
     """
 
-    defer_gradient_sync: bool = False
-    """
-    Keep dense FSDP parameters unsharded after intermediate backwards and sync gradients
-    on the final micro-batch.
-    """
+    sharding: ShardingPolicy | None = None
+    """Select a direct dense sharding policy. None uses DualPipeV."""
 
     optimizer: Callable[[TrainingCfg], tuple[Optimizer, ...]]
     """
@@ -177,14 +164,7 @@ class TrainingCfg(SlottedDefault):
     """
 
     prepare: Prepare | None = None
-    """
-    Transform the model in place before its weights are allocated, for example to add activation
-    checkpointing or to shard it with FSDP2. The model is on the meta device when this runs, so
-    the hook must not allocate or initialize weights. Weights are materialized and loaded after
-    it returns. With multiple data-parallel ranks, fully shard the root and its parameters on a
-    one-dimensional mesh spanning those ranks, using Shard(0) and FP32 gradient reduction.
-    Training sets the gradient divide factor to 1.0.
-    """
+    """Transform the direct dense meta model before sharding, e.g. for activation checkpointing."""
 
     model: Path
     """
@@ -311,61 +291,6 @@ def weight_generator(seed: int, name: str, device: torch.device, *index: int) ->
     return torch.Generator(device=device).manual_seed(int(state))
 
 
-def _set_gradient_sum(model: nn.Module) -> None:
-    # The training step normalizes by the global token count.
-    for module in model.modules():
-        if isinstance(module, FSDPModule):
-            module.set_gradient_divide_factor(1.0)
-
-
-def apply_fsdp(model):
-    """
-    Shard the two V-chunks in model with FSDP2 in place and return model. The routed expert
-    weights shard over the dp axis of the expert mesh, everything else over the dp x cp stage, and
-    gradients reduce as a plain sum. Under FP8 the FP8 weights are all-gathered in FP8.
-    """
-    expt_fsdp_mesh = distributed.expt_mesh["dp"]
-    attn_fsdp_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
-    mp = MixedPrecisionPolicy(
-        param_dtype=training.PARAM_DTYPE,
-        reduce_dtype=torch.float32,
-        output_dtype=None,
-        cast_forward_inputs=True,
-    )
-    install_lean_hooks()
-    # FSDP2 shards submodules before their parents; the walk stops at a sharded submodule, so
-    # the expert parameters stay out of the layer's group.
-    for i in range(2):
-        assert isinstance(model[i], PIPELINE_STAGES)
-        for name, child in model[i].named_children():
-            if name != "layers" and next(child.parameters(), None) is not None:
-                fully_shard(child, mesh=attn_fsdp_mesh, reshard_after_forward=True, mp_policy=mp)
-        for layer in model[i].layers.values():
-            if hasattr(layer.mlp, "experts"):
-                fully_shard(
-                    layer.mlp.experts,
-                    mesh=expt_fsdp_mesh,
-                    reshard_after_forward=False,
-                    mp_policy=mp,
-                )
-                if hasattr(layer.mlp.experts, "forward_from_tokens"):
-                    register_fsdp_forward_method(layer.mlp.experts, "forward_from_tokens")
-            fully_shard(layer, mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
-            register_fsdp_forward_method(layer, "forward_stage1")
-            register_fsdp_forward_method(layer, "forward_stage3")
-            register_fsdp_forward_method(layer, "forward_stage5")
-        fully_shard(model[i], mesh=attn_fsdp_mesh, reshard_after_forward=False, mp_policy=mp)
-
-    _set_gradient_sum(model)
-
-    # Gathering FP8 weights in FP8 gives the same operands as quantizing the gathered bf16 weight.
-    if training.fp8:
-        install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
-        # gpt-oss raw expert parameters; must follow the call above, which resets the registry.
-        install_raw_fp8_param_gather(model)
-    return model
-
-
 @torch.no_grad()
 def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) -> None:
     """
@@ -389,8 +314,11 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
 
 
 def setup_model(cfg: TrainingCfg) -> None:
-    if cfg.defer_gradient_sync and cfg.prepare is None:
-        raise ValueError("defer_gradient_sync requires prepare to fully_shard the dense root")
+    policy = cfg.sharding
+    if policy is None and cfg.prepare is not None:
+        raise ValueError("prepare requires a direct dense sharding policy")
+    if policy is not None and not isinstance(policy, ShardingPolicy):
+        raise ValueError("sharding must be a policy from keep_weights_gathered or reshard_weights")
 
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
@@ -399,7 +327,6 @@ def setup_model(cfg: TrainingCfg) -> None:
     cp_size = distributed.cp_size
     cp_group = distributed.cp_group
 
-    modules = []
     module_config = AutoConfig.from_pretrained(cfg.model)
     if module_config.model_type in ("qwen3_5", "qwen3_5_moe"):
         module_config = module_config.text_config
@@ -414,7 +341,7 @@ def setup_model(cfg: TrainingCfg) -> None:
             f"splits the sequence into 2*cp_size equal chunks"
         )
 
-    if cfg.prepare is not None:
+    if policy is not None:
         if module_config.model_type != "qwen3_5_text" or cfg.fp8 or cfg.moe_load_balance_coef:
             raise ValueError("Direct dense training requires BF16 dense Qwen3.5")
         if (distributed.pp_size, distributed.cp_size, distributed.ep_size) != (1, 1, 1):
@@ -423,29 +350,17 @@ def setup_model(cfg: TrainingCfg) -> None:
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
-        cfg.prepare(model)
-        if cfg.defer_gradient_sync and not isinstance(model, FSDPModule):
-            raise ValueError("defer_gradient_sync requires a fully_shard'ed dense root")
+        if cfg.prepare is not None:
+            cfg.prepare(model)
+        if any(isinstance(module, FSDPModule) for module in model.modules()) or any(
+            isinstance(param, DTensor) for param in model.parameters()
+        ):
+            raise ValueError("prepare must leave sharding to training.sharding")
         if any(param.dtype != torch.float32 for param in model.parameters()):
             raise ValueError("Dense BF16 training requires FP32 master parameters")
-        if distributed.dp_size > 1 and not isinstance(model, FSDPModule):
-            raise ValueError(
-                f"prepare must fully_shard the root model or gradients will not be "
-                f"reduced across the {distributed.dp_size} data-parallel ranks"
-            )
-        for name, param in model.named_parameters():
-            if not isinstance(param, DTensor):
-                if distributed.dp_size > 1 and param.requires_grad:
-                    raise ValueError(f"prepare must fully shard trainable parameter {name}")
-                continue
-            if param.device_mesh.ndim != 1 or param.device_mesh.size() != distributed.dp_size:
-                raise ValueError(
-                    f"prepare requires a 1-D mesh spanning all {distributed.dp_size} "
-                    "data-parallel ranks"
-                )
-            if param.placements != (Shard(0),):
-                raise ValueError(f"prepare must shard {name} with Shard(0)")
-        _set_gradient_sum(model)
+        if any(not param.is_meta for param in model.parameters()):
+            raise ValueError("prepare must leave parameters on the meta device")
+        shard_dense(model, policy)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
@@ -467,15 +382,10 @@ def setup_model(cfg: TrainingCfg) -> None:
     else:
         raise ValueError(f"Unsupported model_type: {module_config.model_type}")
 
-    modules.append(ModelClass(module_config, phase=0))
-    modules.append(ModelClass(module_config, phase=1))
-
-    modules = nn.Sequential(*modules)
+    modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
-    apply_fsdp(modules)
-    install_wgrad_accumulation(modules)
-    install_raw_main_grad(modules)  # gpt-oss raw expert weights; no-op elsewhere
-    install_side_grads(modules)  # after the main_grad installs: its post_backward runs first
+    attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
+    shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
 
     # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
@@ -484,8 +394,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     local_seq_len = cfg.sequence_length // cp_size
 
     if cfg.moe_load_balance_coef > 0:
-        # Reuse the flat dp x cp mesh apply_fsdp built.
-        lb_group = distributed.attn_mesh["dp", "cp"]._flatten().get_group()
+        lb_group = attn_mesh.get_group()
         for i in range(2):
             for layer in modules[i].layers.values():
                 gate = getattr(layer.mlp, "gate", None) or getattr(layer.mlp, "router", None)
@@ -508,6 +417,13 @@ def setup_model(cfg: TrainingCfg) -> None:
                 module.router_replay = imbalance.replay(module.num_experts, layer)
 
     training.model = DualPipeV(modules)
+
+
+def prepare_dense_microbatch(model: FSDPModule, cfg: TrainingCfg, *, last: bool) -> None:
+    """Set the backward reshard and reduction boundary for a dense micro-batch."""
+    assert cfg.sharding is not None
+    if not cfg.sharding.reshard_after_forward:
+        set_gradient_sync(model, last)
 
 
 offloaded_state: list[tuple[torch.UntypedStorage, torch.Tensor]] = []

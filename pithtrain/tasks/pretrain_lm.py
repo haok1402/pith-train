@@ -1,6 +1,5 @@
 import gc
 import time
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Tuple
@@ -9,7 +8,6 @@ import torch
 import torch.cuda
 import wandb
 from torch.distributed.elastic.multiprocessing.errors import record
-from torch.distributed.fsdp import FSDPModule
 from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
@@ -27,11 +25,10 @@ from pithtrain.modules.hf_loader import load_hf_into_model
 from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
-from pithtrain.modules.training import TrainingCfg, setup_training
+from pithtrain.modules.training import TrainingCfg, prepare_dense_microbatch, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
-from pithtrain.pipeline.dualpipev import set_gradient_sync
 
 __all__ = [
     "PretrainLMCfg",
@@ -188,15 +185,10 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         num_tokens = local_count * dp_size * cp_size
     else:
         losses, counts = [], []
-        fsdp = model if isinstance(model, FSDPModule) else None
-        amp = nullcontext() if fsdp is not None else torch.autocast("cuda", torch.bfloat16)
         batches = get_batch_tensors(cfg, dataset, step, device)
-        deferred = fsdp if cfg.training.defer_gradient_sync else None
         for index, (tokens, labels) in enumerate(batches, start=1):
-            if deferred is not None:
-                set_gradient_sync(deferred, index == len(batches))
-            with amp:
-                loss, detached = objective((model(tokens),), (labels,))
+            prepare_dense_microbatch(model, cfg.training, last=index == len(batches))
+            loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())
