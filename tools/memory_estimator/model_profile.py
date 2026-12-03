@@ -2,7 +2,7 @@
 Static memory profiling: model parameters, FSDP sharding, and optimizer states.
 
 Replicates the layer distribution logic from Qwen3MoeStage and the FSDP sharding
-topology from apply_fsdp, without importing any PithTrain code.
+topology from shard_pipeline, without importing PithTrain code.
 """
 
 from __future__ import annotations

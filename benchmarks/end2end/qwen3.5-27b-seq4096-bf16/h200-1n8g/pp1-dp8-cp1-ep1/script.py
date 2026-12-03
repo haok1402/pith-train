@@ -1,36 +1,37 @@
 """Benchmark Qwen3.5-27B at 4K tokens on one 8-GPU H200 node: pp 1, dp 8, cp 1, ep 1."""
 
-from functools import partial
 from itertools import batched
 from pathlib import Path
-from typing import cast
 
 import torch
-from torch import nn
 from torch.distributed._composable import checkpoint
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.utils.checkpoint import create_selective_checkpoint_contexts
 
-from pithtrain.models.qwen35 import Qwen35TextModel
 from pithtrain.modules.training import make_adamw_optimizer, make_constant_scheduler
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 
-def prepare(model: nn.Module) -> None:
+def prepare(model):
     """
-    Apply selective checkpointing and shard two decoder layers at a time for ZeRO-3.
+    Selectively checkpoint the first 52 of 64 decoder layers, the fewest that fit in memory, and
+    the MLPs of the last 12, saving the matmul, Gated DeltaNet and FA4 forward outputs. Shard two
+    decoder layers at a time for ZeRO-3.
     """
-    model = cast(Qwen35TextModel, model)
     saved_ops = [
         torch.ops.aten.mm.default,
         torch.ops.aten.addmm.default,
         torch.ops.pithtrain.gated_delta_rule_dense_fwd.default,
         torch.ops.pithtrain.flash_attn4_mha_fwd.default,
     ]
-    selective = partial(create_selective_checkpoint_contexts, saved_ops)
+
     for i, layer in enumerate(model.layers):
         target = layer if i < len(model.layers) - 12 else layer.mlp
-        checkpoint(target, context_fn=selective, preserve_rng_state=False)
+        checkpoint(
+            target,
+            context_fn=lambda: create_selective_checkpoint_contexts(saved_ops),
+            preserve_rng_state=False,
+        )
 
     bf16, fp32 = torch.bfloat16, torch.float32
     mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False)

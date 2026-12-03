@@ -322,6 +322,17 @@ def check_gradients(rank, world_size, rendezvous):
                             optimizer.state[p], ref_optim.state[ref], atol=0, rtol=0
                         )
 
+            def reshard_embedding(model):
+                """
+                Reshard the embedding while the decoder keeps its weights gathered.
+                """
+                prepare(model)
+                model.embed_tokens.set_reshard_after_forward(True)
+
+            cfg.prepare = reshard_embedding
+            training_module.setup_model(cfg)
+            assert training.defer_gradient_sync
+
             check_tied_weights()
 
             cfg.prepare = None
@@ -364,10 +375,11 @@ def check_gradients(rank, world_size, rendezvous):
                 """
                 Move the meta weights to CPU inside the callback.
                 """
+                prepare(model)
                 model.to_empty(device="cpu")
 
             cfg.prepare = materialize
-            with pytest.raises(ValueError, match="training.prepare changed parameter"):
+            with pytest.raises(ValueError, match="training.prepare left parameter .* device=cpu"):
                 training_module.setup_model(cfg)
 
             def bf16_reduction(model):
@@ -383,6 +395,38 @@ def check_gradients(rank, world_size, rendezvous):
                 ValueError, match="training.prepare set reduce_dtype=torch.bfloat16"
             ):
                 training_module.setup_model(cfg)
+
+            def split_tied_weights(model):
+                """
+                Try to put the tied embedding in its own FSDP group.
+                """
+                bf16, fp32 = torch.bfloat16, torch.float32
+                mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32)
+                fully_shard(model.embed_tokens, mesh=mesh, mp_policy=mp)
+                fully_shard(model, mesh=mesh, mp_policy=mp)
+
+            cfg.prepare = split_tied_weights
+            with pytest.raises(
+                ValueError, match="training.prepare must put tied .* in one FSDP group"
+            ):
+                training_module.setup_model(cfg)
+
+            if world_size > 1:
+                single = init_device_mesh("cpu", (world_size, 1), mesh_dim_names=("dp", "single"))[
+                    "single"
+                ]
+
+                def shard_on_single_rank(model):
+                    """
+                    Shard on a mesh that excludes the other data-parallel rank.
+                    """
+                    bf16, fp32 = torch.bfloat16, torch.float32
+                    mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32)
+                    fully_shard(model, mesh=single, mp_policy=mp)
+
+                cfg.prepare = shard_on_single_rank
+                with pytest.raises(ValueError, match=r"training.prepare sharded .* mesh \(1,\)"):
+                    training_module.setup_model(cfg)
     finally:
         dist.destroy_process_group()
 

@@ -9,7 +9,7 @@ from typing import Callable, Literal, Optional
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp import FSDPModule, fully_shard
 from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
@@ -25,7 +25,7 @@ from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextS
 from pithtrain.modules import imbalance
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
-from pithtrain.modules.sharding import prepare_fsdp, shard_pipeline
+from pithtrain.modules.sharding import configure_fsdp, shard_pipeline
 from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
@@ -347,7 +347,8 @@ def load_model_config(cfg: TrainingCfg):
     if not pipeline:
         if not callable(cfg.prepare):
             raise ValueError(
-                f"training.prepare={cfg.prepare!r} must be a callable that applies fully_shard"
+                f"training.prepare={cfg.prepare!r}. The full-model recipe must define "
+                "prepare(model) and call fully_shard. See the dense scripts in benchmarks/end2end."
             )
         if cfg.fp8:
             raise ValueError(
@@ -408,7 +409,18 @@ def setup_model(cfg: TrainingCfg, module_config=None) -> None:
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
-        training.defer_gradient_sync = prepare_fsdp(model, cfg.prepare, model.layers)
+        cfg.prepare(model)
+        if module_config.tie_word_embeddings:
+            embed, head = model.embed_tokens, model.lm_head
+            if embed.weight is not head.weight or fully_shard.state(embed) is not fully_shard.state(
+                head
+            ):
+                raise ValueError(
+                    "training.prepare must put tied embed_tokens and lm_head in one FSDP group"
+                )
+        training.defer_gradient_sync = configure_fsdp(
+            model, model.layers, dp_size=distributed.dp_size, device_type=distributed.device.type
+        )
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
