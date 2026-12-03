@@ -38,6 +38,27 @@ from pithtrain.operators.grouped_linear import FP8GroupedLinear
 from pithtrain.operators.linear import FP8Linear
 
 
+def configure_fsdp(model: nn.Module) -> bool:
+    """
+    Sum gradients and defer sync to the last micro-batch when decoder groups retain weights.
+    Use the root's forward policy when it owns the decoder. PyTorch retains the root by default.
+    """
+    if not isinstance(model, FSDPModule):
+        raise ValueError("training.prepare must call fully_shard on the model itself")
+    for module in model.modules():
+        if isinstance(module, FSDPModule):
+            module.set_gradient_divide_factor(1.0)
+    groups = [
+        group
+        for layer in model.layers
+        if isinstance(layer, FSDPModule)
+        for group in fully_shard.state(layer)._fsdp_param_groups
+    ]
+    root = fully_shard.state(model)
+    groups = groups or (() if root._auto_reshard_after_forward else root._fsdp_param_groups)
+    return not any(group._reshard_after_forward for group in groups)
+
+
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:
     """
     Shard each V-chunk on the attention mesh and routed experts on the expert mesh. Register staged

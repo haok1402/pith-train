@@ -115,9 +115,12 @@ Properties worth remembering: `cp` and `ep` each need only divide the stage size
 
 Replayed routes follow the loader's zigzag order. Each linear-attention layer converts them to contiguous order through `Qwen35MoeDecoderLayer.resolve_replay`.
 
-### Model Layer Protocol (`pithtrain/models/interface.py`)
+### Pipeline Stage and Layer Protocols (`pithtrain/models/interface.py`)
 
-Models implement `StageProtocol` with layers that expose `forward_stage1`, `forward_stage3`, `forward_stage5` — matching the 5-stage split. Supported models: DeepSeek-V2-Lite (`deepseek_v2.py`), Qwen3 MoE (`qwen3_moe.py`), GPT-OSS 20B/120B (`gpt_oss.py`).
+Each DualPipeV chunk implements `StageProtocol`. Its layers expose `forward_stage1`, `forward_stage3`,
+and `forward_stage5`. The `Stage` suffix names one pipeline chunk, and `Model` names a whole model.
+Supported models include DeepSeek-V2-Lite (`deepseek_v2.py`), Qwen3 MoE (`qwen3_moe.py`), and
+GPT-OSS 20B/120B (`gpt_oss.py`).
 
 ### Tensor Layouts & Sequence Packing
 
@@ -209,6 +212,8 @@ Bit-exactness contracts: each `_sm90` kernel produces exactly the FP8 bytes and 
 ### Training Orchestration (`pithtrain/tasks/pretrain_lm.py`)
 
 `PretrainLMCfg` composes `DistributedCfg`, `TrainingCfg` and `LoggingCfg`, plus a `dataset` path of its own. `launch(cfg)` calls `setup_logging`, `setup_distributed` and `setup_training` in turn, each of which populates its runtime context (see Runtime Contexts below). The corpus and the step counter are neither context nor shared config: only a task that reads a corpus has any use for them, so `setup_dataset` lives in `pretrain_lm.py`, returns the dataset, and `launch` owns it alongside the step counter.
+
+Full-model recipes set `training.prepare` and use PyTorch `fully_shard`. DualPipeV uses `shard_pipeline`. See the [FSDP recipe table](docs/user-guide.md#fsdp-recipes).
 
 The FSDP2 hooks that are neither ops nor kernels live in `pithtrain/modules/`: `fsdp.py` (FSDP layout and fast forwards for already-gathered layers), `fp8_param_gather.py` (FP8 parameter all-gather, including gpt-oss's raw expert weights) and `wgrad_accumulation.py` (fp32 main_grad accumulation of the weight gradients, and of raw expert parameters).
 
