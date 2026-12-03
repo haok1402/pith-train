@@ -25,7 +25,7 @@ from pithtrain.modules.hf_loader import load_hf_into_model
 from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
-from pithtrain.modules.training import TrainingCfg, prepare_dense_microbatch, setup_training
+from pithtrain.modules.training import TrainingCfg, set_microbatch_sync, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
@@ -187,7 +187,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         losses, counts = [], []
         batches = get_batch_tensors(cfg, dataset, step, device)
         for index, (tokens, labels) in enumerate(batches, start=1):
-            prepare_dense_microbatch(model, cfg.training, last=index == len(batches))
+            set_microbatch_sync(model, cfg.training, last=index == len(batches))
             loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)

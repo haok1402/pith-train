@@ -42,7 +42,7 @@ __all__ = [
     "make_constant_scheduler",
     "init_weights",
     "setup_model",
-    "prepare_dense_microbatch",
+    "set_microbatch_sync",
     "offload_training_state",
     "reload_training_state",
     "setup_training",
@@ -421,7 +421,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     training.model = DualPipeV(modules)
 
 
-def prepare_dense_microbatch(model: FSDPModule, cfg: TrainingCfg, *, last: bool) -> None:
+def set_microbatch_sync(model: FSDPModule, cfg: TrainingCfg, *, last: bool) -> None:
     """Set the backward reshard and reduction boundary for a dense micro-batch."""
     assert cfg.sharding is not None
     if not cfg.sharding.reshard_after_forward:

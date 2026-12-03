@@ -165,7 +165,7 @@ def check_gradients(rank, world_size, rendezvous):
                 tokens = torch.tensor([[rank, rank, mb, mb]])
                 n_valid = 2 if rank == 0 else 4
                 for replica in (model, legacy):
-                    training_module.prepare_dense_microbatch(replica, cfg, last=mb == 3)
+                    training_module.set_microbatch_sync(replica, cfg, last=mb == 3)
                     output = replica(tokens)
                     output[:, :n_valid].float().square().sum().backward()
                 if mb == 0:
@@ -251,9 +251,7 @@ def check_gradients(rank, world_size, rendezvous):
                         optimizer,
                         2,
                         n_microbatches,
-                        lambda last: training_module.prepare_dense_microbatch(
-                            model, cfg, last=last
-                        ),
+                        lambda last: training_module.set_microbatch_sync(model, cfg, last=last),
                     )
                     torch.testing.assert_close(after, before, atol=0, rtol=0)
                     for p, ref in zip(model.parameters(), legacy.parameters(), strict=True):
