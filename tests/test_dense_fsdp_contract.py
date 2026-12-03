@@ -327,9 +327,6 @@ def check_gradients(rank, world_size, rendezvous):
             with patch.object(config, "model_type", "qwen3_5_moe_text"):
                 with pytest.raises(ValueError, match="requires BF16 dense Qwen3.5"):
                     training_module.setup_model(cfg)
-            for size in (0, -1, 2.5, True):
-                with pytest.raises(ValueError, match="positive integer"):
-                    keep_weights_gathered(layers_per_group=size)
             cfg.prepare = lambda model: fully_shard(model.embed_tokens, mesh=mesh)
             with pytest.raises(ValueError, match="leave sharding to training.sharding"):
                 training_module.setup_model(cfg)

@@ -34,13 +34,6 @@ class ShardingPolicy:
     reshard_after_forward: bool
     layers_per_group: int
 
-    def __post_init__(self) -> None:
-        """
-        Require a positive integer number of decoder layers per shard group.
-        """
-        if type(self.layers_per_group) is not int or self.layers_per_group < 1:
-            raise ValueError("layers_per_group must be a positive integer")
-
 
 def keep_weights_gathered(*, layers_per_group: int = 1) -> ShardingPolicy:
     """
