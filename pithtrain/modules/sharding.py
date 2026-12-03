@@ -91,8 +91,6 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
     """
     mp = _mixed_precision(cast=True)
     install_lean_hooks()
-    # FSDP2 shards submodules before their parents; the walk stops at a sharded submodule, so
-    # the expert parameters stay out of the layer's group.
     for chunk in model:
         for name, child in chunk.named_children():
             if name != "layers" and next(child.parameters(), None) is not None:
@@ -115,10 +113,8 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
 
     _set_gradient_sum(model)
 
-    # Gathering FP8 weights in FP8 gives the same operands as quantizing the gathered bf16 weight.
     if training.fp8:
         install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
-        # gpt-oss raw expert parameters; must follow the call above, which resets the registry.
         install_raw_fp8_param_gather(model)
     install_wgrad_accumulation(model)
     install_raw_main_grad(model)

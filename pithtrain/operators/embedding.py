@@ -36,7 +36,6 @@ class _EmbeddingMainGrad(torch.autograd.Function):
         rows = grad_output.reshape(-1, main_grad.shape[1]).float()
         indices = tokens.reshape(-1)
         if main_grad.is_cuda:
-            # CUDA index_put_ sorts repeated indices when accumulating.
             main_grad.index_put_((indices.long(),), rows, accumulate=True)
         else:
             main_grad.index_add_(0, indices, rows)
