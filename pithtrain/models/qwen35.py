@@ -14,6 +14,7 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeTextStage,
 )
 from pithtrain.operators.cp_sequence import contiguous_to_zigzag, zigzag_to_contiguous
+from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.silu_mul import silu_mul
@@ -141,13 +142,16 @@ class Qwen35TextModel(nn.Module):
 
     def __init__(self, config: Qwen3_5TextConfig):
         super().__init__()
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        embedding = EmbeddingWithMainGrad if config.tie_word_embeddings else nn.Embedding
+        self.embed_tokens = embedding(config.vocab_size, config.hidden_size)
         self.rotary_emb = Qwen35MoeRotaryEmbedding(config)
         self.layers = nn.ModuleList(
             Qwen35DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)
         )
         self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         hidden_states = self.embed_tokens(tokens)

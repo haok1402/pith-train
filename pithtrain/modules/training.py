@@ -378,6 +378,8 @@ def setup_model(cfg: TrainingCfg) -> None:
     elif module_config.model_type == "qwen3_5_moe_text":
         ModelClass = Qwen35MoeTextStage
     elif module_config.model_type == "qwen3_5_text":
+        if module_config.tie_word_embeddings:
+            raise ValueError("Tied Qwen3.5 embeddings require a direct dense sharding policy")
         ModelClass = Qwen35TextStage
     else:
         raise ValueError(f"Unsupported model_type: {module_config.model_type}")

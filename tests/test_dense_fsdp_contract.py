@@ -122,6 +122,90 @@ def check_gradients(rank, world_size, rendezvous):
                     optimizer.zero_grad(set_to_none=True)
             return results
 
+        def check_tied_weights():
+            from torch.nn import functional as F
+
+            from pithtrain.modules.checkpoint import CheckpointState
+
+            config.num_hidden_layers = 0
+            config.layer_types = []
+            config.tie_word_embeddings = True
+            cfg.hf_import_path = cfg.model
+            cfg.sharding = keep_weights_gathered()
+            training_module.setup_model(cfg)
+            model = training.model
+            assert model.embed_tokens.weight is model.lm_head.weight
+            assert model.embed_tokens.main_grad is model.lm_head.main_grad
+            assert not isinstance(model.embed_tokens, FSDPModule)
+            assert not isinstance(model.lm_head, FSDPModule)
+            (root,) = groups(model)
+            assert sum(p.sharded_param is model.embed_tokens.weight for p in root.fsdp_params) == 1
+
+            def plain_embedding(model):
+                embed = nn.Embedding(config.vocab_size, config.hidden_size, device="meta")
+                embed.weight = model.embed_tokens.weight
+                model.embed_tokens = embed
+
+            cfg.prepare = plain_embedding
+            training_module.setup_model(cfg)
+            legacy = training.model
+            cfg.prepare = None
+            cfg.hf_import_path = None
+            generator = torch.Generator().manual_seed(314)
+            weight = torch.randn((config.vocab_size, config.hidden_size), generator=generator)
+            with torch.no_grad():
+                for replica in (model, legacy):
+                    replica.set_force_sum_reduction_for_comms(True)
+                    replica.embed_tokens.weight.to_local().copy_(weight.chunk(world_size)[rank])
+                    replica.norm.weight.to_local().zero_()
+
+            weight = weight.bfloat16()
+            reference = torch.zeros_like(weight, dtype=torch.float32)
+            for mb in range(4):
+                tokens = torch.tensor([[rank, rank, mb, mb]])
+                n_valid = 2 if rank == 0 else 4
+                for replica in (model, legacy):
+                    training_module.prepare_dense_microbatch(replica, cfg, last=mb == 3)
+                    output = replica(tokens)
+                    output[:, :n_valid].float().square().sum().backward()
+                if mb == 0:
+                    assert legacy.embed_tokens.weight.dtype == torch.bfloat16
+                    assert legacy.embed_tokens.weight.grad.dtype == torch.float32
+                    assert model.embed_tokens.weight.grad is None
+
+                embedded = F.embedding(tokens, weight).requires_grad_()
+                hidden = embedded.float()
+                hidden = (
+                    hidden
+                    * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + config.rms_norm_eps)
+                ).bfloat16()
+                logits = F.linear(hidden, weight)
+                loss = logits[:, :n_valid].float().square().sum()
+                dlogits, dembedding = torch.autograd.grad(loss, (logits, embedded))
+                reference.addmm_(dlogits.flatten(0, 1).T.float(), hidden.flatten(0, 1).float())
+                reference.index_add_(0, tokens.flatten(), dembedding.flatten(0, 1).float())
+
+            dist.all_reduce(reference)
+            actual = model.embed_tokens.weight.grad.full_tensor()
+            old = legacy.embed_tokens.weight.grad.full_tensor()
+            torch.testing.assert_close(actual, reference, atol=1e-6, rtol=1e-6)
+            assert not torch.equal(old, reference)
+            assert model.embed_tokens.weight is model.lm_head.weight
+
+            optimizers = [torch.optim.AdamW(replica.parameters()) for replica in (model, legacy)]
+            for optimizer in optimizers:
+                optimizer.step()
+            state = CheckpointState(model, (optimizers[0],), ())
+            legacy_state = CheckpointState(legacy, (optimizers[1],), ()).state_dict()
+            assert set(legacy_state["model"]) == {"embed_tokens.weight", "norm.weight"}
+            assert set(legacy_state["optimizer"]["state"]) == set(legacy_state["model"])
+            legacy_state["model"]["lm_head.weight"] = legacy_state["model"]["embed_tokens.weight"]
+            state.load_state_dict(legacy_state)
+            assert model.embed_tokens.weight is model.lm_head.weight
+            torch.testing.assert_close(
+                model.embed_tokens.weight.to_local(), legacy.embed_tokens.weight.to_local()
+            )
+
         with (
             patch.object(training_module.AutoConfig, "from_pretrained", return_value=config),
             patch.object(qwen35, "Qwen35DecoderLayer", Decoder),
@@ -178,7 +262,11 @@ def check_gradients(rank, world_size, rendezvous):
                             optimizer.state[p], ref_optim.state[ref], atol=0, rtol=0
                         )
 
+            check_tied_weights()
+
             cfg.sharding = None
+            with pytest.raises(ValueError, match="Tied Qwen3.5 embeddings require"):
+                training_module.setup_model(cfg)
             cfg.prepare = lambda model: pytest.fail("invalid prepare ran")
             with pytest.raises(ValueError, match="prepare requires a direct dense sharding policy"):
                 training_module.setup_model(cfg)

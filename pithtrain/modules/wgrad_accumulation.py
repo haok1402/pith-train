@@ -41,6 +41,7 @@ from pithtrain.kernels import (
     fp8_fused_experts_supported,
     fp8_grouped_wgrad_empty,
 )
+from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.main_grad import MAIN_GRADS
@@ -50,7 +51,7 @@ __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumul
 
 def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     """
-    Give each BF16Linear, GroupedLinear and FP8GroupedLinear weight managed by FSDP a main_grad.
+    Give FSDP-managed linear weights and tied embeddings a main_grad.
     """
     seen_groups = set()
     for module in model.modules():
@@ -66,15 +67,21 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 assert isinstance(fsdp_param, FSDPParam)
                 if lazy and fsdp_param.mp_policy.reduce_dtype not in (None, torch.float32):
                     raise ValueError("First-write wgrad requires FP32 gradient reduction")
-                owner = fsdp_param._module_info.module
-                if fsdp_param._module_info.param_name != "weight":
+                info = fsdp_param._module_info
+                owner = info.module
+                if info.param_name != "weight":
                     continue
-                if not isinstance(owner, (BF16Linear, GroupedLinear, FP8GroupedLinear)):
+                if not isinstance(
+                    owner, (BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad)
+                ):
                     continue
                 if lazy:
-                    if not isinstance(owner, BF16Linear):
-                        raise ValueError("First-write wgrad requires BF16 linears")
-                    owner.lazy_main_grad = True
+                    if isinstance(owner, BF16Linear):
+                        owner.lazy_main_grad = True
+                    elif not isinstance(owner, EmbeddingWithMainGrad):
+                        raise ValueError(
+                            "First-write wgrad requires BF16 linears or tied embeddings"
+                        )
                 size, device = fsdp_param._orig_size, fsdp_param.device
                 if isinstance(owner, FP8GroupedLinear):
                     # Laid out as the k-grouped FP8 wgrad accumulates in place (transposed where
@@ -83,6 +90,11 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 else:
                     owner.main_grad = torch.empty(size, dtype=torch.float32, device=device)
                 owner.main_grad.untyped_storage().resize_(0)
+                if isinstance(owner, EmbeddingWithMainGrad):
+                    for module, name in zip(info.shared_modules, info.shared_param_names):
+                        if isinstance(module, BF16Linear) and name == "weight":
+                            module.main_grad = owner.main_grad
+                            module.lazy_main_grad = lazy
                 pairs.append((fsdp_param, owner.main_grad))
             if pairs:
                 _attach_main_grads(group, pairs, lazy=lazy)

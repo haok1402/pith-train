@@ -252,13 +252,25 @@ def restack_optim(by_idx: Dict[int, Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _parameter_aliases(model: nn.Module) -> Dict[str, str]:
+    """Map duplicate parameter names to their first registered name."""
+    names = {param: name for name, param in model.named_parameters()}
+    return {
+        name: names[param]
+        for name, param in model.named_parameters(remove_duplicate=False)
+        if name != names[param]
+    }
+
+
 def to_canonical_model(
     state_dict: Dict[str, torch.Tensor], model: nn.Module
 ) -> Dict[str, torch.Tensor]:
     """
     Canonicalize model state: strip module prefix, unstack experts.
     """
-    return unpack(state_dict, dict(model.named_modules()), lambda v, n, i: v[i])
+    aliases = _parameter_aliases(model)
+    unique = {name: value for name, value in state_dict.items() if name not in aliases}
+    return unpack(unique, dict(model.named_modules()), lambda v, n, i: v[i])
 
 
 def iter_canonical_parameters() -> Iterator[Tuple[str, torch.Tensor]]:
@@ -379,6 +391,9 @@ def to_localized_model(
     fqn_map = {strip_prefix(k): k for k in model_keys}
     result = repack(canonical, fqn_map, named_modules, restack_tensors)
     rewrap_dtensor_experts(result, model)
+    for alias, primary in _parameter_aliases(model).items():
+        if primary in result:
+            result[alias] = result[primary]
     return result
 
 
