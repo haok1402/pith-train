@@ -337,7 +337,6 @@ def apply_fsdp(model):
     # the expert parameters stay out of the layer's group.
     for i in range(2):
         assert isinstance(model[i], PIPELINE_STAGES)
-        # Embeddings, final norm and LM head run once per step, so they reshard after forward.
         for name, child in model[i].named_children():
             if name != "layers" and next(child.parameters(), None) is not None:
                 fully_shard(child, mesh=attn_fsdp_mesh, reshard_after_forward=True, mp_policy=mp)
