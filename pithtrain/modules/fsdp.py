@@ -1,22 +1,5 @@
 """
-Configure FSDP2 for full-model training and DualPipeV.
-
-Fast FSDP2 forwards for already-gathered layers.
-
-FSDP's register_fsdp_forward_method runs its full pre- and post-forward around every call. Under
-reshard_after_forward=False the parameters stay unsharded from a group's first call of the step to
-the end-of-step reduce, so from the second call on most of that work is host-side overhead.
-
-register_fsdp_forward_method here takes FSDP's full path whenever a precondition fails (a group
-not unsharded or with an all-gather in flight, a pending forward root, forward prefetching, an
-output cast, no grad mode, tracing). Otherwise it performs only the per-call side effects, through
-FSDP's own functions and in its order: the training-state transitions, the mixed-precision input
-cast, RegisterPostBackwardFunction on the grad-requiring inputs, the post-forward order record and
-the pre-backward hook on every grad-requiring output. A call to a module in PRE_BACKWARD does only
-the input cast.
-
-trim_fsdp_hook_overhead builds the dynamo-disable wrapper of FSDP's hooks once instead of on every call,
-and drops the debug log and profiler ranges of a post-backward that reduces nothing.
+Configure FSDP2 and register DualPipeV stage forwards.
 """
 
 import functools
@@ -116,14 +99,6 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
     install_side_grads(model)
 
 
-def is_sequence(x: Any) -> bool:
-    return type(x) in (tuple, list) or (isinstance(x, tuple) and hasattr(type(x), "_fields"))
-
-
-def rebuild_sequence(x: Any, elems) -> Any:
-    return type(x)(*elems) if hasattr(type(x), "_fields") else type(x)(elems)
-
-
 SCALAR_TYPES = frozenset((bool, int, float, str, type(None)))
 NOT_PLAIN, NEEDS_CAST = 1, 2
 
@@ -143,7 +118,7 @@ def scan_tree(x: Any, dtype: torch.dtype | None, grads: list) -> int:
         return 0
     if type(x) in SCALAR_TYPES or isinstance(x, (bool, int, float, str)):
         return 0
-    if not is_sequence(x):
+    if not (type(x) in (tuple, list) or (isinstance(x, tuple) and hasattr(type(x), "_fields"))):
         return NOT_PLAIN
     flags = 0
     for elem in x:
@@ -153,6 +128,9 @@ def scan_tree(x: Any, dtype: torch.dtype | None, grads: list) -> int:
 
 
 def scan_call(args: tuple, kwargs: dict, dtype: torch.dtype | None, grads: list) -> int:
+    """
+    Collect gradient inputs and casting flags from one staged forward call.
+    """
     flags = scan_tree(args, dtype, grads)
     for value in kwargs.values():
         flags |= scan_tree(value, dtype, grads)
@@ -165,32 +143,22 @@ def cast_tree(x: Any, dtype: torch.dtype) -> Any:
     """
     if isinstance(x, torch.Tensor):
         return x.to(dtype) if torch.is_floating_point(x) and x.dtype != dtype else x
-    if is_sequence(x):
-        return rebuild_sequence(x, [cast_tree(elem, dtype) for elem in x])
+    if type(x) in (tuple, list) or (isinstance(x, tuple) and hasattr(type(x), "_fields")):
+        elements = [cast_tree(elem, dtype) for elem in x]
+        return type(x)(*elements) if hasattr(type(x), "_fields") else type(x)(elements)
     return x
 
 
 def replace_grad_tensors(x: Any, replacements) -> Any:
+    """
+    Insert the hooked tensors back into the original nested inputs.
+    """
     if isinstance(x, torch.Tensor):
         return next(replacements) if x.requires_grad else x
-    if is_sequence(x):
-        return rebuild_sequence(x, [replace_grad_tensors(elem, replacements) for elem in x])
+    if type(x) in (tuple, list) or (isinstance(x, tuple) and hasattr(type(x), "_fields")):
+        elements = [replace_grad_tensors(elem, replacements) for elem in x]
+        return type(x)(*elements) if hasattr(type(x), "_fields") else type(x)(elements)
     return x
-
-
-def backward_state_call_ok(state: Any) -> bool:
-    """
-    Whether a call to a module in PRE_BACKWARD needs only the input cast.
-    """
-
-    if torch.compiler.is_compiling() or state._mp_policy.output_dtype is not None:
-        return False
-    return all(group.is_unsharded for group in state._fsdp_param_groups)
-
-
-def forward_cast_dtype(state: Any) -> torch.dtype | None:
-    policy = state._mp_policy
-    return policy.param_dtype if policy.cast_forward_inputs else None
 
 
 def cast_call_inputs(state: Any, args: tuple, kwargs: dict, flags: int) -> tuple[tuple, dict]:
@@ -207,36 +175,12 @@ def cast_call_inputs(state: Any, args: tuple, kwargs: dict, flags: int) -> tuple
     return args, kwargs
 
 
-def repeat_call_ok(state: Any) -> bool:
-    """
-    Check whether already-gathered weights let this call skip the full FSDP forward hooks.
-    """
-    if not torch.is_grad_enabled() or torch.compiler.is_compiling() or is_bw():
-        return False
-    if torch._C._are_functorch_transforms_active():
-        return False
-    if state._training_state != TrainingState.IDLE or state._states_to_forward_prefetch:
-        return False
-    if state._mp_policy.output_dtype is not None:
-        return False
-
-    root = state._state_ctx.iter_forward_root
-    if root is state:
-        return False
-    for group in state._fsdp_param_groups:
-        if root is None and group.comm_ctx.all_gather_state is not None:
-            return False
-        if group._training_state != TrainingState.IDLE or group._all_gather_result is not None:
-            return False
-        if not group.is_unsharded or group._reshard_after_forward:
-            return False
-    return True
-
-
 def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
     """
-    Replace torch.distributed.fsdp.register_fsdp_forward_method with a drop-in that uses the fast
-    path for already-gathered layers.
+    Register a staged call with a fast path for already-gathered layers. Use full FSDP hooks
+    for all-gathers, tracing, prefetching and output casts. When weights stay gathered, keep
+    FSDP's input casting, backward hook registration and forward order. During a gathered
+    pre-backward call, only cast inputs.
     """
     if not isinstance(module, FSDPModule):
         upstream_register_fsdp_forward_method(module, method_name)
@@ -245,20 +189,47 @@ def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
 
     @functools.wraps(orig_method)
     def wrapped_method(self, *args, **kwargs):
+        """
+        Run the staged forward with the FSDP work required for this call.
+        """
         state = self._get_fsdp_state()
-        if state._training_state == TrainingState.PRE_BACKWARD and backward_state_call_ok(state):
-            dtype = forward_cast_dtype(state)
+        groups, policy = state._fsdp_param_groups, state._mp_policy
+        dtype = policy.param_dtype if policy.cast_forward_inputs else None
+        if (
+            state._training_state == TrainingState.PRE_BACKWARD
+            and not torch.compiler.is_compiling()
+            and policy.output_dtype is None
+            and all(group.is_unsharded for group in groups)
+        ):
             if dtype is not None:
                 flags = scan_call(args, kwargs, dtype, [])
                 args, kwargs = cast_call_inputs(state, args, kwargs, flags)
             return orig_method(*args, **kwargs)
-        if not repeat_call_ok(state):
+        root = state._state_ctx.iter_forward_root
+        if (
+            not torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or is_bw()
+            or torch._C._are_functorch_transforms_active()
+            or state._training_state != TrainingState.IDLE
+            or state._states_to_forward_prefetch
+            or policy.output_dtype is not None
+            or root is state
+            or any(
+                (root is None and group.comm_ctx.all_gather_state is not None)
+                or group._training_state != TrainingState.IDLE
+                or group._all_gather_result is not None
+                or not group.is_unsharded
+                or group._reshard_after_forward
+                for group in groups
+            )
+        ):
             args, kwargs = state._pre_forward(self, args, kwargs)
             out = orig_method(*args, **kwargs)
             return state._post_forward(self, args, out)
-        groups = state._fsdp_param_groups
+
         tensors = []
-        flags = scan_call(args, kwargs, forward_cast_dtype(state), tensors)
+        flags = scan_call(args, kwargs, dtype, tensors)
         plain = not flags & NOT_PLAIN
         state._training_state = TrainingState.FORWARD
         args, kwargs = cast_call_inputs(state, args, kwargs, flags)
@@ -308,26 +279,6 @@ HOOKS_TO_TRIM = (
 PER_CALL_DISABLE_CODE = _dynamo_disable(lambda: None).__code__
 
 
-def trim_post_backward(post_backward):
-    """
-    Wrap FSDPParamGroup.post_backward so that a backward that reduces nothing skips FSDP's debug log
-    and profiler ranges; one that reduces runs FSDP's own.
-    """
-
-    @functools.wraps(post_backward)
-    def trimmed(param_group, *unused):
-        if param_group.reduce_grads:
-            return post_backward(param_group, *unused)
-        with _spmd_no_typecheck():
-            param_group._training_state = TrainingState.POST_BACKWARD
-            param_group._post_backward_pending = True
-            param_group._set_unsharded_grad_dtypes(defer_upcast=False)
-            if param_group.reshard_after_backward:
-                param_group.reshard()
-
-    return trimmed
-
-
 def trim_fsdp_hook_overhead() -> None:
     """
     Replace the per-call torch._dynamo.disable wrapper of FSDP's step hooks with one built once,
@@ -339,7 +290,23 @@ def trim_fsdp_hook_overhead() -> None:
             continue
         func = hook.__wrapped__
         if (cls, name) == (FSDPParamGroup, "post_backward"):
-            func = trim_post_backward(func)
+            post_backward = func
+
+            @functools.wraps(post_backward)
+            def trimmed(param_group, *unused):
+                """
+                Skip logging and profiling when post-backward has no reduction to run.
+                """
+                if param_group.reduce_grads:
+                    return post_backward(param_group, *unused)
+                with _spmd_no_typecheck():
+                    param_group._training_state = TrainingState.POST_BACKWARD
+                    param_group._post_backward_pending = True
+                    param_group._set_unsharded_grad_dtypes(defer_upcast=False)
+                    if param_group.reshard_after_backward:
+                        param_group.reshard()
+
+            func = trimmed
         setattr(
             cls, name, torch._dynamo.disable(func, recursive=True, reason="skipping FSDP hooks")
         )
