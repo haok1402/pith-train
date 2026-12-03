@@ -6,14 +6,27 @@ from torch.nn import functional as F
 
 
 class _EmbeddingMainGrad(torch.autograd.Function):
+    """
+    Embedding autograd node that accumulates weight gradients directly into an FP32 main_grad
+    buffer.
+    """
+
     @staticmethod
     def forward(ctx, tokens, weight, main_grad):
+        """
+        Look up token rows in the weight table and retain the indices and accumulation target for
+        backward.
+        """
         ctx.save_for_backward(tokens)
         ctx.main_grad = main_grad
         return F.embedding(tokens, weight)
 
     @staticmethod
     def backward(ctx, grad_output):
+        """
+        Add each token's output gradient to its FP32 weight-gradient row in place. Initialize a
+        released buffer to zero and sum repeated token IDs.
+        """
         (tokens,) = ctx.saved_tensors
         main_grad = ctx.main_grad
         storage = main_grad.untyped_storage()
@@ -31,11 +44,18 @@ class _EmbeddingMainGrad(torch.autograd.Function):
 
 
 class EmbeddingWithMainGrad(nn.Embedding):
-    """Accumulate looked-up rows into main_grad when the sharding runtime supplies it."""
+    """
+    Embedding layer that accumulates weight gradients into the FP32 main_grad supplied by the
+    sharding runtime.
+    """
 
     main_grad: torch.Tensor | None = None
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        """
+        Return token embeddings, using FP32 main_grad accumulation in backward when a buffer is
+        available and gradients are enabled.
+        """
         if self.main_grad is None or not torch.is_grad_enabled():
             return super().forward(tokens)
         return _EmbeddingMainGrad.apply(tokens, self.weight, self.main_grad)

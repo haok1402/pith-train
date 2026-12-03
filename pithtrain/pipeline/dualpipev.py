@@ -71,7 +71,9 @@ __all__ = [
 
 
 def set_gradient_sync(model: FSDPModule, enabled: bool) -> None:
-    """Set whether an FSDP root and its descendants reshard and synchronize after backward."""
+    """
+    Set whether an FSDP root and its descendants reshard and synchronize after backward.
+    """
     model.set_reshard_after_backward(enabled)
     model.set_requires_gradient_sync(enabled)
 

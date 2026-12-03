@@ -211,11 +211,9 @@ def scale_grads_(grads: list[torch.Tensor], scale: torch.Tensor) -> None:
 @torch.no_grad()
 def clip_grad_norm(model: torch.nn.Module, max_norm: float, norm_type: float = 2.0) -> torch.Tensor:
     """
-    Clip the gradients in place to max_norm and return the total norm before clipping as a 0-d
-    tensor. Collective over the world.
-
-    Without a host sync: the gradients are always multiplied, by 1.0 (bit-preserving) when no
-    clipping is due or the norm is NaN.
+    Clip the local gradient shards in place to max_norm using their world-reduced norm. Return
+    the pre-clip norm as a scalar tensor, floored at 1e-6 when gradients are present. Leave the
+    gradients unchanged when clipping is unnecessary or the norm is NaN, without a host sync.
     """
     grads = local_grads(model)
     if not grads:

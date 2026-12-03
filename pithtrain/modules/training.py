@@ -52,6 +52,10 @@ type Prepare = Callable[[nn.Module], None]
 
 
 def is_muon_param(name: str, param: torch.Tensor) -> bool:
+    """
+    Return whether a parameter belongs to the Muon group. Exclude scalars, vectors, biases and
+    embedding, output head and router weights.
+    """
     if param.ndim < 2:
         return False
     if name.endswith(".bias") or name.endswith("_bias"):
@@ -258,15 +262,13 @@ def init_weights(
     pipeline_chunks: bool = True,
 ) -> None:
     """
-    Initialize this rank's V-chunks (an nn.Sequential of two models) in place, before FSDP shards
-    them. Every parameter of 2 or more dims draws from N(0, init_std), except o_proj and down_proj,
-    which use N(0, init_std / sqrt(2 * num_layers)) with num_layers of the full model. 1D parameters
-    stay as they are.
+    Seed and initialize matrix and higher-rank weights in place. Use normal draws with the given
+    standard deviation, divided by sqrt(2 * num_layers) for output and down projections. Preserve
+    scalar and one-dimensional parameters.
 
-    Each parameter draws from a stream keyed by its name in the full model, and each routed expert
-    of a 3D stacked expert weight from one keyed also by its global expert index, so every parallel
-    layout starts from the same weights. The 2D stacked expert biases of gpt-oss draw as one tensor,
-    so they differ across EP sizes.
+    Use full-model names and global routed expert indices to keep initialization stable across
+    pipeline and expert partitions. Two-dimensional stacked expert biases draw as whole tensors per
+    rank.
     """
     output_std = init_std / math.sqrt(2.0 * num_layers)
     for chunk_name, param in model.named_parameters():
@@ -294,8 +296,8 @@ def weight_generator(seed: int, name: str, device: torch.device, *index: int) ->
 @torch.no_grad()
 def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) -> None:
     """
-    Copy the local slices of the original CPU initialization into the prepared model. Drawing
-    the full tensors preserves the seeded values, including the constructor's 1D parameters.
+    Copy seeded Qwen3.5 weights into the prepared dense model in place. Fill each local shard from
+    its corresponding slice, including constructor defaults for one-dimensional parameters.
     """
     initial = Qwen35TextModel(module_config)
     init_weights(
@@ -314,6 +316,10 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
 
 
 def setup_model(cfg: TrainingCfg) -> None:
+    """
+    Build and publish the configured training model. Use direct FSDP2 sharding for BF16 dense
+    Qwen3.5 with PP, CP and EP all one, or construct and shard the two local DualPipeV chunks.
+    """
     policy = cfg.sharding
     if policy is None and cfg.prepare is not None:
         raise ValueError("prepare requires a direct dense sharding policy")
@@ -422,7 +428,10 @@ def setup_model(cfg: TrainingCfg) -> None:
 
 
 def set_microbatch_sync(model: FSDPModule, cfg: TrainingCfg, *, last: bool) -> None:
-    """Set the backward reshard and reduction boundary for a dense micro-batch."""
+    """
+    Set whether dense FSDP reshards and reduces gradients on this micro-batch's backward when the
+    policy keeps weights gathered across the step.
+    """
     assert cfg.sharding is not None
     if not cfg.sharding.reshard_after_forward:
         set_gradient_sync(model, last)

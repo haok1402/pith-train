@@ -65,6 +65,10 @@ def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
 
 @pytest.mark.parametrize("target", ["layer", "linear_attn", "self_attn", "mlp"])
 def test_selective_checkpoint_replay(monkeypatch, target):
+    """
+    Check that selective checkpoint replay reruns the requested dense submodule and preserves the
+    loss and parameter gradients.
+    """
     from functools import partial
 
     from torch.distributed._composable import checkpoint

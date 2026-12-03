@@ -23,6 +23,11 @@ __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
 
 
 class Qwen35GatedDeltaNet(Qwen35MoeGatedDeltaNet):
+    """
+    Compiled Qwen3.5 linear attention that preserves the Gated DeltaNet output for checkpoint
+    replay.
+    """
+
     forward = torch.compile(
         Qwen35MoeGatedDeltaNet.block,
         fullgraph=True,
@@ -34,6 +39,10 @@ class Qwen35GatedDeltaNet(Qwen35MoeGatedDeltaNet):
 
 
 class Qwen35Attention(Qwen35MoeAttention):
+    """
+    Compiled Qwen3.5 full attention with rotary positions.
+    """
+
     forward = torch.compile(
         Qwen35MoeAttention.block, fullgraph=True, options=stage_compile_options() or None
     )
@@ -81,11 +90,19 @@ class Qwen35DecoderLayer(nn.Module):
 
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
     def stage1_input(self, hidden_states):
+        """
+        Return normalized attention inputs and the residual, converting to contiguous context order
+        at the start of a linear-attention run.
+        """
         if self.to_contiguous:
             hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
         return self.input_layernorm(hidden_states), hidden_states
 
     def forward_stage1(self, hidden_states, rotary_posemb, cu_seqlens=None):
+        """
+        Run the layer's attention and return the normalized MLP input, its residual and an empty
+        routing slot.
+        """
         hidden_states, residual = self.stage1_input(hidden_states)
         if self.is_linear:
             hidden_states = self.linear_attn(hidden_states, cu_seqlens)
@@ -95,6 +112,10 @@ class Qwen35DecoderLayer(nn.Module):
 
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
     def finish_stage1(self, hidden_states, residual):
+        """
+        Add the attention output to the residual and return the normalized MLP input, updated
+        residual and an empty routing slot.
+        """
         residual = residual + hidden_states
         return self.post_attention_layernorm(residual), residual, None
 
@@ -111,6 +132,10 @@ class Qwen35DecoderLayer(nn.Module):
         return hidden_states
 
     def forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
+        """
+        Run attention and the dense MLP with residuals, restoring zigzag context order at the end of
+        a linear-attention run.
+        """
         hidden_states, residual, _ = self.forward_stage1(hidden_states, rotary_posemb, cu_seqlens)
         hidden_states = self.forward_stage3(hidden_states)
         return self.forward_stage5(hidden_states, None, None, residual)
@@ -132,15 +157,23 @@ class Qwen35DecoderLayer(nn.Module):
 
 
 class Qwen35TextStage(Qwen35MoeTextStage):
-    """Reuse hybrid attention and pipeline plumbing; no routed or shared experts are created."""
+    """
+    A dense Qwen3.5 pipeline stage with hybrid attention and dense decoder blocks.
+    """
 
     decoder_layer_class = Qwen35DecoderLayer
 
 
 class Qwen35TextModel(nn.Module):
-    """The complete dense text tower with a standard autograd forward."""
+    """
+    The complete dense Qwen3.5 text tower with a standard autograd forward.
+    """
 
     def __init__(self, config: Qwen3_5TextConfig):
+        """
+        Build the dense text tower and share the token embedding and output projection weight when
+        configured.
+        """
         super().__init__()
         embedding = EmbeddingWithMainGrad if config.tie_word_embeddings else nn.Embedding
         self.embed_tokens = embedding(config.vocab_size, config.hidden_size)
@@ -154,6 +187,9 @@ class Qwen35TextModel(nn.Module):
             self.lm_head.weight = self.embed_tokens.weight
 
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        """
+        Return per-token vocabulary logits from a batch of token IDs.
+        """
         hidden_states = self.embed_tokens(tokens)
         rotary_posemb = tuple(t.unsqueeze(0) for t in self.rotary_emb(tokens.size(1)))
         for layer in self.layers:

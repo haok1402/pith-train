@@ -17,8 +17,8 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def checkpoint_decoder(model: nn.Module) -> None:
     """
-    Selectively checkpoint the first 52 of 64 decoder layers, the fewest that fit in memory, and
-    the MLPs of the last 12, saving the matmul, Gated DeltaNet and FA4 forward outputs.
+    Install selective checkpointing on all but the last 12 decoder layers and on the MLPs of those
+    last 12. Preserve matmul, Gated DeltaNet and FlashAttention 4 outputs for replay.
     """
     model = cast(Qwen35TextModel, model)
     saved_ops = [

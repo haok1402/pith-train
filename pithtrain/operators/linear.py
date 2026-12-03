@@ -236,6 +236,10 @@ wgrad_accumulate_library.define(
 def wgrad_accumulate_cuda(
     main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lazy: bool = False
 ) -> None:
+    """
+    Accumulate the CUDA matrix product a @ b into the FP32 main_grad in place. In lazy mode,
+    allocate released storage and overwrite it on the first write.
+    """
     first_write = False
     if lazy:
         storage = main_grad.untyped_storage()
@@ -250,6 +254,10 @@ def wgrad_accumulate_cuda(
 def wgrad_accumulate_meta(
     main_grad: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lazy: bool = False
 ) -> None:
+    """
+    Model the in-place weight-gradient op for meta tensors without allocating storage or returning a
+    tensor.
+    """
     return None
 
 
@@ -263,6 +271,10 @@ wgrad_accumulate_fallback = fallback_handler(
 
 @register_lowering(torch.ops.pithtrain.wgrad_accumulate_.default, type_promotion_kind=None)
 def lower_wgrad_accumulate(main_grad: Any, a: Any, b: Any, lazy: bool = False) -> None:
+    """
+    Lower weight-gradient accumulation to an in-place FP32 addmm. Keep the custom op for lazy
+    accumulation so the first write can allocate released storage.
+    """
     if lazy:
         # The same compiled backward sees both empty and allocated storage across microbatches.
         wgrad_accumulate_fallback(main_grad, a, b, lazy)

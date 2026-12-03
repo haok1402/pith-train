@@ -83,6 +83,10 @@ def get_global_batch(
 def get_batch_tensors(
     cfg: PretrainLMCfg, dataset: ConcatDataset, step: int, device: torch.device
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Return device-local micro-batches of token and label tensors for this step and data-parallel
+    rank. Each row carries this context rank's two zigzag sequence blocks.
+    """
     micro_batch_size = cfg.training.micro_batch_size
     global_batch_size = cfg.training.global_batch_size
     dp_size = distributed.dp_size

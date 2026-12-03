@@ -452,6 +452,10 @@ class Qwen35MoeDecoderLayer(nn.Module):
         self.to_zigzag = sharded and self.is_linear and not linear_at(layer_idx + 1)
 
     def forward_linear_attn(self, hidden_states, cu_seqlens):
+        """
+        Run linear attention, using selective checkpoint replay for unpacked inputs when gradients
+        are enabled.
+        """
         if cu_seqlens is not None or not torch.is_grad_enabled():
             return self.linear_attn(hidden_states, cu_seqlens)
         return checkpoint(self.linear_attn.block, hidden_states, None, use_reentrant=False, context_fn=selective_recompute_contexts)  # fmt: skip
@@ -579,7 +583,11 @@ class Qwen35MoeDecoderLayer(nn.Module):
 
 
 class Qwen35MoeTextStage(nn.Module):
-    # Dense Qwen3.5 uses the same attention, positional encoding and pipeline partition.
+    """
+    A Qwen3.5 hybrid-attention pipeline stage with rotary positions and model boundary modules.
+    Dense stages can supply their own decoder layer class.
+    """
+
     decoder_layer_class = Qwen35MoeDecoderLayer
 
     def __init__(self, config: Qwen3_5MoeTextConfig, phase: int):

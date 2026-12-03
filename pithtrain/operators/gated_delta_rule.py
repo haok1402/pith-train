@@ -259,11 +259,15 @@ dense_fwd.register_autograd(dense_backward, setup_context=dense_setup_context)
 
 
 class PreserveGatedDeltaRuleOutput(CustomSchedulerPass):
-    """Keep the dense Gated DeltaNet result alive for outer checkpoint replay."""
+    """
+    Keep the dense Gated DeltaNet result alive for outer checkpoint replay.
+    """
 
     def __call__(self, nodes):
-        # An outer selective checkpoint can retain a detached reference to the first result.
-        # Inductor may drop its own reference after its last use, but cannot recycle that storage.
+        """
+        Mark the dense Gated DeltaNet result's storage as unavailable for Inductor reuse while outer
+        checkpoint replay can retain it. Return the original scheduler nodes.
+        """
         op = torch.ops.pithtrain.gated_delta_rule_dense_fwd.default
         for node in nodes:
             output = node.node
@@ -274,6 +278,9 @@ class PreserveGatedDeltaRuleOutput(CustomSchedulerPass):
         return nodes
 
     def uuid(self):
+        """
+        Return the source hash used to key Inductor compilation for this pass.
+        """
         return get_hash_for_files((__file__,))
 
 
