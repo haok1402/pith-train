@@ -1,7 +1,7 @@
 """
 Configure FSDP2 for full-model training and DualPipeV.
 
-FSDP2 forward methods with a lean path for the repeated calls of a step.
+Fast FSDP2 forwards for already-gathered layers.
 
 FSDP's register_fsdp_forward_method runs its full pre- and post-forward around every call. Under
 reshard_after_forward=False the parameters stay unsharded from a group's first call of the step to
@@ -15,7 +15,7 @@ cast, RegisterPostBackwardFunction on the grad-requiring inputs, the post-forwar
 the pre-backward hook on every grad-requiring output. A call to a module in PRE_BACKWARD does only
 the input cast.
 
-install_lean_hooks builds the dynamo-disable wrapper of FSDP's hooks once instead of on every call,
+trim_fsdp_hook_overhead builds the dynamo-disable wrapper of FSDP's hooks once instead of on every call,
 and drops the debug log and profiler ranges of a post-backward that reduces nothing.
 """
 
@@ -130,7 +130,7 @@ def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: Devic
     """
     bf16, fp32 = training.PARAM_DTYPE, torch.float32
     mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=True)
-    install_lean_hooks()
+    trim_fsdp_hook_overhead()
     for chunk in model:
         for name, child in chunk.named_children():
             if name != "layers" and next(child.parameters(), None) is not None:
@@ -254,8 +254,7 @@ def cast_call_inputs(state: Any, args: tuple, kwargs: dict, flags: int) -> tuple
 
 def repeat_call_ok(state: Any) -> bool:
     """
-    Whether a call may take the lean path: FSDP's full pre- and post-forward would reduce to the
-    side effects the lean path performs.
+    Check whether already-gathered weights let this call skip the full FSDP forward hooks.
     """
     if not torch.is_grad_enabled() or torch.compiler.is_compiling() or is_bw():
         return False
@@ -281,8 +280,8 @@ def repeat_call_ok(state: Any) -> bool:
 
 def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
     """
-    Drop-in for torch.distributed.fsdp.register_fsdp_forward_method that takes the lean path for
-    the repeated calls of a step.
+    Replace torch.distributed.fsdp.register_fsdp_forward_method with a drop-in that uses the fast
+    path for already-gathered layers.
     """
     if not isinstance(module, FSDPModule):
         upstream_register_fsdp_forward_method(module, method_name)
@@ -343,7 +342,7 @@ def register_fsdp_forward_method(module: nn.Module, method_name: str) -> None:
     setattr(module, method_name, wrapped_method.__get__(module, type(module)))
 
 
-LEAN_HOOKS = (
+HOOKS_TO_TRIM = (
     (FSDPState, "_pre_forward"),
     (FSDPState, "_post_forward"),
     (FSDPState, "_pre_backward"),
@@ -354,14 +353,14 @@ LEAN_HOOKS = (
 PER_CALL_DISABLE_CODE = _dynamo_disable(lambda: None).__code__
 
 
-def lean_post_backward(post_backward):
+def trim_post_backward(post_backward):
     """
     Wrap FSDPParamGroup.post_backward so that a backward that reduces nothing skips FSDP's debug log
     and profiler ranges; one that reduces runs FSDP's own.
     """
 
     @functools.wraps(post_backward)
-    def lean(param_group, *unused):
+    def trimmed(param_group, *unused):
         if param_group.reduce_grads:
             return post_backward(param_group, *unused)
         with _spmd_no_typecheck():
@@ -371,21 +370,21 @@ def lean_post_backward(post_backward):
             if param_group.reshard_after_backward:
                 param_group.reshard()
 
-    return lean
+    return trimmed
 
 
-def install_lean_hooks() -> None:
+def trim_fsdp_hook_overhead() -> None:
     """
     Replace the per-call torch._dynamo.disable wrapper of FSDP's step hooks with one built once,
-    with lean_post_backward around post_backward. Hooks not decorated that way are left alone.
+    and trim post_backward when it has no gradient reduction to run.
     """
-    for cls, name in LEAN_HOOKS:
+    for cls, name in HOOKS_TO_TRIM:
         hook = cls.__dict__[name]
         if getattr(hook, "__code__", None) is not PER_CALL_DISABLE_CODE:
             continue
         func = hook.__wrapped__
         if (cls, name) == (FSDPParamGroup, "post_backward"):
-            func = lean_post_backward(func)
+            func = trim_post_backward(func)
         setattr(
             cls, name, torch._dynamo.disable(func, recursive=True, reason="skipping FSDP hooks")
         )

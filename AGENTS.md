@@ -219,7 +219,7 @@ Bit-exactness contracts: each `_sm90` kernel produces exactly the FP8 bytes and 
 
 Full-model recipes set `training.prepare` and use PyTorch `fully_shard`. DualPipeV uses `shard_pipeline`. See the [FSDP recipe table](docs/user-guide.md#fsdp-recipes).
 
-The FSDP2 hooks that are neither ops nor kernels live in `pithtrain/modules/`: `fsdp.py` (FSDP layout and lean staged-forward hooks), `fp8_param_gather.py` (FP8 parameter all-gather, including gpt-oss's raw expert weights) and `wgrad_accumulation.py` (fp32 main_grad accumulation of the weight gradients, and of raw expert parameters).
+The FSDP2 hooks that are neither ops nor kernels live in `pithtrain/modules/`: `fsdp.py` (FSDP layout and fast forwards for already-gathered layers), `fp8_param_gather.py` (FP8 parameter all-gather, including gpt-oss's raw expert weights) and `wgrad_accumulation.py` (fp32 main_grad accumulation of the weight gradients, and of raw expert parameters).
 
 ### Task Module Convention (`pithtrain/tasks/`)
 

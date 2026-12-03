@@ -1,6 +1,9 @@
 """
 All-to-all collectives for the expert-parallel dispatch and combine, without autograd: callers
 implement the backward themselves.
+
+The direct collective path calls the process group's binding with prebuilt options to skip
+the Python wrapper around torch.distributed.all_to_all_single.
 """
 
 import functools
@@ -14,8 +17,6 @@ __all__ = ["all_to_all_async", "all_to_all_sync", "direct_all_to_all"]
 
 all_to_all_single_eager = torch.compiler.disable(torch.distributed.all_to_all_single)
 
-# The lean path calls the process group's binding with prebuilt options, skipping the Python
-# layers of torch.distributed.all_to_all_single, which cost more host time than the enqueue itself.
 ASYNC_OPTIONS = torch.distributed.AllToAllOptions()
 ASYNC_OPTIONS.asyncOp = True
 SYNC_OPTIONS = torch.distributed.AllToAllOptions()
