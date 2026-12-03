@@ -1,6 +1,7 @@
 """Exercise framework sharding, gradient accumulation and validation on two CPU ranks."""
 
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,7 +31,6 @@ def check_gradients(rank, world_size, rendezvous):
     ):
         from pithtrain.models import qwen35
         from pithtrain.modules import training as training_module
-        from pithtrain.modules.sharding import keep_weights_gathered, reshard_weights
         from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
         from pithtrain.operators.linear import BF16Linear, wgrad_accumulate_library
         from pithtrain.pipeline.dualpipev import set_gradient_sync
@@ -104,6 +104,26 @@ def check_gradients(rank, world_size, rendezvous):
             """
             return fully_shard.state(module)._fsdp_param_groups
 
+        def prepare(model, *, reshard=False):
+            """
+            Apply the public dense recipe layout to the CPU fixture.
+            """
+            bf16, fp32 = torch.bfloat16, torch.float32
+            mp = MixedPrecisionPolicy(
+                param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False
+            )
+            for layers in (model.layers[:2], model.layers[2:]):
+                if layers:
+                    fully_shard(
+                        list(layers), mesh=mesh, mp_policy=mp, reshard_after_forward=reshard
+                    )
+            if not config.tie_word_embeddings:
+                fully_shard(
+                    model.embed_tokens, mesh=mesh, mp_policy=mp, reshard_after_forward=reshard
+                )
+                fully_shard(model.lm_head, mesh=mesh, mp_policy=mp, reshard_after_forward=reshard)
+            fully_shard(model, mesh=mesh, mp_policy=mp, reshard_after_forward=False)
+
         def setup_legacy(reshard):
             """
             Build the manually sharded CPU reference model for the selected forward reshard policy.
@@ -165,7 +185,7 @@ def check_gradients(rank, world_size, rendezvous):
             config.layer_types = []
             config.tie_word_embeddings = True
             cfg.hf_import_path = cfg.model
-            cfg.sharding = keep_weights_gathered()
+            cfg.prepare = prepare
             training_module.setup_model(cfg)
             model = training.model
             assert model.embed_tokens.weight is model.lm_head.weight
@@ -183,6 +203,7 @@ def check_gradients(rank, world_size, rendezvous):
                 embed = nn.Embedding(config.vocab_size, config.hidden_size, device="meta")
                 embed.weight = model.embed_tokens.weight
                 model.embed_tokens = embed
+                prepare(model)
 
             cfg.prepare = plain_embedding
             training_module.setup_model(cfg)
@@ -252,9 +273,8 @@ def check_gradients(rank, world_size, rendezvous):
                 return_value=mesh,
             ),
         ):
-            for policy in (keep_weights_gathered, reshard_weights):
-                cfg.sharding = policy(layers_per_group=2)
-                reshard = cfg.sharding.reshard_after_forward
+            for reshard in (False, True):
+                cfg.prepare = partial(prepare, reshard=reshard)
                 for n_microbatches in (1, 3):
                     training_module.setup_model(cfg)
                     model = training.model
@@ -293,7 +313,7 @@ def check_gradients(rank, world_size, rendezvous):
                         optimizer,
                         2,
                         n_microbatches,
-                        lambda last: training_module.set_microbatch_sync(model, cfg, last=last),
+                        lambda last: training_module.set_microbatch_sync(model, last=last),
                     )
                     torch.testing.assert_close(after, before, atol=0, rtol=0)
                     for p, ref in zip(model.parameters(), legacy.parameters(), strict=True):
@@ -304,31 +324,64 @@ def check_gradients(rank, world_size, rendezvous):
 
             check_tied_weights()
 
-            cfg.sharding = None
-            with pytest.raises(ValueError, match="Tied Qwen3.5 embeddings require"):
+            cfg.prepare = None
+            with pytest.raises(ValueError, match="training.prepare=None"):
                 training_module.setup_model(cfg)
-            cfg.prepare = lambda model: pytest.fail("invalid prepare ran")
-            with pytest.raises(ValueError, match="prepare requires a direct dense sharding policy"):
-                training_module.setup_model(cfg)
-            cfg.sharding = keep_weights_gathered()
+            cfg.prepare = prepare
+            with patch.object(distributed, "pp_size", 2):
+                cfg.prepare = None
+                with pytest.raises(ValueError, match="tie_word_embeddings=True"):
+                    training_module.setup_model(cfg)
+            cfg.prepare = prepare
             cfg.fp8 = True
-            with pytest.raises(ValueError, match="requires BF16 dense Qwen3.5"):
+            with pytest.raises(ValueError, match="training.fp8=True"):
                 training_module.setup_model(cfg)
             cfg.fp8 = False
             cfg.moe_load_balance_coef = 0.01
-            with pytest.raises(ValueError, match="requires BF16 dense Qwen3.5"):
+            with pytest.raises(ValueError, match="training.moe_load_balance_coef=0.01"):
                 training_module.setup_model(cfg)
             cfg.moe_load_balance_coef = 0.0
-            for axis in ("pp_size", "cp_size", "ep_size"):
+            for axis, field in (
+                ("cp_size", "context_parallel_size"),
+                ("ep_size", "expert_parallel_size"),
+            ):
                 with patch.object(distributed, axis, 2):
-                    with pytest.raises(ValueError, match="requires PP, CP and EP all 1"):
+                    with pytest.raises(ValueError, match=rf"distributed.{field}=2"):
                         training_module.setup_model(cfg)
 
-            with patch.object(config, "model_type", "qwen3_5_moe_text"):
-                with pytest.raises(ValueError, match="requires BF16 dense Qwen3.5"):
-                    training_module.setup_model(cfg)
-            cfg.prepare = lambda model: fully_shard(model.embed_tokens, mesh=mesh)
-            with pytest.raises(ValueError, match="leave sharding to training.sharding"):
+            def skip_sharding(model):
+                """
+                Leave the root unsharded.
+                """
+
+            cfg.prepare = skip_sharding
+            with pytest.raises(
+                ValueError, match="training.prepare must fully_shard the full-model root"
+            ):
+                training_module.setup_model(cfg)
+
+            def materialize(model):
+                """
+                Move the meta weights to CPU inside the callback.
+                """
+                model.to_empty(device="cpu")
+
+            cfg.prepare = materialize
+            with pytest.raises(ValueError, match="training.prepare changed parameter"):
+                training_module.setup_model(cfg)
+
+            def bf16_reduction(model):
+                """
+                Use a reduction dtype that cannot carry FP32 main gradients.
+                """
+                bf16 = torch.bfloat16
+                mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=bf16)
+                fully_shard(model, mesh=mesh, mp_policy=mp)
+
+            cfg.prepare = bf16_reduction
+            with pytest.raises(
+                ValueError, match="training.prepare set reduce_dtype=torch.bfloat16"
+            ):
                 training_module.setup_model(cfg)
     finally:
         dist.destroy_process_group()

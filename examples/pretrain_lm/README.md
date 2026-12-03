@@ -1,6 +1,6 @@
 # Pretrain Language Model
 
-Pretrain a Mixture-of-Experts (MoE) language model with pipeline parallelism, expert parallelism, and FSDP.
+Pretrain a dense or Mixture-of-Experts (MoE) language model. The [FSDP recipe table](../../docs/user-guide.md#fsdp-recipes) links to the supported layouts.
 
 ## Step 1: Prepare Data
 

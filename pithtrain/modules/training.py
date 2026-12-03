@@ -25,7 +25,7 @@ from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextS
 from pithtrain.modules import imbalance
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
-from pithtrain.modules.sharding import ShardingPolicy, shard_dense, shard_pipeline
+from pithtrain.modules.sharding import prepare_fsdp, shard_pipeline
 from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
@@ -41,6 +41,7 @@ __all__ = [
     "make_wsd_scheduler",
     "make_constant_scheduler",
     "init_weights",
+    "load_model_config",
     "setup_model",
     "set_microbatch_sync",
     "offload_training_state",
@@ -153,9 +154,6 @@ class TrainingCfg(SlottedDefault):
     micro-batches that make it up.
     """
 
-    sharding: ShardingPolicy | None = None
-    """Select a direct dense sharding policy. None uses DualPipeV."""
-
     optimizer: Callable[[TrainingCfg], tuple[Optimizer, ...]]
     """
     Builds the optimizers from this config: make_muon_optimizer, make_adamw_optimizer or your own.
@@ -168,7 +166,10 @@ class TrainingCfg(SlottedDefault):
     """
 
     prepare: Prepare | None = None
-    """Transform the direct dense meta model before sharding, e.g. for activation checkpointing."""
+    """
+    Shard the model in place with fully_shard and optionally apply activation checkpointing.
+    Required for full-model training. Receives the model on the meta device.
+    """
 
     model: Path
     """
@@ -317,16 +318,83 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
             param.copy_(weight)
 
 
-def setup_model(cfg: TrainingCfg) -> None:
+_PIPELINE_MODELS = {
+    "deepseek_v2": DeepSeekV2Stage,
+    "qwen3_moe": Qwen3MoeStage,
+    "gpt_oss": GptOssStage,
+    "qwen3_5_moe_text": Qwen35MoeTextStage,
+    "qwen3_5_text": Qwen35TextStage,
+}
+
+
+def uses_dualpipev(model_config, pp_size: int) -> bool:
     """
-    Build and publish the configured training model. Use direct FSDP2 sharding for BF16 dense
-    Qwen3.5 with PP, CP and EP all one, or construct and shard the two local DualPipeV chunks.
+    Choose DualPipeV for MoE architectures and models spread across pipeline ranks.
     """
-    policy = cfg.sharding
-    if policy is None and cfg.prepare is not None:
-        raise ValueError("prepare requires a direct dense sharding policy")
-    if policy is not None and not isinstance(policy, ShardingPolicy):
-        raise ValueError("sharding must be a policy from keep_weights_gathered or reshard_weights")
+    return pp_size > 1 or model_config.model_type != "qwen3_5_text"
+
+
+def load_model_config(cfg: TrainingCfg):
+    """
+    Read the text model config and check recipe compatibility before constructing the model.
+    """
+    module_config = AutoConfig.from_pretrained(cfg.model).get_text_config()
+    model_type = module_config.model_type
+    if model_type not in _PIPELINE_MODELS:
+        raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
+    pp_size, cp_size, ep_size = distributed.pp_size, distributed.cp_size, distributed.ep_size
+    pipeline = uses_dualpipev(module_config, pp_size)
+    if not pipeline:
+        if not callable(cfg.prepare):
+            raise ValueError(
+                f"training.prepare={cfg.prepare!r} must be a callable that applies fully_shard"
+            )
+        if cfg.fp8:
+            raise ValueError(
+                f"training.fp8={cfg.fp8} requires DualPipeV; full-model Qwen3.5 uses BF16"
+            )
+        if cp_size != 1:
+            raise ValueError(
+                f"distributed.context_parallel_size={cp_size} must be 1 for full-model Qwen3.5"
+            )
+    else:
+        if cfg.prepare is not None:
+            raise ValueError(
+                f"training.prepare={cfg.prepare!r} is only supported by the full-model loop"
+            )
+        if getattr(module_config, "tie_word_embeddings", False):
+            raise ValueError(
+                f"training.model={cfg.model!s} has tie_word_embeddings=True with DualPipeV; "
+                f"distributed.pipeline_parallel_size={pp_size}"
+            )
+
+    if model_type == "qwen3_5_text" and cfg.moe_load_balance_coef:
+        raise ValueError(
+            f"training.moe_load_balance_coef={cfg.moe_load_balance_coef} requires a MoE model"
+        )
+    expert_field = {"deepseek_v2": "n_routed_experts", "gpt_oss": "num_local_experts"}.get(
+        model_type, "num_experts"
+    )
+    experts = 1 if model_type == "qwen3_5_text" else getattr(module_config, expert_field)
+    if experts % ep_size:
+        raise ValueError(
+            f"distributed.expert_parallel_size={ep_size} must divide {expert_field}={experts}"
+        )
+    if cfg.sequence_length < 1 or (cp_size > 1 and cfg.sequence_length % (2 * cp_size)):
+        raise ValueError(
+            f"training.sequence_length={cfg.sequence_length} must be positive and divisible by "
+            f"2 * distributed.context_parallel_size={cp_size} when context parallelism is enabled"
+        )
+    module_config.max_position_embeddings = cfg.sequence_length
+    return module_config
+
+
+def setup_model(cfg: TrainingCfg, module_config=None) -> None:
+    """
+    Apply training.prepare to the dense meta model or build the two local DualPipeV chunks.
+    """
+    if module_config is None:
+        module_config = load_model_config(cfg)
 
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
@@ -335,40 +403,12 @@ def setup_model(cfg: TrainingCfg) -> None:
     cp_size = distributed.cp_size
     cp_group = distributed.cp_group
 
-    module_config = AutoConfig.from_pretrained(cfg.model)
-    if module_config.model_type in ("qwen3_5", "qwen3_5_moe"):
-        module_config = module_config.text_config
-    module_config.max_position_embeddings = cfg.sequence_length
-
-    assert hasattr(module_config, "hidden_size")
-    assert isinstance(module_config.hidden_size, int)
-    if cfg.sequence_length % (2 * cp_size) != 0:
-        raise ValueError(
-            f"sequence_length ({cfg.sequence_length}) must be divisible by "
-            f"2 * context_parallel_size ({2 * cp_size}); zigzag ring attention "
-            f"splits the sequence into 2*cp_size equal chunks"
-        )
-
-    if policy is not None:
-        if module_config.model_type != "qwen3_5_text" or cfg.fp8 or cfg.moe_load_balance_coef:
-            raise ValueError("Direct dense training requires BF16 dense Qwen3.5")
-        if (distributed.pp_size, distributed.cp_size, distributed.ep_size) != (1, 1, 1):
-            raise ValueError("Direct dense training requires PP, CP and EP all 1")
+    if not uses_dualpipev(module_config, distributed.pp_size):
         # The HF loader fills every parameter shard when there is no resumable DCP location.
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
-        if cfg.prepare is not None:
-            cfg.prepare(model)
-        if any(isinstance(module, FSDPModule) for module in model.modules()) or any(
-            isinstance(param, DTensor) for param in model.parameters()
-        ):
-            raise ValueError("prepare must leave sharding to training.sharding")
-        if any(param.dtype != torch.float32 for param in model.parameters()):
-            raise ValueError("Dense BF16 training requires FP32 master parameters")
-        if any(not param.is_meta for param in model.parameters()):
-            raise ValueError("prepare must leave parameters on the meta device")
-        shard_dense(model, policy)
+        training.defer_gradient_sync = prepare_fsdp(model, cfg.prepare, model.layers)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
         if not from_hf:
@@ -377,21 +417,7 @@ def setup_model(cfg: TrainingCfg) -> None:
         training.model = model
         return
 
-    if module_config.model_type == "deepseek_v2":
-        ModelClass = DeepSeekV2Stage
-    elif module_config.model_type == "qwen3_moe":
-        ModelClass = Qwen3MoeStage
-    elif module_config.model_type == "gpt_oss":
-        ModelClass = GptOssStage
-    elif module_config.model_type == "qwen3_5_moe_text":
-        ModelClass = Qwen35MoeTextStage
-    elif module_config.model_type == "qwen3_5_text":
-        if module_config.tie_word_embeddings:
-            raise ValueError("Tied Qwen3.5 embeddings require a direct dense sharding policy")
-        ModelClass = Qwen35TextStage
-    else:
-        raise ValueError(f"Unsupported model_type: {module_config.model_type}")
-
+    ModelClass = _PIPELINE_MODELS[module_config.model_type]
     modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
@@ -429,13 +455,12 @@ def setup_model(cfg: TrainingCfg) -> None:
     training.model = DualPipeV(modules)
 
 
-def set_microbatch_sync(model: FSDPModule, cfg: TrainingCfg, *, last: bool) -> None:
+def set_microbatch_sync(model: FSDPModule, *, last: bool) -> None:
     """
     Set whether dense FSDP reshards and reduces gradients on this micro-batch's backward when the
     policy keeps weights gathered across the step.
     """
-    assert cfg.sharding is not None
-    if not cfg.sharding.reshard_after_forward:
+    if training.defer_gradient_sync:
         set_gradient_sync(model, last)
 
 
@@ -534,12 +559,15 @@ def reload_training_state() -> None:
     training.offloaded = False
 
 
-def setup_training(cfg: object) -> None:
+def setup_training(cfg: object, module_config=None) -> None:
+    """
+    Seed the training process and publish the prepared model, optimizers and schedulers.
+    """
     assert hasattr(cfg, "training") and isinstance(cfg.training, TrainingCfg)
     random.seed(cfg.training.seed)
     np.random.seed(cfg.training.seed)
     torch.manual_seed(cfg.training.seed)
     torch.cuda.manual_seed_all(cfg.training.seed)
-    setup_model(cfg.training)
+    setup_model(cfg.training, module_config)
     training.optimizers = cfg.training.optimizer(cfg.training)
     training.schedulers = cfg.training.scheduler(cfg.training)

@@ -25,10 +25,17 @@ from pithtrain.modules.hf_loader import load_hf_into_model
 from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
 from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads_
-from pithtrain.modules.training import TrainingCfg, set_microbatch_sync, setup_training
+from pithtrain.modules.training import (
+    TrainingCfg,
+    load_model_config,
+    set_microbatch_sync,
+    setup_training,
+    uses_dualpipev,
+)
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
+from pithtrain.pipeline.dualpipev import min_chunks
 
 __all__ = [
     "PretrainLMCfg",
@@ -97,10 +104,11 @@ def get_batch_tensors(
     local_batch_size = global_batch_size // dp_size
     start0 = step * global_batch_size + dp_rank * micro_batch_size
 
-    # Two blocks per rank under zigzag CP; at cp_size 1 they are adjacent and cover the sequence.
-    front, back = zigzag_spans(distributed.cp_rank, distributed.cp_size, sequence_length)
-    block = len(front)
-    local_seq_len = 2 * block
+    if distributed.cp_size == 1 and sequence_length % 2:
+        spans = (range(sequence_length),)
+    else:
+        spans = zigzag_spans(distributed.cp_rank, distributed.cp_size, sequence_length)
+    local_seq_len = sum(map(len, spans))
 
     local_tokens = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
     local_labels = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
@@ -108,12 +116,13 @@ def get_batch_tensors(
     for row in range(local_batch_size):
         microbatch_idx, row_in_microbatch = divmod(row, micro_batch_size)
         index = start0 + microbatch_idx * effective_batch_size + row_in_microbatch
-        tokens_a, labels_a = dataset.get_chunk(index, front.start, block)
-        tokens_b, labels_b = dataset.get_chunk(index, back.start, block)
-        local_tokens[row, :block] = tokens_a
-        local_tokens[row, block:] = tokens_b
-        local_labels[row, :block] = labels_a
-        local_labels[row, block:] = labels_b
+        offset = 0
+        for span in spans:
+            tokens, labels = dataset.get_chunk(index, span.start, len(span))
+            end = offset + len(span)
+            local_tokens[row, offset:end] = tokens
+            local_labels[row, offset:end] = labels
+            offset = end
 
     local_tokens = local_tokens.to(device, non_blocking=True)
     local_labels = local_labels.to(device, non_blocking=True)
@@ -142,6 +151,9 @@ def objective(
 
 
 def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
+    """
+    Train on one global batch, normalize its gradients and log its metrics.
+    """
     start = cfg.training.nsys_start
     if start is not None and step == start:
         torch.cuda.cudart().cudaProfilerStart()
@@ -172,26 +184,23 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     global_batch_size = cfg.training.global_batch_size
     assert global_batch_size % (micro_batch_size * dp_size) == 0
 
-    cp_size = distributed.cp_size
     if isinstance(model, DualPipeV):
         microbatches = get_global_batch(cfg, dataset, step, device)
         objective_outputs = model.step(microbatches, objective)
-        counted = 0
-        for microbatch in microbatches:
-            (labels,) = microbatch.objective_inputs
-            counted = counted + (labels != -100).sum()
-        local_count = counted.clamp_min(1).to(device=device, dtype=torch.float32)
-        if distributed.pp_rank == 0:
-            loss = torch.stack(objective_outputs).sum() / local_count
-            if cp_size > 1:
-                torch.distributed.all_reduce(loss, group=distributed.cp_group)
-                loss /= cp_size
-        num_tokens = local_count * dp_size * cp_size
+        counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
+        loss_sum = (
+            torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
+        )
+        totals = torch.stack((loss_sum.double(), counted.double()))
+        torch.distributed.all_reduce(totals, group=distributed.attn_mesh.get_group("dp_cp"))
+        loss_sum, num_tokens = totals.unbind()
+        num_tokens = num_tokens.float().clamp_min(1)
+        loss = loss_sum / num_tokens
     else:
         losses, counts = [], []
         batches = get_batch_tensors(cfg, dataset, step, device)
         for index, (tokens, labels) in enumerate(batches, start=1):
-            set_microbatch_sync(model, cfg.training, last=index == len(batches))
+            set_microbatch_sync(model, last=index == len(batches))
             loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
@@ -293,10 +302,34 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
 @record
 def launch(cfg: PretrainLMCfg) -> None:
+    """
+    Validate the recipe, set up training and run or resume the pretraining loop.
+    """
     setup_logging(cfg)
     setup_distributed(cfg)
-    dataset = setup_dataset(cfg)
-    setup_training(cfg)
+    module_config = load_model_config(cfg.training)
+    global_batch, micro_batch = cfg.training.global_batch_size, cfg.training.micro_batch_size
+    samples_per_microbatch = micro_batch * distributed.dp_size
+    if global_batch < 1 or micro_batch < 1 or global_batch % samples_per_microbatch:
+        raise ValueError(
+            f"training.global_batch_size={global_batch} must be a positive multiple of "
+            f"training.micro_batch_size={micro_batch} times dp_size={distributed.dp_size}"
+        )
+    pipeline = uses_dualpipev(module_config, distributed.pp_size)
+    if pipeline:
+        minimum = min_chunks(distributed.pp_size) * samples_per_microbatch
+        if global_batch < minimum:
+            raise ValueError(
+                f"training.global_batch_size={global_batch} must be at least {minimum} "
+                f"for DualPipeV with distributed.pipeline_parallel_size={distributed.pp_size} "
+                f"and training.micro_batch_size={micro_batch}"
+            )
+    if pipeline:
+        dataset = setup_dataset(cfg)
+        setup_training(cfg, module_config)
+    else:
+        setup_training(cfg, module_config)
+        dataset = setup_dataset(cfg)
     logger = logging.stdout
     logger.info("launch(cfg=%s)" % cfg)
     step = find_checkpoint(cfg.training.save_location)

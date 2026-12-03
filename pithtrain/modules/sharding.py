@@ -1,12 +1,12 @@
 """FSDP2 layouts and gradient setup for direct dense and pipeline training."""
 
-from dataclasses import dataclass
-from itertools import batched
+from collections.abc import Callable, Iterable
 
 import torch
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.tensor import DTensor
 
 from pithtrain.contexts import training
 from pithtrain.modules.fp8_param_gather import (
@@ -21,33 +21,6 @@ from pithtrain.modules.wgrad_accumulation import (
 )
 from pithtrain.operators.grouped_linear import FP8GroupedLinear
 from pithtrain.operators.linear import FP8Linear
-
-__all__ = ["keep_weights_gathered", "reshard_weights"]
-
-
-@dataclass(frozen=True, slots=True)
-class ShardingPolicy:
-    """
-    Specify whether FSDP2 reshards after forward and how many decoder layers each shard group holds.
-    """
-
-    reshard_after_forward: bool
-    layers_per_group: int
-
-
-def keep_weights_gathered(*, layers_per_group: int = 1) -> ShardingPolicy:
-    """
-    Keep weights gathered between micro-batches and reduce gradients at the final backward of each
-    step.
-    """
-    return ShardingPolicy(False, layers_per_group)
-
-
-def reshard_weights(*, layers_per_group: int = 1) -> ShardingPolicy:
-    """
-    Reshard weights after forward and reduce gradients at each micro-batch's backward.
-    """
-    return ShardingPolicy(True, layers_per_group)
 
 
 def _mixed_precision(*, cast: bool) -> MixedPrecisionPolicy:
@@ -68,20 +41,77 @@ def _set_gradient_sum(model: nn.Module) -> None:
             module.set_gradient_divide_factor(1.0)
 
 
-def shard_dense(model: nn.Module, policy: ShardingPolicy) -> None:
+def _groups(module: nn.Module):
     """
-    Shard decoder layer groups over the dense data-parallel world. Shard untied model edges
-    separately and keep tied weights together on the root.
+    Read FSDP's group layout. Its public API exposes setters for resharding but no layout getter.
     """
-    mp = _mixed_precision(cast=False)
-    reshard = policy.reshard_after_forward
-    for layers in batched(model.layers, policy.layers_per_group):
-        fully_shard(list(layers), mp_policy=mp, reshard_after_forward=reshard)
-    if model.embed_tokens.weight is not model.lm_head.weight:
-        for edge in (model.embed_tokens, model.lm_head):
-            fully_shard(edge, mp_policy=mp, reshard_after_forward=reshard)
-    fully_shard(model, mp_policy=mp, reshard_after_forward=False)
+    state = fully_shard.state(module)
+    return state._fsdp_param_groups if state is not None else ()
+
+
+def _parameter_layout(model: nn.Module) -> dict:
+    """
+    Record parameter names, shapes, devices, dtypes, trainability and aliases before prepare.
+    """
+    aliases = {}
+    return {
+        name: (
+            param.shape,
+            param.device,
+            param.dtype,
+            param.requires_grad,
+            aliases.setdefault(id(param), name),
+        )
+        for name, param in model.named_parameters(remove_duplicate=False)
+    }
+
+
+def _prepare(model: nn.Module, prepare: Callable[[nn.Module], None]) -> None:
+    """
+    Apply the recipe in place, preserving the parameter layout needed by initialization and I/O.
+    """
+    before = _parameter_layout(model)
+    result = prepare(model)
+    if result is not None:
+        raise ValueError(
+            f"training.prepare must change the model in place and return None, got {type(result).__name__}"
+        )
+    after = _parameter_layout(model)
+    for name in before.keys() | after.keys():
+        if before.get(name) != after.get(name):
+            raise ValueError(
+                f"training.prepare changed parameter {name!r}: expected {before.get(name)}, got {after.get(name)} "
+                "(shape, device, dtype, requires_grad, alias)"
+            )
+    for name, module in model.named_modules():
+        for group in _groups(module):
+            for param in group.fsdp_params:
+                policy = param.mp_policy
+                if policy.reduce_dtype != torch.float32:
+                    raise ValueError(
+                        f"training.prepare set reduce_dtype={policy.reduce_dtype} for {name or '<root>'}; expected torch.float32"
+                    )
+                if policy.param_dtype != training.PARAM_DTYPE:
+                    raise ValueError(
+                        f"training.prepare set param_dtype={policy.param_dtype} for {name or '<root>'}; expected {training.PARAM_DTYPE}"
+                    )
+
+
+def prepare_fsdp(
+    model: nn.Module, prepare: Callable[[nn.Module], None], decoder_layers: Iterable[nn.Module]
+) -> bool:
+    """
+    Validate and configure recipe-owned FSDP, then report whether to defer gradient sync.
+    """
+    _prepare(model, prepare)
+    if not isinstance(model, FSDPModule):
+        raise ValueError("training.prepare must fully_shard the full-model root")
+    for name, param in model.named_parameters():
+        if not isinstance(param, DTensor):
+            raise ValueError(f"training.prepare left parameter {name!r} unsharded")
     _set_gradient_sum(model)
+    groups = {group for layer in decoder_layers for group in _groups(layer)}
+    return not any(group._reshard_after_forward for group in groups or _groups(model))
 
 
 def shard_pipeline(model: nn.Sequential, attn_mesh: DeviceMesh, expt_mesh: DeviceMesh) -> None:

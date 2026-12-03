@@ -126,13 +126,19 @@ def setup_device_mesh(cfg: DistributedCfg, device_id: int) -> None:
     ep_size = cfg.expert_parallel_size
 
     world_size = distributed.world_size
-    if world_size % pp_size != 0:
-        raise RuntimeError(f"{world_size=} not divisible by {pp_size=}")
+    if pp_size < 1 or world_size % pp_size != 0:
+        raise ValueError(
+            f"distributed.pipeline_parallel_size={pp_size} must divide world_size={world_size}"
+        )
     stage_size = world_size // pp_size
-    if stage_size % cp_size != 0:
-        raise RuntimeError(f"{stage_size=} (world_size // pp_size) not divisible by {cp_size=}")
-    if stage_size % ep_size != 0:
-        raise RuntimeError(f"{stage_size=} (world_size // pp_size) not divisible by {ep_size=}")
+    if cp_size < 1 or stage_size % cp_size != 0:
+        raise ValueError(
+            f"distributed.context_parallel_size={cp_size} must divide stage_size={stage_size}"
+        )
+    if ep_size < 1 or stage_size % ep_size != 0:
+        raise ValueError(
+            f"distributed.expert_parallel_size={ep_size} must divide stage_size={stage_size}"
+        )
     attn_dp_size = stage_size // cp_size
     expt_dp_size = stage_size // ep_size
 

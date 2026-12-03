@@ -109,6 +109,22 @@ srun -N 4 --ntasks-per-node=1 -W 0 examples/pretrain_lm/launch.sh gpt-oss-120b
 python -m tools.memory_estimator --help
 ```
 
+## FSDP recipes
+
+Full-model recipes assign a `training.prepare` callback that calls PyTorch's `fully_shard` and can
+also apply activation checkpointing. PithTrain selects DualPipeV for MoE or PP greater than one.
+A dense Qwen3.5 model at PP=1 uses the full-model loop.
+
+| Trainer | Sharding choice | Restrictions and examples |
+| --- | --- | --- |
+| Full-model FSDP | ZeRO-1: retain decoder weights and reduce gradients at step end | BF16 Qwen3.5, PP=CP=EP=1. Keep tied embeddings and head on the same root. See [4B](../benchmarks/end2end/qwen3.5-4b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py) and [9B](../benchmarks/end2end/qwen3.5-9b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py). |
+| Full-model FSDP | ZeRO-3: reshard decoder weights after forward and reduce gradients per micro-batch | Same model and mesh restrictions. See [27B with selective checkpointing](../benchmarks/end2end/qwen3.5-27b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py). |
+| DualPipeV | ZeRO-1 only: gather decoder weights for the step and reduce gradients once at the end | PithTrain shards routed experts separately and reshards edge modules after forward. See [Qwen3-30B-A3B](../examples/pretrain_lm/qwen3-30b-a3b/script.py). |
+
+The full-model callback receives a model on the meta device. Keep its parameter names, shapes, FP32
+dtype, ties and device; initialization materializes the model after the callback. Seeded initialization
+builds one full FP32 CPU copy per rank.
+
 ## Reading the training output
 
 Rank 0 prints one line per step:

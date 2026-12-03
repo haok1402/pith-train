@@ -47,6 +47,11 @@ GroupedLinear: type[grouped_linear.GroupedLinear | grouped_linear.FP8GroupedLine
 
 model: DualPipeV | nn.Module
 
+defer_gradient_sync: bool
+"""
+Whether the full-model FSDP layout keeps decoder weights and defers gradient sync to step end.
+"""
+
 optimizers: tuple[Optimizer, ...]
 """
 One per parameter class under Muon.
