@@ -101,7 +101,7 @@ Loss matches, grads don't -> issue in backward. Loss doesn't match -> issue in f
 
 1. Add the model config path to the `models` list at the bottom.
 2. Import the new `<Model>Model`, router/gate class, and Experts class (only if experts are raw `nn.Parameter`).
-3. Add the new class to `apply_fsdp`'s `isinstance` assertion tuple.
+3. The test uses the production `shard_pipeline` for the staged model.
 4. Add a `config.model_type` branch in `main` that sets `ModelClass = <Model>Model` and truncates `num_hidden_layers` to 8 (plus any parallel arrays, like `layer_types` for GPT-OSS).
 5. Add `fill_weights` branches (see below).
 6. Extend `shard_experts` only if the model uses an unusual raw-Parameter name - the existing `gate_up_proj` gate covers GPT-OSS-style experts.
