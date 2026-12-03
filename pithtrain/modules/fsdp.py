@@ -1,5 +1,5 @@
 """
-Configure recipe-owned full-model FSDP and shard DualPipeV chunks.
+Configure FSDP2 for full-model training and DualPipeV.
 
 FSDP2 forward methods with a lean path for the repeated calls of a step.
 

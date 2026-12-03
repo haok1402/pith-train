@@ -24,7 +24,7 @@ from pithtrain.models.qwen35_moe import Qwen35MoeTextStage, Qwen35MoeTopKRouter
 from pithtrain.modules.checkpoint import iter_canonical_parameters
 from pithtrain.modules.distributed import DistributedCfg, setup_distributed
 from pithtrain.modules.fp8_param_gather import precompute_fp8_param_scales
-from pithtrain.modules.sharding import shard_pipeline
+from pithtrain.modules.fsdp import shard_pipeline
 from pithtrain.operators.cp_sequence import zigzag_varlen_index
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
