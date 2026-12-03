@@ -350,6 +350,7 @@ def setup_model(cfg: TrainingCfg) -> None:
                 "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
                 "See the dense scripts in benchmarks/end2end."
             )
+        # The HF loader fills every parameter shard when there is no resumable DCP location.
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
             model = Qwen35TextModel(module_config)
@@ -380,6 +381,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
 
+    # The two V-chunks build identical read-only rotary caches; share one to save memory.
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
         modules[1].rotary_emb = modules[0].rotary_emb
 

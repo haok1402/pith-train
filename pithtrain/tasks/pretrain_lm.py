@@ -149,6 +149,8 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     start = cfg.training.nsys_start
     if start is not None and step == start:
         torch.cuda.cudart().cudaProfilerStart()
+        # The first NVTX range in the profile window names each thread's mesh coordinates; a range,
+        # not a mark, so the nsys UI shows it on the thread row.
         mesh, train_cfg, parts = distributed, cfg.training, list()
         parts.append(f"rank={mesh.rank}")
         parts.append(
@@ -222,6 +224,8 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     peak_gpu_mem = torch.tensor(peak_gpu_mem, device=device)
     torch.distributed.all_reduce(peak_gpu_mem, op=torch.distributed.ReduceOp.MAX)
 
+    # The tracked values include the coefficient; dividing it out logs E * dot(f, p), where 1.0
+    # is perfect balance (the Megatron-LM convention).
     moe_load_balance_coef = cfg.training.moe_load_balance_coef
     lb_total, lb_count = MoELoadBalanceLossTracker.get_total_count_and_clear()
     if moe_load_balance_coef > 0:
@@ -281,6 +285,7 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         assert cfg.training.save_location is not None
         save_checkpoint(cfg.training.save_location, completed)
 
+    # Collect here so cyclic collection never fires mid-forward or mid-backward.
     gc.collect()
 
 
@@ -303,9 +308,12 @@ def launch(cfg: PretrainLMCfg) -> None:
     if training.fp8 and (step is not None or cfg.training.hf_import_path is not None):
         precompute_fp8_param_scales()
     step = step or 0
+    # Freeze the startup heap (model, datasets, compiled graphs) out of the collector, so the
+    # per-step gc.collect() in train_step scans only what the step allocated.
     gc.collect()
     gc.freeze()
     gc.disable()
+    # Install the cached kernel launch configs now; tune the ones the first step lacked after it.
     tune_kernels()
     first_step = step
     while step < cfg.training.max_steps:
