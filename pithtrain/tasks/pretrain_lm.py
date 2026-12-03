@@ -29,7 +29,6 @@ from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
 from pithtrain.pipeline import DualPipeV, Microbatch
-from pithtrain.pipeline.dualpipev import set_gradient_sync
 
 __all__ = [
     "PretrainLMCfg",
@@ -190,7 +189,9 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         batches = get_batch_tensors(cfg, dataset, step, device)
         for index, (tokens, labels) in enumerate(batches, start=1):
             if training.defer_gradient_sync:
-                set_gradient_sync(model, index == len(batches))
+                last = index == len(batches)
+                model.set_reshard_after_backward(last)
+                model.set_requires_gradient_sync(last)
             loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)

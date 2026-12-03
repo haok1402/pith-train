@@ -33,7 +33,6 @@ def check_gradients(rank, world_size, rendezvous):
         from pithtrain.modules import training as training_module
         from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
         from pithtrain.operators.linear import BF16Linear, wgrad_accumulate_library
-        from pithtrain.pipeline.dualpipev import set_gradient_sync
 
     from pithtrain.contexts import distributed, training
 
@@ -147,7 +146,7 @@ def check_gradients(rank, world_size, rendezvous):
             install_wgrad_accumulation(model, lazy=True)
             return model
 
-        def run(model, optimizer, steps, n_microbatches, toggle):
+        def run(model, optimizer, steps, n_microbatches, *, defer_sync):
             """
             Run training steps with rank-local token counts and return local gradients before
             normalization and after clipping.
@@ -155,7 +154,10 @@ def check_gradients(rank, world_size, rendezvous):
             results = []
             for step in range(steps):
                 for mb in range(n_microbatches):
-                    toggle(mb + 1 == n_microbatches)
+                    if defer_sync:
+                        last = mb + 1 == n_microbatches
+                        model.set_reshard_after_backward(last)
+                        model.set_requires_gradient_sync(last)
                     tokens = (torch.arange(4)[None, :] + rank + mb + step) % config.vocab_size
                     logits = model(tokens)
                     logits[:, : (2 if rank == 0 else 4)].float().square().sum().backward()
@@ -224,7 +226,8 @@ def check_gradients(rank, world_size, rendezvous):
                 tokens = torch.tensor([[rank, rank, mb, mb]])
                 n_valid = 2 if rank == 0 else 4
                 for replica in (model, legacy):
-                    set_gradient_sync(replica, mb == 3)
+                    replica.set_reshard_after_backward(mb == 3)
+                    replica.set_requires_gradient_sync(mb == 3)
                     output = replica(tokens)
                     output[:, :n_valid].float().square().sum().backward()
                 if mb == 0:
@@ -299,23 +302,9 @@ def check_gradients(rank, world_size, rendezvous):
                     optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, foreach=False)
                     ref_optim = torch.optim.AdamW(legacy.parameters(), lr=0.01, foreach=False)
 
-                    def toggle_legacy(last):
-                        """
-                        Set the reference model's backward reshard and synchronization boundary when
-                        it keeps weights gathered.
-                        """
-                        if not reshard:
-                            set_gradient_sync(legacy, last)
-
-                    before = run(legacy, ref_optim, 2, n_microbatches, toggle_legacy)
+                    before = run(legacy, ref_optim, 2, n_microbatches, defer_sync=not reshard)
                     after = run(
-                        model,
-                        optimizer,
-                        2,
-                        n_microbatches,
-                        lambda last: (
-                            set_gradient_sync(model, last) if training.defer_gradient_sync else None
-                        ),
+                        model, optimizer, 2, n_microbatches, defer_sync=training.defer_gradient_sync
                     )
                     torch.testing.assert_close(after, before, atol=0, rtol=0)
                     for p, ref in zip(model.parameters(), legacy.parameters(), strict=True):
