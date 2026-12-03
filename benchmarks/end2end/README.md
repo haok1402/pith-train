@@ -15,15 +15,6 @@ Measured in November 2026, BF16 on H200. Throughput is the median of steps 7 to 
 allocated. MFU is throughput × model FLOPs per token / 989.4 TFLOP/s (H200 dense BF16), with FLOPs
 per token from Megatron's `num_floating_point_operations`.
 
-The Qwen3.5-9B and Qwen3.5-27B cases use 48,725,753,856 and 157,065,412,608 model FLOPs per token,
-respectively. Synthetic initialization builds a full FP32 model in host memory on each rank. The 9B
-case uses about 35 GiB of host memory per rank.
-
-The dense BF16 measurements used CPU-staged seed weights. Each rank loaded its FP32 shard
-with sequential reads.
-
-See the [FSDP recipe table](../../docs/user-guide.md#fsdp-recipes) for the layout choices.
-
 ### 4K
 
 | Model | Nodes | Case | Micro-batch | Throughput (tok/s/gpu) | MFU | Memory (GiB) |
