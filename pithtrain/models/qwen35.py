@@ -22,32 +22,6 @@ from pithtrain.operators.silu_mul import silu_mul
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
 
 
-class Qwen35GatedDeltaNet(Qwen35MoeGatedDeltaNet):
-    """
-    Compiled Qwen3.5 linear attention that preserves the Gated DeltaNet output for checkpoint
-    replay.
-    """
-
-    forward = torch.compile(
-        Qwen35MoeGatedDeltaNet.block,
-        fullgraph=True,
-        options={
-            **stage_compile_options(),
-            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
-        },
-    )
-
-
-class Qwen35Attention(Qwen35MoeAttention):
-    """
-    Compiled Qwen3.5 full attention with rotary positions.
-    """
-
-    forward = torch.compile(
-        Qwen35MoeAttention.block, fullgraph=True, options=stage_compile_options() or None
-    )
-
-
 class Qwen35MLP(nn.Module):
     def __init__(self, config: Qwen3_5TextConfig):
         super().__init__()
@@ -71,9 +45,9 @@ class Qwen35DecoderLayer(nn.Module):
         self.layer_type = config.layer_types[layer_idx]
         self.is_linear = self.layer_type == "linear_attention"
         if self.is_linear:
-            self.linear_attn = Qwen35GatedDeltaNet(config, layer_idx)
+            self.linear_attn = Qwen35MoeGatedDeltaNet(config, layer_idx)
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen35Attention(config)
+            self.self_attn = Qwen35MoeAttention(config)
         else:
             raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
         self.mlp = Qwen35MLP(config)
@@ -88,34 +62,26 @@ class Qwen35DecoderLayer(nn.Module):
         self.to_contiguous = sharded and self.is_linear and not linear_at(layer_idx - 1)
         self.to_zigzag = sharded and self.is_linear and not linear_at(layer_idx + 1)
 
-    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def stage1_input(self, hidden_states):
-        """
-        Return normalized attention inputs and the residual, converting to contiguous context order
-        at the start of a linear-attention run.
-        """
-        if self.to_contiguous:
-            hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
-        return self.input_layernorm(hidden_states), hidden_states
-
+    @torch.compile(
+        fullgraph=True,
+        options={
+            **stage_compile_options(),
+            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
+        },
+    )
     def forward_stage1(self, hidden_states, rotary_posemb, cu_seqlens=None):
         """
         Run the layer's attention and return the normalized MLP input, its residual and an empty
         routing slot.
         """
-        hidden_states, residual = self.stage1_input(hidden_states)
+        if self.to_contiguous:
+            hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
         if self.is_linear:
             hidden_states = self.linear_attn(hidden_states, cu_seqlens)
         else:
             hidden_states = self.self_attn(hidden_states, rotary_posemb, cu_seqlens)
-        return self.finish_stage1(hidden_states, residual)
-
-    @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def finish_stage1(self, hidden_states, residual):
-        """
-        Add the attention output to the residual and return the normalized MLP input, updated
-        residual and an empty routing slot.
-        """
         residual = residual + hidden_states
         return self.post_attention_layernorm(residual), residual, None
 
