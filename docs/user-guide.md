@@ -126,8 +126,7 @@ gradients on every micro-batch in the plain loop. DualPipeV keeps decoder weight
 step and reduces gradients once at the end. Its edge modules reshard after forward.
 
 The callback receives a meta model. Preserve parameter names, shapes, FP32 dtype, device, and ties.
-Keep a tied embedding and head on the same FSDP root. Seeded initialization then materializes the
-model using one full FP32 CPU copy per rank.
+Keep a tied embedding and head on the same FSDP root.
 
 See the ZeRO-1 [4B](../benchmarks/end2end/qwen3.5-4b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py)
 and [9B](../benchmarks/end2end/qwen3.5-9b-seq4096-bf16/h200-1n8g/pp1-dp8-cp1-ep1/script.py) recipes,
