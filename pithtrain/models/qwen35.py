@@ -1,4 +1,6 @@
-"""Dense Qwen3.5 text tower, including checkpoints published as Qwen3.8-27B."""
+"""
+Dense Qwen3.5 text tower, including Qwen3.8-27B checkpoints.
+"""
 
 import torch
 from torch import nn
@@ -19,7 +21,14 @@ __all__ = ["Qwen35TextStage"]
 
 
 class Qwen35MLP(nn.Module):
-    def __init__(self, config: Qwen3_5TextConfig):
+    """
+    Apply the dense SwiGLU feed-forward network.
+    """
+
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        """
+        Construct the gate, up, and down projections.
+        """
         super().__init__()
         if config.hidden_act != "silu":
             raise ValueError(f"Unsupported Qwen3.5 MLP activation: {config.hidden_act}")
@@ -28,6 +37,9 @@ class Qwen35MLP(nn.Module):
         self.down_proj = training.Linear(config.intermediate_size, config.hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Project, gate, and reduce the hidden states.
+        """
         quantized_x = training.Linear.quantize_input(x)
         gate = self.gate_proj(x, quantized_x)
         up = self.up_proj(x, quantized_x)
@@ -35,31 +47,47 @@ class Qwen35MLP(nn.Module):
 
 
 class Qwen35DecoderLayer(nn.Module):
-    def __init__(self, config: Qwen3_5TextConfig, layer_idx: int):
+    """
+    Run hybrid attention and a dense MLP in DualPipeV stages.
+    """
+
+    def __init__(self, config: Qwen3_5TextConfig, layer_idx: int) -> None:
+        """
+        Build the layer and identify its context-parallel layout transitions.
+        """
         super().__init__()
         self.idx = layer_idx
-        self.layer_type = config.layer_types[layer_idx]
-        self.is_linear = self.layer_type == "linear_attention"
+        layer_types = config.layer_types
+        layer_type = layer_types[layer_idx]
+        self.is_linear = layer_type == "linear_attention"
         if self.is_linear:
             self.linear_attn = Qwen35MoeGatedDeltaNet(config, layer_idx)
-        elif self.layer_type == "full_attention":
+        elif layer_type == "full_attention":
             self.self_attn = Qwen35MoeAttention(config)
         else:
-            raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
+            raise ValueError(f"Unsupported Qwen3.5 layer type: {layer_type}")
         self.mlp = Qwen35MLP(config)
         self.input_layernorm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Qwen35MoeRMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
+        self.post_attention_layernorm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-        layer_types = config.layer_types
-        linear_at = lambda i: 0 <= i < len(layer_types) and layer_types[i] == "linear_attention"
-        sharded = distributed.cp_size > 1
-        self.to_contiguous = sharded and self.is_linear and not linear_at(layer_idx - 1)
-        self.to_zigzag = sharded and self.is_linear and not linear_at(layer_idx + 1)
+        previous_is_linear = layer_idx > 0 and layer_types[layer_idx - 1] == "linear_attention"
+        next_is_linear = (
+            layer_idx + 1 < len(layer_types) and layer_types[layer_idx + 1] == "linear_attention"
+        )
+        sharded_linear = distributed.cp_size > 1 and self.is_linear
+        self.to_contiguous = sharded_linear and not previous_is_linear
+        self.to_zigzag = sharded_linear and not next_is_linear
 
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def forward_stage1(self, hidden_states, rotary_posemb, cu_seqlens=None):
+    def forward_stage1(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, None]:
+        """
+        Apply attention and return the MLP input and residual.
+        """
         if self.to_contiguous:
             hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
         residual = hidden_states
@@ -72,18 +100,42 @@ class Qwen35DecoderLayer(nn.Module):
         return self.post_attention_layernorm(residual), residual, None
 
     def forward_stage3(
-        self, gathered_tokens, expert_idxs=None, expand_idx=None, expert_counts=None
-    ):
+        self,
+        gathered_tokens: torch.Tensor,
+        expert_idxs: torch.Tensor | None = None,
+        expand_idx: torch.Tensor | None = None,
+        expert_counts: list[int] | None = None,
+    ) -> torch.Tensor:
+        """
+        Apply the dense token-wise MLP.
+        """
         return self.mlp(gathered_tokens)
 
     @torch.compile(fullgraph=True, options=stage_compile_options() or None)
-    def forward_stage5(self, moe_outs, moe_local_idxs, topk_weight, residual):
+    def forward_stage5(
+        self,
+        moe_outs: torch.Tensor,
+        moe_local_idxs: torch.Tensor | None,
+        topk_weight: torch.Tensor | None,
+        residual: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Add the MLP output and restore the next layer's sequence layout.
+        """
         hidden_states = residual + moe_outs
         if self.to_zigzag:
             hidden_states = contiguous_to_zigzag(hidden_states, distributed.cp_group)
         return hidden_states
 
-    def reference_forward(self, hidden_states, rotary_posemb, cu_seqlens=None):
+    def reference_forward(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """
+        Apply attention and the MLP outside the pipeline schedule.
+        """
         if self.to_contiguous:
             hidden_states = zigzag_to_contiguous(hidden_states, distributed.cp_group)
         residual = hidden_states
@@ -100,6 +152,8 @@ class Qwen35DecoderLayer(nn.Module):
 
 
 class Qwen35TextStage(Qwen35MoeTextStage):
-    """Reuse hybrid attention and pipeline plumbing; no routed or shared experts are created."""
+    """
+    Build the Qwen3.5 pipeline stage with dense decoder layers.
+    """
 
     decoder_layer_class = Qwen35DecoderLayer
