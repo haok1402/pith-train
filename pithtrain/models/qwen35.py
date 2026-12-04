@@ -68,7 +68,9 @@ class Qwen35DecoderLayer(nn.Module):
             raise ValueError(f"Unsupported Qwen3.5 layer type: {layer_type}")
         self.mlp = Qwen35MLP(config)
         self.input_layernorm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = Qwen35MoeRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
 
         previous_is_linear = layer_idx > 0 and layer_types[layer_idx - 1] == "linear_attention"
         next_is_linear = (
