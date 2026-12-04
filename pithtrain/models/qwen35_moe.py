@@ -46,7 +46,8 @@ __all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"
 
 def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
     """
-    Move one layer away from the stage that computes logits and loss when the split stays balanced.
+    Moves one layer from the last stage (norm, lm_head over a 248k vocabulary and the loss, on
+    pipeline rank 0) to the middle stage (on the last pipeline rank).
     """
     sizes = layer_sizes(num_layers, stage_count)
     if stage_count < 4:
@@ -60,7 +61,7 @@ def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
 
 def document_positions(cu_seqlens: torch.Tensor, S: int) -> torch.Tensor:
     """
-    Return the position of each token within its packed document.
+    Per-document token positions without a host sync or data-dependent output shape.
     """
     token_idx = torch.arange(S, device=cu_seqlens.device, dtype=cu_seqlens.dtype)
     return token_idx - cu_seqlens[torch.searchsorted(cu_seqlens, token_idx, right=True) - 1]
@@ -432,6 +433,12 @@ class Qwen35MoeExperts(nn.Module):
         up = gate_up[:, self.moe_intermediate_size :].contiguous()
         return self.down_proj(silu_mul(gate, up), **kwargs)
 
+    def uses_bf16_cute(self) -> bool:
+        """
+        Report whether the local experts use the fused BF16 CuTe path.
+        """
+        return not training.fp8 and bf16_experts_supported(self.gate_up_proj.num_groups)
+
     def forward_from_tokens(
         self,
         gathered: torch.Tensor,
@@ -440,9 +447,9 @@ class Qwen35MoeExperts(nn.Module):
         expert_counts: list[int] | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
-        Apply fused experts directly to the received tokens.
-        FP8 returns reverse shuffle indices. BF16 returns outputs in slot order.
-        FSDP registers this entry point to preserve the FP8 input dtype.
+        Stage 3 from the received tokens on Hopper: returns (expert outputs, reverse_shuffle_idxs),
+        or the outputs in slot order with None for the BF16 CuTe experts. A method of its own,
+        registered with FSDP, so the FP8 input never meets FSDP's bf16 input cast.
         """
         if not training.fp8:
             from pithtrain.operators.bf16_experts import bf16_swiglu_experts
@@ -616,7 +623,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
 
     def resolve_replay(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """
-        Return replayed routes in the attention layer's sequence layout.
+        Convert the store's zigzag routes to contiguous order for linear-attention gates.
         """
         replay_idx = replay_indices(self.mlp.gate, hidden_states, self.mlp.num_experts_per_tok)
         if replay_idx is not None and self.is_linear and distributed.cp_size > 1:
@@ -653,9 +660,10 @@ class Qwen35MoeDecoderLayer(nn.Module):
 
     def keeps_stage3_input(self) -> bool:
         """
-        Report whether fused BF16 experts reuse gathered tokens in backward.
+        Whether forward_stage3 keeps gathered_tokens for the backward (the BF16 CuTe experts read
+        them again in their weight gradient), so the pipeline must not free them.
         """
-        return not training.fp8 and bf16_experts_supported(self.mlp.experts.gate_up_proj.num_groups)
+        return not training.fp8 and self.mlp.experts.uses_bf16_cute()
 
     def forward_stage3(
         self,
@@ -676,9 +684,8 @@ class Qwen35MoeDecoderLayer(nn.Module):
             return padded_index_gather(outs, reverse_shuffle_idxs)
         if self.keeps_stage3_input():
             expand = expand_idx if distributed.ep_size > 1 else None
-            return self.mlp.experts.forward_from_tokens(gathered_tokens, expert_idxs, expand, None)[
-                0
-            ]
+            outs, _ = self.mlp.experts.forward_from_tokens(gathered_tokens, expert_idxs, expand, None)
+            return outs
         if distributed.ep_size > 1:
             gathered_tokens = padded_index_gather(gathered_tokens, expand_idx)
         output_tokens, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = (

@@ -1,5 +1,5 @@
 """
-Dense Qwen3.5 text tower, including Qwen3.8-27B checkpoints.
+Dense Qwen3.5 text tower, including checkpoints published as Qwen3.8-27B.
 """
 
 import torch
@@ -155,7 +155,7 @@ class Qwen35DecoderLayer(nn.Module):
 
 class Qwen35TextStage(Qwen35MoeTextStage):
     """
-    Build the Qwen3.5 pipeline stage with dense decoder layers.
+    Reuse hybrid attention and pipeline plumbing; no routed or shared experts are created.
     """
 
     decoder_layer_class = Qwen35DecoderLayer
