@@ -684,7 +684,9 @@ class Qwen35MoeDecoderLayer(nn.Module):
             return padded_index_gather(outs, reverse_shuffle_idxs)
         if self.keeps_stage3_input():
             expand = expand_idx if distributed.ep_size > 1 else None
-            outs, _ = self.mlp.experts.forward_from_tokens(gathered_tokens, expert_idxs, expand, None)
+            outs, _ = self.mlp.experts.forward_from_tokens(
+                gathered_tokens, expert_idxs, expand, None
+            )
             return outs
         if distributed.ep_size > 1:
             gathered_tokens = padded_index_gather(gathered_tokens, expand_idx)
