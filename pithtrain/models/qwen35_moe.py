@@ -5,11 +5,6 @@ Qwen/Qwen3.5-35B-A3B, Qwen/Qwen3.5-122B-A10B, and Qwen/Qwen3.5-397B-A17B (text t
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.checkpoint import (
-    CheckpointPolicy,
-    checkpoint,
-    create_selective_checkpoint_contexts,
-)
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
 
 from pithtrain.contexts import distributed, training
@@ -62,33 +57,6 @@ def pipeline_layer_sizes(num_layers: int, stage_count: int) -> list[int]:
     moved[stage_count // 2] += 1
     balanced = all(abs(moved[i] - moved[stage_count - 1 - i]) <= 1 for i in range(stage_count))
     return moved if balanced else sizes
-
-
-def recompute_policy(ctx, func, *args, **kwargs) -> CheckpointPolicy:
-    ops = torch.ops.pithtrain
-    if func in (
-        ops.qwen35_causal_conv1d.default,
-        ops.fp8_linear_fwd_prequantized.default,
-    ):  # fmt: skip
-        return CheckpointPolicy.MUST_RECOMPUTE
-    if func in (
-        ops.gated_delta_rule_fwd.default, ops.gated_delta_rule_dense_fwd.default,
-        ops.prepend_conv_state.default,
-        ops.fp8_quantize_activation.default, ops.flash_attn4_mha_fwd.default,
-        ops.flash_attn4_varlen_fwd.default, ops.zigzag_ring_fwd.default,
-    ):  # fmt: skip
-        return CheckpointPolicy.MUST_SAVE
-    return CheckpointPolicy.PREFER_SAVE
-
-
-def selective_recompute_contexts():
-    """
-    Selective checkpoint contexts for the token-mixing blocks (Gated DeltaNet, attention). The
-    backward recomputes the GDN conv and the FP8 input projections (in_proj_qkv / in_proj_z,
-    q / k / v_proj) from their saved FP8 input instead of keeping their bf16 outputs. The
-    recurrence, attention, the CP exchanges and the input quantization are saved.
-    """
-    return create_selective_checkpoint_contexts(recompute_policy)
 
 
 def document_positions(cu_seqlens: torch.Tensor, S: int) -> torch.Tensor:
@@ -187,9 +155,7 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
     ) -> torch.Tensor:
-        if cu_seqlens is not None or not torch.is_grad_enabled():
-            return self.block(hidden_states, cu_seqlens)
-        return checkpoint(self.block, hidden_states, None, use_reentrant=False, context_fn=selective_recompute_contexts)  # fmt: skip
+        return self.block(hidden_states, cu_seqlens)
 
     def block(
         self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
@@ -272,9 +238,7 @@ class Qwen35MoeAttention(nn.Module):
         rotary_posemb: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if not (training.fp8 and torch.is_grad_enabled()):
-            return self.block(hidden_states, rotary_posemb, cu_seqlens)
-        return checkpoint(self.block, hidden_states, rotary_posemb, cu_seqlens, use_reentrant=False, context_fn=selective_recompute_contexts)  # fmt: skip
+        return self.block(hidden_states, rotary_posemb, cu_seqlens)
 
     def block(
         self,
