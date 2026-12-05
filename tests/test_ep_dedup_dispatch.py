@@ -109,9 +109,8 @@ def receive_lifetime_worker(rank, world_size):
         distributed.ep_group = dist.group.WORLD
         shape = next(
             case["axes"]
-            for case in select("bf16_expert_gemm", "glm-4.7-flash")
-            if case["axes"]["T"] == 8192
-            and case["axes"]["ep"] == world_size
+            for case in select("bf16_expert_gemm", "qwen3-30b-a3b")
+            if case["axes"]["ep"] == world_size
             and case["axes"]["routing"] == "balanced"
         )
         rows, hidden = shape["T"], shape["hidden"]
