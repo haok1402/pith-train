@@ -86,13 +86,13 @@ class MatchedCorrection:
         self.stages, self.consumer_groups, self.load_group = 2, 2, 0
         self.consumer_registers, self.load_registers = 200, 24
         self.split_key_value = head_dim == 256
-        self.key_load_warp, self.value_load_warp = 1, 2
+        self.resident_load_warp, self.key_load_warp, self.value_load_warp = 0, 1, 2
 
     @cute.jit
     def __call__(self, mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mGrad, mGradScale, mLse, mDelta, stream):
-        H, N, D = mQuery.shape
-        query_copy, grad_copy = make_operand_tma(mQuery, BLOCK_QUERY, D), make_operand_tma(mGrad, BLOCK_QUERY, D)
-        key_copy, value_copy = make_operand_tma(mKey, self.tile_keys, D), make_operand_tma(mValue, self.tile_keys, D)
+        H, N, head_dim = mQuery.shape
+        query_copy, grad_copy = make_operand_tma(mQuery, BLOCK_QUERY, head_dim), make_operand_tma(mGrad, BLOCK_QUERY, head_dim)
+        key_copy, value_copy = make_operand_tma(mKey, self.tile_keys, head_dim), make_operand_tma(mValue, self.tile_keys, head_dim)
         tensors = (mQueryScale, mKeyScale, mValueScale, mGradScale, mLse, mDelta)
         query_tiles = N // (BLOCK_QUERY * self.consumer_groups)
         self.kernel(tensors, (query_copy, grad_copy, key_copy, value_copy), query_tiles).launch(grid=(H, query_tiles, 1), block=(384, 1, 1), stream=stream)
@@ -119,13 +119,12 @@ class MatchedCorrection:
         if warp_group == self.load_group:
             cute.arch.setmaxregister_decrease(self.load_registers)
             if cutlass.const_expr(self.split_key_value):
-                if warp == 0:
+                if warp == self.resident_load_warp:
                     self.load_resident(copies, buffers, barriers[0], query_block, head, tidx % 32)
                 elif warp == self.key_load_warp:
                     self.load_key_value_stream(copies[2], s_keys, barriers[1], barriers[2], key_head, last_tile, tidx % 32)
                 elif warp == self.value_load_warp:
-                    self.load_key_value_stream(copies[3], s_values, barriers[1] + self.stages,
-                                               barriers[2] + self.stages, key_head, last_tile, tidx % 32)
+                    self.load_key_value_stream(copies[3], s_values, barriers[1] + self.stages, barriers[2] + self.stages, key_head, last_tile, tidx % 32)
             elif tidx == 0:
                 self.load_loop(copies, buffers, barriers, query_block, head, key_head, last_tile)
         else:
@@ -307,9 +306,9 @@ def update_key_value_gradients(mma, mma_thread, inputs, operands, accumulators, 
 @cute.jit
 def write_key_value_gradients(mGradKey, mGradValue, mKeyScale, accumulators, mma_thread, key_block_idx, query_head_idx, key_head_idx, channel_block, GROUP_KEYS: cutlass.Constexpr, TILE_KEYS: cutlass.Constexpr, CHANNEL_STRIDE: cutlass.Constexpr = 1):
     grad_key, grad_value, _ = accumulators
-    N, D = cute.size(mGradKey, mode=[1]), cute.size(mGradKey, mode=[2])
-    key_matrix = cute.make_tensor(mGradKey[query_head_idx, None, None].iterator, cute.make_layout((D, N), stride=(1, D)))  # (channel, key)
-    value_matrix = cute.make_tensor(mGradValue[query_head_idx, None, None].iterator, cute.make_layout((D, N), stride=(1, D)))  # (channel, key)
+    N, head_dim = cute.size(mGradKey, mode=[1]), cute.size(mGradKey, mode=[2])
+    key_matrix = cute.make_tensor(mGradKey[query_head_idx, None, None].iterator, cute.make_layout((head_dim, N), stride=(1, head_dim)))  # (channel, key)
+    value_matrix = cute.make_tensor(mGradValue[query_head_idx, None, None].iterator, cute.make_layout((head_dim, N), stride=(1, head_dim)))  # (channel, key)
     coords = mma_thread.partition_C(cute.make_identity_tensor((64, TILE_KEYS)))  # (MMA, MMA_M, MMA_N)
     for slice_idx in cutlass.range_constexpr(cute.size(grad_key, mode=[3])):
         channel_tile_idx = channel_block + slice_idx * CHANNEL_STRIDE
@@ -335,10 +334,10 @@ class KeyValueGradients:
 
     @cute.jit
     def __call__(self, mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream):
-        H, N, D = mQuery.shape
-        key_copy, value_copy = make_operand_tma(mKey, self.tile_keys, D), make_operand_tma(mValue, self.tile_keys, D)
-        query_copy, grad_copy = make_operand_tma(mQuery, BLOCK_QUERY, D), make_operand_tma(mGrad, BLOCK_QUERY, D)
-        query_t_copy, grad_t_copy = make_operand_tma(mQueryT, D, BLOCK_QUERY), make_operand_tma(mGradT, D, BLOCK_QUERY)
+        H, N, head_dim = mQuery.shape
+        key_copy, value_copy = make_operand_tma(mKey, self.tile_keys, head_dim), make_operand_tma(mValue, self.tile_keys, head_dim)
+        query_copy, grad_copy = make_operand_tma(mQuery, BLOCK_QUERY, head_dim), make_operand_tma(mGrad, BLOCK_QUERY, head_dim)
+        query_t_copy, grad_t_copy = make_operand_tma(mQueryT, head_dim, BLOCK_QUERY), make_operand_tma(mGradT, head_dim, BLOCK_QUERY)
         copies = (key_copy, value_copy, query_copy, grad_copy, query_t_copy, grad_t_copy)
         tensors = (mQueryScale, mKeyScale, mValueScale, mGradScale, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue)
         self.kernel(tensors, copies).launch(grid=(N // self.tile_keys, H, 1), block=(384, 1, 1), stream=stream)
@@ -464,9 +463,7 @@ def make_backward_row_tma(mRows):
 def load_backward_rows(descriptor, s_rows, query_block_idx, head_idx, ready):
     atom, rows = descriptor
     tile = cute.local_tile(rows, (BLOCK_QUERY, 1), (query_block_idx, head_idx))
-    destination, source = cpasync.tma_partition(
-        atom, 0, cute.make_layout(1), cute.group_modes(s_rows, 0, 2), cute.group_modes(tile, 0, 2)
-    )
+    destination, source = cpasync.tma_partition(atom, 0, cute.make_layout(1), cute.group_modes(s_rows, 0, 2), cute.group_modes(tile, 0, 2))
     cute.copy(atom, source, destination, tma_bar_ptr=ready)
 
 
@@ -489,15 +486,9 @@ def stage_backward_operand(copy, buffer, row_copy, row_buffer, ready, released, 
 @cute.jit
 def allocate_score_exchange(allocator, STAGES: cutlass.Constexpr, STORE_STAGES: cutlass.Constexpr):
     tile = make_operand_layout(BLOCK_QUERY, BLOCK_QUERY)
-    staged = cute.make_layout(
-        (*tile.outer.shape, STAGES), stride=(*tile.outer.stride, BLOCK_QUERY * BLOCK_QUERY),
-    )
+    staged = cute.make_layout((*tile.outer.shape, STAGES), stride=(*tile.outer.stride, BLOCK_QUERY * BLOCK_QUERY),)
     staged_output = cute.make_layout((*tile.outer.shape, STORE_STAGES), stride=staged.stride)
-    return (
-        allocator.allocate_tensor(Float8E4M3FN, staged, 512, swizzle=tile.inner),
-        allocator.allocate_tensor(Float8E4M3FN, staged, 512, swizzle=tile.inner),
-        allocator.allocate_tensor(Float8E4M3FN, staged_output, 512, swizzle=tile.inner),
-    )
+    return (allocator.allocate_tensor(Float8E4M3FN, staged, 512, swizzle=tile.inner), allocator.allocate_tensor(Float8E4M3FN, staged, 512, swizzle=tile.inner), allocator.allocate_tensor(Float8E4M3FN, staged_output, 512, swizzle=tile.inner),)
 
 
 @dsl_user_op
@@ -549,18 +540,12 @@ def stage_pipelined_score_operands(probabilities, score_grad, coords, buffers, s
     packed_grad = cute.make_rmem_tensor(8, Uint32)
 
     for section in cutlass.range_constexpr(2):
-        prob_words = cute.make_rmem_tensor(4, Uint32)
-        grad_words = cute.make_rmem_tensor(4, Uint32)
+        prob_words, grad_words = cute.make_rmem_tensor(4, Uint32), cute.make_rmem_tensor(4, Uint32)
         for matrix in cutlass.range_constexpr(4):
             quad = 4 * section + matrix
             elem = 4 * quad
-            packed_prob = pack_e4m3_word(
-                probabilities[elem], probabilities[elem + 1], probabilities[elem + 2], probabilities[elem + 3],
-            )
-            packed_grad[quad] = pack_e4m3_word(
-                score_grad[elem] * rcp, score_grad[elem + 1] * rcp,
-                score_grad[elem + 2] * rcp, score_grad[elem + 3] * rcp,
-            )
+            packed_prob = pack_e4m3_word(probabilities[elem], probabilities[elem + 1], probabilities[elem + 2], probabilities[elem + 3],)
+            packed_grad[quad] = pack_e4m3_word(score_grad[elem] * rcp, score_grad[elem + 1] * rcp, score_grad[elem + 2] * rcp, score_grad[elem + 3] * rcp,)
             prob_words[matrix] = score_query_pairs(packed_prob, even_lane, selector)
             grad_words[matrix] = score_query_pairs(packed_grad[quad], even_lane, selector)
         offset = matrix_offset + section * 32 * BLOCK_QUERY
@@ -573,9 +558,7 @@ def stage_pipelined_score_operands(probabilities, score_grad, coords, buffers, s
 
 @cute.jit
 def stage_score_output(s_score_output, coords, packed_grad):
-    output_pairs = cute.make_tensor(
-        cute.recast_ptr(s_score_output.iterator, dtype=Uint16), cute.make_layout(BLOCK_QUERY * BLOCK_QUERY // 2)
-    )
+    output_pairs = cute.make_tensor(cute.recast_ptr(s_score_output.iterator, dtype=Uint16), cute.make_layout(BLOCK_QUERY * BLOCK_QUERY // 2))
     for row in cutlass.range_constexpr(2):
         query, key = coords[2 * row]
         offset = query * BLOCK_QUERY + key
@@ -607,29 +590,20 @@ def issue_gradient_stripes(mma, mma_thread, accumulators, s_twin, s_operand, con
 def store_pipelined_score_tile(score_store, s_score_output, score_tile_idx):
     atom, coordinates = score_store
     target = coordinates[None, None, score_tile_idx]
-    source_part, target_part = cpasync.tma_partition(
-        atom, 0, cute.make_layout(1), cute.group_modes(s_score_output, 0, 2), cute.group_modes(target, 0, 2),
-    )
+    source_part, target_part = cpasync.tma_partition(atom, 0, cute.make_layout(1), cute.group_modes(s_score_output, 0, 2), cute.group_modes(target, 0, 2),)
     cute.copy(atom, source_part, target_part)
     cute.arch.cp_async_bulk_commit_group()
 
 
 @dsl_user_op
 def wait_score_tile(barrier_id, participants, *, loc=None, ip=None):
-    nvvm.barrier_cta_sync(
-        barrier_id=Int32(barrier_id).ir_value(loc=loc, ip=ip),
-        thread_count=Int32(participants).ir_value(loc=loc, ip=ip),
-        aligned=False,
-        loc=loc,
-        ip=ip,
-    )
+    nvvm.barrier_cta_sync(barrier_id=Int32(barrier_id).ir_value(loc=loc, ip=ip), thread_count=Int32(participants).ir_value(loc=loc, ip=ip), aligned=False, loc=loc, ip=ip,)
 
 
 class PipelinedKeyValueGradients:
     """
     Overlap score reconstruction with dK/dV using independent TMA stream producers.
     """
-
     def __init__(self):
         self.head_dim = 256
         self.group_keys, self.tile_keys = 32, 64
@@ -641,6 +615,7 @@ class PipelinedKeyValueGradients:
         self.num_stages = self.grad_t_slot + self.grad_t_stages
         self.head_section = 4
         self.load_group, self.score_group, self.gradient_group = 0, 1, 2
+        self.resident_load_warp, self.query_load_warp, self.grad_load_warp = 0, 1, 2
         self.num_threads, self.score_stages = 512, 3
         self.score_participants = self.num_threads - 128
         self.store_stages = 2
@@ -649,22 +624,16 @@ class PipelinedKeyValueGradients:
 
     @cute.jit
     def __call__(self, mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream):
-        H, N, D = mQuery.shape
-        key_copy, value_copy = make_operand_tma(mKey, self.tile_keys, D), make_operand_tma(mValue, self.tile_keys, D)
-        query_copies = (make_operand_tma(mQuery, BLOCK_QUERY, D), make_operand_tma(mQueryT, D, BLOCK_QUERY), make_backward_row_tma(mLse))
-        grad_copies = (make_operand_tma(mGrad, BLOCK_QUERY, D), make_operand_tma(mGradT, D, BLOCK_QUERY), make_backward_row_tma(mDelta))
+        H, N, head_dim = mQuery.shape
+        key_copy, value_copy = make_operand_tma(mKey, self.tile_keys, head_dim), make_operand_tma(mValue, self.tile_keys, head_dim)
+        query_copies = (make_operand_tma(mQuery, BLOCK_QUERY, head_dim), make_operand_tma(mQueryT, head_dim, BLOCK_QUERY), make_backward_row_tma(mLse))
+        grad_copies = (make_operand_tma(mGrad, BLOCK_QUERY, head_dim), make_operand_tma(mGradT, head_dim, BLOCK_QUERY), make_backward_row_tma(mDelta))
         score_layout = cute.make_ordered_layout((BLOCK_QUERY, self.tile_keys, mScoreGrad.shape[0]), order=(1, 0, 2))
         score_tensor = cute.make_tensor(mScoreGrad.iterator, score_layout)  # (query row, key row, score tile)
-        score_store = cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileS2GOp(), score_tensor, make_operand_layout(BLOCK_QUERY, self.tile_keys),
-            (BLOCK_QUERY, self.tile_keys),
-        )
+        score_store = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), score_tensor, make_operand_layout(BLOCK_QUERY, self.tile_keys), (BLOCK_QUERY, self.tile_keys),)
         tensors = (mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, mGradValue)
         copies = ((key_copy, value_copy), query_copies, grad_copies, score_store)
-        self.kernel(tensors, copies, N // BLOCK_QUERY).launch(
-            grid=(H * (N // self.tile_keys), 1, 1), block=(self.num_threads, 1, 1),
-            max_number_threads=(self.num_threads, 1, 1), min_blocks_per_mp=1, stream=stream,
-        )
+        self.kernel(tensors, copies, N // BLOCK_QUERY).launch(grid=(H * (N // self.tile_keys), 1, 1), block=(self.num_threads, 1, 1), max_number_threads=(self.num_threads, 1, 1), min_blocks_per_mp=1, stream=stream,)
 
     @cute.kernel
     def kernel(self, tensors, copies, NUM_QUERIES: cutlass.Constexpr):
@@ -684,10 +653,7 @@ class PipelinedKeyValueGradients:
         query_head_idx = section * self.head_section + tile_in_section % heads_in_section
         key_head_idx = query_head_idx // (H // cute.size(mKeyScale, mode=[0]))
         allocator = SmemAllocator()
-        resident = (
-            allocate_operand(allocator, self.tile_keys, self.head_dim),
-            allocate_operand(allocator, self.tile_keys, self.head_dim),
-        )
+        resident = (allocate_operand(allocator, self.tile_keys, self.head_dim), allocate_operand(allocator, self.tile_keys, self.head_dim),)
         query_buffers = (
             allocate_staged_operand(allocator, BLOCK_QUERY, self.head_dim, self.query_stages),
             allocate_staged_operand(allocator, self.head_dim, BLOCK_QUERY, self.query_t_stages),
@@ -698,11 +664,7 @@ class PipelinedKeyValueGradients:
             allocate_staged_operand(allocator, self.head_dim, BLOCK_QUERY, self.grad_t_stages),
             allocator.allocate_tensor(Float32, cute.make_ordered_layout((BLOCK_QUERY, 1, self.grad_stages), order=(0, 1, 2)), 128),
         )
-        score_buffers = (
-            *allocate_score_exchange(allocator, self.score_stages, self.store_stages),
-            allocator.allocate_tensor(Float32, cute.make_layout(4), 16),
-            allocator.allocate_tensor(Float32, cute.make_layout(self.score_stages), 16),
-        )
+        score_buffers = (*allocate_score_exchange(allocator, self.score_stages, self.store_stages), allocator.allocate_tensor(Float32, cute.make_layout(4), 16), allocator.allocate_tensor(Float32, cute.make_layout(self.score_stages), 16),)
         # Keep four adjacent FP32 promotion values contiguous for each lane.
         value_vectors = (self.tile_keys * self.head_dim // 256 - self.value_register_values) // 4
         value_layout = cute.make_ordered_layout((4, 256, value_vectors), order=(0, 1, 2))
@@ -729,13 +691,10 @@ class PipelinedKeyValueGradients:
                 self.load_loop(copies, resident, query_buffers, grad_buffers, barriers, coords, warp, NUM_QUERIES)
         elif warp_group == self.score_group:
             cute.arch.setmaxregister_decrease(self.score_registers)
-            self.score_loop(tensors, resident, query_buffers, grad_buffers, score_buffers,
-                            copies[3], barriers, score_released, coords, NUM_QUERIES, tidx % 128)
+            self.score_loop(tensors, resident, query_buffers, grad_buffers, score_buffers, copies[3], barriers, score_released, coords, NUM_QUERIES, tidx % 128)
         else:
             cute.arch.setmaxregister_increase(self.gradient_registers)
-            self.gradient_loop(tensors, query_buffers, grad_buffers, score_buffers, s_grad_value,
-                               barriers, score_released, coords, NUM_QUERIES,
-                               tidx - 128 * self.gradient_group, warp_group - self.gradient_group)
+            self.gradient_loop(tensors, query_buffers, grad_buffers, score_buffers, s_grad_value, barriers, score_released, coords, NUM_QUERIES, tidx - 128 * self.gradient_group, warp_group - self.gradient_group)
 
     @cute.jit
     def load_loop(self, copies, resident, query_buffers, grad_buffers, barriers, coords, warp, NUM_QUERIES: cutlass.Constexpr):
@@ -744,15 +703,15 @@ class PipelinedKeyValueGradients:
         resident_ready, ready, released = barriers
         key_block_idx, query_head_idx, key_head_idx = coords
         # Each producer can fill its ring as soon as its own consumer releases a slot.
-        if warp == 0:
+        if warp == self.resident_load_warp:
             cute.arch.mbarrier_arrive_and_expect_tx(resident_ready, 2 * self.tile_keys * self.head_dim)
             copy_tma_operand(key_copy, s_key, key_block_idx, 0, key_head_idx, resident_ready)
             copy_tma_operand(value_copy, s_value, key_block_idx, 0, key_head_idx, resident_ready)
             self.load_stream(query_copies, query_buffers, ready, released, key_block_idx, query_head_idx, NUM_QUERIES, self.query_stages, False)
-        elif warp == 1:
+        elif warp == self.query_load_warp:
             slot = self.query_t_slot
             self.load_stream(query_copies, query_buffers, ready + slot, released + slot, key_block_idx, query_head_idx, NUM_QUERIES, self.query_t_stages, True)
-        elif warp == 2:
+        elif warp == self.grad_load_warp:
             slot = self.grad_slot
             self.load_stream(grad_copies, grad_buffers, ready + slot, released + slot, key_block_idx, query_head_idx, NUM_QUERIES, self.grad_stages, False)
         else:
@@ -763,10 +722,7 @@ class PipelinedKeyValueGradients:
     def load_stream(self, copies, buffers, ready, released, first_query, head_idx, NUM_QUERIES: cutlass.Constexpr, STAGES: cutlass.Constexpr, TRANSPOSED: cutlass.Constexpr):
         operand_idx = 1 if cutlass.const_expr(TRANSPOSED) else 0
         for query_block_idx in range(first_query, NUM_QUERIES):
-            stage_backward_operand(
-                copies[operand_idx], buffers[operand_idx], copies[2], buffers[2], ready, released,
-                query_block_idx - first_query, query_block_idx, head_idx, STAGES, TRANSPOSED,
-            )
+            stage_backward_operand(copies[operand_idx], buffers[operand_idx], copies[2], buffers[2], ready, released, query_block_idx - first_query, query_block_idx, head_idx, STAGES, TRANSPOSED,)
 
     @cute.jit
     def reconstruct_and_center_scores(self, prob_rows, grad_rows, coords, lse_rows, delta_rows, query_start, key_start, log2_scales, key_scales, value_scales, grad_scale):
@@ -782,10 +738,7 @@ class PipelinedKeyValueGradients:
                     local_col = group_idx * GROUP_COLUMNS + col_idx
                     key_pos = key_start + coords[row_idx, local_col][1]
                     exponent = prob_rows[row_idx, local_col] * log2_scales[group_idx] - lse_rows[row_idx] + 8.0
-                    probability = (
-                        cute.math.exp2(cute.arch.fmin(exponent, 12.0), fastmath=True)
-                        if key_pos <= query_pos else Float32(0.0)
-                    )
+                    probability = (cute.math.exp2(cute.arch.fmin(exponent, 12.0), fastmath=True) if key_pos <= query_pos else Float32(0.0))
                     centered = grad_rows[row_idx, local_col] * product_scale - scaled_delta
                     score_grad = probability * centered
                     prob_rows[row_idx, local_col] = probability
@@ -821,8 +774,7 @@ class PipelinedKeyValueGradients:
             query_stage, query_phase = offset % self.query_stages, (offset // self.query_stages) % 2
             grad_stage, grad_phase = offset % self.grad_stages, (offset // self.grad_stages) % 2
             cute.arch.mbarrier_wait(ready + query_stage, query_phase)
-            probabilities = cute.make_rmem_tensor(shape, Float32)
-            probability_grad = cute.make_rmem_tensor(shape, Float32)
+            probabilities, probability_grad = cute.make_rmem_tensor(shape, Float32), cute.make_rmem_tensor(shape, Float32)
             prob_rows, grad_rows = reshape_acc_to_mn(probabilities), reshape_acc_to_mn(probability_grad)
             issue_multiply_tile(mma, mma_thread, probabilities, s_queries[None, None, query_stage], s_keys, False)
             lse_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
@@ -846,10 +798,7 @@ class PipelinedKeyValueGradients:
             cute.arch.sync_warp()
             if tidx % 32 == 0:
                 cute.arch.mbarrier_arrive(released + self.grad_slot + grad_stage)
-            amax = self.reconstruct_and_center_scores(
-                prob_rows, grad_rows, positions_rows, lse_rows, delta_rows, query_block_idx * BLOCK_QUERY,
-                key_start, log2_scales, key_scales, value_scales, grad_scale,
-            )
+            amax = self.reconstruct_and_center_scores(prob_rows, grad_rows, positions_rows, lse_rows, delta_rows, query_block_idx * BLOCK_QUERY, key_start, log2_scales, key_scales, value_scales, grad_scale,)
             score_stage, score_phase = offset % self.score_stages, (offset // self.score_stages) % 2
             if offset >= self.score_stages:
                 cute.arch.mbarrier_wait(score_released + score_stage, score_phase ^ 1)
@@ -863,10 +812,7 @@ class PipelinedKeyValueGradients:
                 mScoreScale[score_head_idx, key_block_idx] = scale
                 s_key_weights[score_stage] = key_weight
             s_output = s_score_output[None, None, output_stage]
-            packed_grad = stage_pipelined_score_operands(
-                probabilities, probability_grad, positions,
-                (s_prob[None, None, score_stage], s_score_grad[None, None, score_stage]), scale, tidx,
-            )
+            packed_grad = stage_pipelined_score_operands(probabilities, probability_grad, positions, (s_prob[None, None, score_stage], s_score_grad[None, None, score_stage]), scale, tidx,)
             # The two gradient warpgroups join the score warpgroup at one
             # named barrier per slot. Only the gradient participants wait.
             cute.arch.barrier_arrive(
@@ -893,8 +839,7 @@ class PipelinedKeyValueGradients:
         mma_thread = mma.get_slice(tidx % 128)
         stripe_shape = mma_thread.partition_shape_C((64, self.tile_keys))
         grad_shape = (*stripe_shape, 2)
-        acc_key = cute.make_rmem_tensor(grad_shape, Float32)
-        acc_window = cute.make_rmem_tensor(grad_shape, Float32)
+        acc_key, acc_window = cute.make_rmem_tensor(grad_shape, Float32), cute.make_rmem_tensor(grad_shape, Float32)
         value_registers = cute.make_rmem_tensor(self.value_register_values, Float32)
         s_value = s_grad_value[None, tidx, None]
         shared_shape = cute.make_layout(s_value.shape)
@@ -928,10 +873,7 @@ class PipelinedKeyValueGradients:
                     cute.arch.mbarrier_wait(ready + self.grad_t_slot + grad_stage, grad_phase)
                     issue_gradient_stripes(mma, mma_thread, acc_window, s_grads_t[None, None, grad_stage], s_prob[None, None, score_stage], consumer_idx, not is_first)
                     cute.arch.mbarrier_wait(ready + self.query_t_slot + query_stage, query_phase)
-                    self.accumulate_key_stripes(
-                        mma, mma_thread, acc_key, s_queries_t[None, None, query_stage], s_score_grad[None, None, score_stage],
-                        key_weight, released + self.grad_t_slot + grad_stage, consumer_idx, tidx % 128,
-                    )
+                    self.accumulate_key_stripes(mma, mma_thread, acc_key, s_queries_t[None, None, query_stage], s_score_grad[None, None, score_stage], key_weight, released + self.grad_t_slot + grad_stage, consumer_idx, tidx % 128,)
                     cute.arch.sync_warp()
                     if tidx % 32 == 0:
                         cute.arch.mbarrier_arrive(released + self.query_t_slot + query_stage)
@@ -943,10 +885,7 @@ class PipelinedKeyValueGradients:
                     previous_weight = value_weight
         register_window.store(value_registers.load())
         shared_window.store(s_value.load())
-        write_key_value_gradients(
-            mGradKey, mGradValue, mKeyScale, (acc_key, acc_window, acc_window), mma_thread,
-            key_block_idx, query_head_idx, key_head_idx, consumer_idx, self.group_keys, self.tile_keys, 2,
-        )
+        write_key_value_gradients(mGradKey, mGradValue, mKeyScale, (acc_key, acc_window, acc_window), mma_thread, key_block_idx, query_head_idx, key_head_idx, consumer_idx, self.group_keys, self.tile_keys, 2,)
 
     @cute.jit
     def accumulate_key_stripes(self, mma, mma_thread, acc_key, s_query_t, s_score_grad, key_weight, value_released, consumer_idx, lane):
@@ -994,9 +933,9 @@ class QueryGradients:
 
     @cute.jit
     def __call__(self, mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_scale: cutlass.Constexpr, stream):
-        H, N, D = mGradQuery.shape
+        H, N, head_dim = mGradQuery.shape
         head_group = H // cute.size(mKeyT, mode=[0])
-        score_copy, key_copy = make_operand_tma(mScoreGrad, BLOCK_QUERY, self.tile_keys), make_operand_tma(mKeyT, D, self.tile_keys)
+        score_copy, key_copy = make_operand_tma(mScoreGrad, BLOCK_QUERY, self.tile_keys), make_operand_tma(mKeyT, head_dim, self.tile_keys)
         self.kernel(mScoreScale, mGradQuery, (score_copy, key_copy), head_group, softmax_scale).launch(grid=(N // BLOCK_QUERY, H, 1), block=(384, 1, 1), stream=stream)
 
     @cute.kernel
@@ -1074,7 +1013,6 @@ class PipelinedQueryGradients:
     """
     Own one dQ tile per warpgroup and promote its 512-key windows in FP32 shared memory.
     """
-
     def __init__(self):
         self.head_dim = 256
         self.tile_keys = 64
@@ -1083,12 +1021,10 @@ class PipelinedQueryGradients:
 
     @cute.jit
     def __call__(self, mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_scale: cutlass.Constexpr, stream):
-        H, N, D = mGradQuery.shape
+        H, N, head_dim = mGradQuery.shape
         head_group = H // cute.size(mKeyT, mode=[0])
-        copies = make_operand_tma(mScoreGrad, BLOCK_QUERY, self.tile_keys), make_operand_tma(mKeyT, D, self.tile_keys)
-        self.kernel(mScoreScale, mGradQuery, copies, head_group, N // BLOCK_QUERY, softmax_scale).launch(
-            grid=(N // BLOCK_QUERY, H, 1), block=(self.num_threads, 1, 1), stream=stream, min_blocks_per_mp=2,
-        )
+        copies = make_operand_tma(mScoreGrad, BLOCK_QUERY, self.tile_keys), make_operand_tma(mKeyT, head_dim, self.tile_keys)
+        self.kernel(mScoreScale, mGradQuery, copies, head_group, N // BLOCK_QUERY, softmax_scale).launch(grid=(N // BLOCK_QUERY, H, 1), block=(self.num_threads, 1, 1), stream=stream, min_blocks_per_mp=2,)
 
     @cute.kernel
     def kernel(self, mScoreScale, mGradQuery, copies, HEAD_GROUP: cutlass.Constexpr, NUM_QUERIES: cutlass.Constexpr, softmax_scale: cutlass.Constexpr):
@@ -1097,10 +1033,7 @@ class PipelinedQueryGradients:
         score_head_idx = query_head_idx * NUM_QUERIES + query_block_idx
         coords = (query_block_idx, score_head_idx, query_head_idx // HEAD_GROUP)
         allocator = SmemAllocator()
-        buffers = (
-            allocate_staged_operand(allocator, BLOCK_QUERY, self.tile_keys, self.stages),
-            allocate_staged_operand(allocator, self.head_dim, self.tile_keys, self.stages),
-        )
+        buffers = (allocate_staged_operand(allocator, BLOCK_QUERY, self.tile_keys, self.stages), allocate_staged_operand(allocator, self.head_dim, self.tile_keys, self.stages),)
         _, ready, released = initialize_attention_barriers(allocator, tidx, self.stages, 1)
         tile_shape = (BLOCK_QUERY, self.head_dim)
         # Store adjacent register pairs contiguously and distribute pairs across the shared banks.
@@ -1159,10 +1092,7 @@ class PipelinedQueryGradients:
                 acc_window.store(acc_window.load() * ratio)
             cute.arch.mbarrier_wait(ready + stage_idx, phase)
             if use_tile:
-                multiply_tile(
-                    mma, mma_thread, acc_window, s_score_grad[None, None, stage_idx],
-                    s_key_t[None, None, stage_idx], window_scale > 0.0,
-                )
+                multiply_tile(mma, mma_thread, acc_window, s_score_grad[None, None, stage_idx], s_key_t[None, None, stage_idx], window_scale > 0.0,)
                 max_scale, window_scale = cute.arch.fmax(max_scale, scale), scale
             # A skipped tile still needs all four warps to finish waiting on its phase.
             cute.arch.barrier(barrier_id=1, number_of_threads=self.math_threads)
@@ -1185,14 +1115,14 @@ def launch_query_gradients(mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_s
 
 @cute.jit
 def load_grad_block(mGradOut, block_idx, head_idx, tidx, s_amax):
-    _, _, H, D = mGradOut.shape
+    _, _, H, head_dim = mGradOut.shape
     VECTOR = 8
-    REPEATS = BLOCK_QUERY * D // (GRAD_QUANT_THREADS * VECTOR)
+    REPEATS = BLOCK_QUERY * head_dim // (GRAD_QUANT_THREADS * VECTOR)
     values = cute.make_rmem_tensor((VECTOR, REPEATS), Float32)
-    col, first_row = tidx % (D // VECTOR), tidx // (D // VECTOR)
+    col, first_row = tidx % (head_dim // VECTOR), tidx // (head_dim // VECTOR)
     amax = Float32(0.0)
     for repeat_idx in cutlass.range_constexpr(REPEATS):
-        row = block_idx * BLOCK_QUERY + first_row + repeat_idx * (GRAD_QUANT_THREADS * VECTOR // D)
+        row = block_idx * BLOCK_QUERY + first_row + repeat_idx * (GRAD_QUANT_THREADS * VECTOR // head_dim)
         source = cute.local_tile(mGradOut[head_idx // H, row, head_idx % H, None], (VECTOR,), (col,))
         raw = source.load().to(Float32)
         values[None, repeat_idx].store(raw)
@@ -1209,12 +1139,12 @@ def load_grad_block(mGradOut, block_idx, head_idx, tidx, s_amax):
 
 @cute.jit
 def store_grad_codes(mCodes, values, s_codes, block_idx, head_idx, tidx, scale):
-    D = cute.size(mCodes, mode=[2])
+    head_dim = cute.size(mCodes, mode=[2])
     VECTOR = 8
-    channel_idx = tidx % (D // VECTOR) * VECTOR
-    first_row = tidx // (D // VECTOR)
+    channel_idx = tidx % (head_dim // VECTOR) * VECTOR
+    first_row = tidx // (head_dim // VECTOR)
     for repeat_idx in cutlass.range_constexpr(cute.size(values, mode=[1])):
-        row_idx = first_row + repeat_idx * (GRAD_QUANT_THREADS * VECTOR // D)
+        row_idx = first_row + repeat_idx * (GRAD_QUANT_THREADS * VECTOR // head_dim)
         scaled = cute.make_rmem_tensor(VECTOR, Float32)
         for elem_idx in cutlass.range_constexpr(VECTOR):
             scaled[elem_idx] = values[elem_idx, repeat_idx] / scale
@@ -1229,9 +1159,9 @@ def store_grad_codes(mCodes, values, s_codes, block_idx, head_idx, tidx, scale):
 
 @cute.jit
 def store_grad_twin(mTwin, s_codes, block_idx, head_idx, tidx):
-    D = cute.size(mTwin, mode=[1])
+    head_dim = cute.size(mTwin, mode=[1])
     VECTOR = 8
-    for repeat_idx in cutlass.range_constexpr(BLOCK_QUERY * D // (GRAD_QUANT_THREADS * VECTOR)):
+    for repeat_idx in cutlass.range_constexpr(BLOCK_QUERY * head_dim // (GRAD_QUANT_THREADS * VECTOR)):
         vector_idx = tidx + repeat_idx * GRAD_QUANT_THREADS
         channel_idx = vector_idx // (BLOCK_QUERY // VECTOR)
         row_group = vector_idx % (BLOCK_QUERY // VECTOR)
@@ -1250,8 +1180,8 @@ def quantize_grad_block(mGradOut, mCodes, mScale, mTwin):
     block_idx, head_idx, _ = cute.arch.block_idx()
     allocator = SmemAllocator()
     s_amax = allocator.allocate_tensor(Float32, cute.make_layout(GRAD_QUANT_THREADS // 32), 16)
-    D = cute.size(mGradOut, mode=[3])
-    s_codes = allocator.allocate_tensor(Float8E4M3FN, cute.make_ordered_layout((BLOCK_QUERY, D), order=(1, 0)), 128)
+    head_dim = cute.size(mGradOut, mode=[3])
+    s_codes = allocator.allocate_tensor(Float8E4M3FN, cute.make_ordered_layout((BLOCK_QUERY, head_dim), order=(1, 0)), 128)
     values, scale = load_grad_block(mGradOut, block_idx, head_idx, tidx, s_amax)
     if tidx == 0:
         mScale[head_idx, block_idx] = scale
@@ -1263,15 +1193,13 @@ def quantize_grad_block(mGradOut, mCodes, mScale, mTwin):
 @cute.jit
 def launch_grad_quantization(mGradOut, mCodes, mScale, mTwin, stream):
     B, N, H, _ = mGradOut.shape
-    quantize_grad_block(mGradOut, mCodes, mScale, mTwin).launch(
-        grid=(N // BLOCK_QUERY, B * H, 1), block=(GRAD_QUANT_THREADS, 1, 1), stream=stream,
-    )
+    quantize_grad_block(mGradOut, mCodes, mScale, mTwin).launch(grid=(N // BLOCK_QUERY, B * H, 1), block=(GRAD_QUANT_THREADS, 1, 1), stream=stream,)
 
 
 def quantize_output_gradient(grad_out):
-    D = grad_out.shape[-1]
-    if D != 256:
-        return quantize_delta_matching(grad_out, 16384 // D, is_gradient=True)
+    head_dim = grad_out.shape[-1]
+    if head_dim != 256:
+        return quantize_delta_matching(grad_out, 16384 // head_dim, is_gradient=True)
     grad_out = quantizer_input(grad_out)
     codes, scales, twin = allocate_quantized_twins(grad_out, BLOCK_QUERY)
     launch_delta_matching_kernel("delta_matching_quantize_grad_out", launch_grad_quantization, (grad_out, codes, scales, twin))
@@ -1341,12 +1269,12 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale):
     """
     lse, query, query_scale, query_t, key, key_scale, key_t, value, value_scale = state
     grad, grad_scale, grad_t, delta = backward_state
-    B, N, H, D = grad_out.shape
+    B, N, H, head_dim = grad_out.shape
     num_key_heads = key.shape[0] // B
     query_blocks = N // BLOCK_QUERY
-    key_tile_rows = 16384 // D
+    key_tile_rows = 16384 // head_dim
     num_key_tiles = N // key_tile_rows
-    if D == 256:
+    if head_dim == 256:
         # Each bulk dS store and its matching dQ load see a contiguous FP8 tile.
         score_shape = (B * H * query_blocks * num_key_tiles, BLOCK_QUERY, key_tile_rows)
     else:
@@ -1358,12 +1286,12 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale):
 
     launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (query, query_scale, key, key_scale, value, value_scale, query_t, grad, grad_scale, grad_t, lse, delta, score_grad, score_scale, grad_key, grad_value))
     query_operands = (key_t, score_grad, score_scale, grad_query)
-    query_out = grad_query.reshape(B, H, N, D).transpose(1, 2)
-    if D == 256 and H == 6 * num_key_heads:
-        folded_shape = (B * num_key_heads, N * D)
+    query_out = grad_query.reshape(B, H, N, head_dim).transpose(1, 2)
+    if head_dim == 256 and H == 6 * num_key_heads:
+        folded_shape = (B * num_key_heads, N * head_dim)
         key_out, value_out = (torch.empty(folded_shape, dtype=torch.bfloat16, device=query.device) for _ in range(2))
         launch_query_and_fold(query_operands, (grad_key.flatten(1), grad_value.flatten(1), key_out, value_out), softmax_scale)
-        return query_out, key_out.reshape(B, num_key_heads, N, D).transpose(1, 2), value_out.reshape(B, num_key_heads, N, D).transpose(1, 2)
+        return query_out, key_out.reshape(B, num_key_heads, N, head_dim).transpose(1, 2), value_out.reshape(B, num_key_heads, N, head_dim).transpose(1, 2)
     launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, query_operands, (softmax_scale,))
-    grad_key, grad_value = (tensor.reshape(B, num_key_heads, H // num_key_heads, N, D).sum(dim=2).to(torch.bfloat16).transpose(1, 2) for tensor in (grad_key, grad_value))
+    grad_key, grad_value = (tensor.reshape(B, num_key_heads, H // num_key_heads, N, head_dim).sum(dim=2).to(torch.bfloat16).transpose(1, 2) for tensor in (grad_key, grad_value))
     return query_out, grad_key, grad_value

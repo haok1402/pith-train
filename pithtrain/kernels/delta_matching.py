@@ -20,9 +20,9 @@ def delta_matching_supported(query: torch.Tensor, key: torch.Tensor, value: torc
     """
     if ARCH_MAJOR != 9 or any(tensor.ndim != 4 or tensor.dtype != torch.bfloat16 or tensor.device != query.device for tensor in (query, key, value)) or not query.is_cuda:
         return False
-    B, N, num_heads, D = query.shape
+    B, N, num_heads, head_dim = query.shape
     num_key_heads = key.shape[2]
-    return D in (128, 256) and B > 0 and N > 0 and N % (32768 // D) == 0 and 0 < B * num_heads <= 65535 and num_key_heads > 0 and num_heads % num_key_heads == 0 and key.shape == value.shape == (B, N, num_key_heads, D)
+    return head_dim in (128, 256) and B > 0 and N > 0 and N % (32768 // head_dim) == 0 and 0 < B * num_heads <= 65535 and num_key_heads > 0 and num_heads % num_key_heads == 0 and key.shape == value.shape == (B, N, num_key_heads, head_dim)
 
 
 def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float) -> tuple[torch.Tensor, ...]:
@@ -61,8 +61,8 @@ def delta_matching_bwd_prepare(grad_out: torch.Tensor, state: tuple[torch.Tensor
         case 9:
             if grad_out.ndim != 4 or grad_out.dtype != torch.bfloat16 or grad_out.device != state[0].device:
                 raise ValueError("Delta-Matching backward requires a BF16 BSHD output gradient on the forward device")
-            B, N, H, D = grad_out.shape
-            if state[1].shape != (B * H, N, D):
+            B, N, H, head_dim = grad_out.shape
+            if state[1].shape != (B * H, N, head_dim):
                 raise ValueError("Delta-Matching output gradient shape must match the forward output")
             from pithtrain.kernels.delta_matching_bwd_sm90 import delta_matching_bwd_prepare_sm90
             return delta_matching_bwd_prepare_sm90(grad_out, state)
