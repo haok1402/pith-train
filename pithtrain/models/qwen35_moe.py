@@ -27,6 +27,7 @@ from pithtrain.operators.cp_sequence import (
     zigzag_spans,
     zigzag_to_contiguous,
 )
+from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
@@ -273,6 +274,7 @@ class Qwen35MoeAttention(nn.Module):
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.scaling = self.head_dim**-0.5
+        self.fp8_attention = training.fp8_attention
         H, D, bias = self.hidden_size, self.head_dim, config.attention_bias
         N, KV = self.num_heads, self.num_kv_heads
         self.q_proj = training.Linear(H, N * D * 2, bias=bias)
@@ -327,7 +329,11 @@ class Qwen35MoeAttention(nn.Module):
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, KV, D)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         q, k, v, scale = query_states, key_states, value_states, self.scaling
-        if distributed.cp_size > 1:
+        if self.fp8_attention:
+            if cu_seqlens is not None or distributed.cp_size != 1:
+                raise ValueError("FP8 Delta-Matching attention requires unpacked input and CP=1")
+            attn_output = delta_matching_attn_func(q, k, v, softmax_scale=scale)
+        elif distributed.cp_size > 1:
             group = distributed.cp_group
             attn_output = ring_attention_func(q, k, v, sm_scale=scale, cp_group=group)
         elif cu_seqlens is not None:
