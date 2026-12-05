@@ -10,9 +10,13 @@ import torch
 from torch.distributed import ProcessGroup, all_to_all_single, get_rank, get_world_size
 from torch.distributed.distributed_c10d import _resolve_process_group
 
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 
-__all__ = ["cp_head"]
+__all__ = ["cp_head", "cp_head_packed_qkv", "pack_cp_head_qkv"]
 
 
 @torch.library.custom_op("pithtrain::head_all_to_all", mutates_args=())
@@ -40,6 +44,33 @@ _head_all_to_all.register_autograd(_backward, setup_context=_setup_context)
 
 def _pack_heads(x: torch.Tensor, cp_size: int) -> torch.Tensor:
     return x.unflatten(2, (cp_size, -1)).permute(2, 0, 1, 3, 4).flatten(3)
+
+
+def pack_cp_head_qkv(parts: tuple[torch.Tensor, ...], cp_size: int) -> torch.Tensor:
+    """Pack BSHD parts with the same head count into (CP, B, local S, local H, packed D)."""
+    heads = tuple(x.unflatten(2, (cp_size, -1)).permute(2, 0, 1, 3, 4) for x in parts)
+    return torch.cat(heads, dim=-1)
+
+
+def _restore_sequence_shard(out: torch.Tensor, cp_size: int, group_name: str) -> torch.Tensor:
+    batch, full_seq, local_heads, dim = out.shape
+    local_seq = full_seq // cp_size
+    send = out.reshape(batch, cp_size, local_seq, local_heads, dim)
+    recv = _head_all_to_all(send.transpose(0, 1).contiguous(), group_name)
+    return recv.permute(1, 2, 0, 3, 4).reshape(batch, local_seq, cp_size * local_heads, dim)
+
+
+def cp_head_packed_qkv(send: torch.Tensor, sm_scale: float, cp_group: ProcessGroup) -> torch.Tensor:
+    """
+    Dense causal attention from a contiguous (CP, B, local S, local H, 3 * D) send buffer.
+
+    The Q, K and V head widths and counts are equal. Return contiguous sequence shards with
+    full heads, just like cp_head.
+    """
+    group_name = cp_group.group_name
+    qkv = _head_all_to_all(send.contiguous(), group_name).transpose(0, 1).flatten(1, 2)
+    out = flash_attn_qkvpacked_func(qkv, sm_scale)
+    return _restore_sequence_shard(out, send.size(0), group_name)
 
 
 def cp_head(
@@ -84,6 +115,4 @@ def cp_head(
         q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
         out = flash_attn_varlen_func(q, k, v, cu_seqlens, full_seq, **kwargs).unsqueeze(0)
 
-    send = out.reshape(batch, cp_size, local_seq, local_heads, v_dim)
-    recv = _head_all_to_all(send.transpose(0, 1).contiguous(), group_name)
-    return recv.permute(1, 2, 0, 3, 4).reshape(batch, local_seq, num_heads, v_dim)
+    return _restore_sequence_shard(out, cp_size, group_name)

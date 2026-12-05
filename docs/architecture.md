@@ -146,6 +146,25 @@ A few of the most important, roughly in order:
 
 The rest are smaller fused activation, loss, and attention-wrapper kernels.
 
+For causal BF16 GLM head exchange with 256-wide Q, K and V, SM90 can run packed QKV attention
+with the optional `hopper-fa3` extra. Its `flash-attn-3` package comes from the pinned upstream
+`hopper/` source. The kernel reads the three QKV planes as views and writes their gradients into
+one packed buffer. The operator uses FA4 when the provider or layout is unsupported.
+
+To build and install the wheel in the PithTrain environment, set `CUDA_HOME` to CUDA 13.2, then run:
+
+```bash
+uv sync
+uv pip install wheel ninja
+PYTHON=.venv/bin/python bash tools/build_hopper_fa3.sh dist
+uv pip install dist/flash_attn_3-3.0.0+cu132torch2.15.sm90a-*.whl
+PITHTRAIN_REQUIRE_PACKED_ATTENTION=1 .venv/bin/pytest tests/kernels/test_flash_attn_memoize.py -k packed_attention_unaligned_backward
+```
+
+The wheel targets SM90a and includes BF16 D256 forward and backward. Run the final command on
+Hopper to verify the native backend, including the compiled path with a misaligned upstream
+gradient.
+
 ## 8. Configs and contexts
 
 PithTrain pairs a declarative config with a runtime context, roughly one-to-one. A `*Cfg` holds user-provided, serializable knobs (a `SlottedDefault` subclass in `pithtrain/config.py`), and the top-level `PretrainLMCfg` composes them. Before training, a `setup_*(cfg)` function constructs the matching context from it.

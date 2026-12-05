@@ -9,7 +9,13 @@ import pytest
 import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.kernels import packed_attention_available, packed_attention_supported
+from pithtrain.operators import flash_attn_v4
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
 
@@ -152,3 +158,157 @@ def test_attention(case: dict) -> None:
         run_varlen(case, gen)
     else:
         run_ring_step(case, gen)
+
+
+def attention_inputs(dim, num_heads, num_key_heads, sequence, batch=1):
+    generator = torch.Generator(device="cuda").manual_seed(17)
+
+    alloc = dict(device="cuda", dtype=torch.bfloat16, generator=generator)
+
+    def sample(heads):
+        return torch.randn(batch, sequence, heads, dim, **alloc)
+
+    return sample(num_heads), sample(num_key_heads), sample(num_key_heads), sample(num_heads)
+
+
+PACKED_CASES = [
+    entry
+    for entry in params("cp_ring")
+    if "glm-4.7-flash" in entry.id
+    and entry.values[0]["axes"]["Hq"] % entry.values[0]["axes"]["cp"] == 0
+]
+
+
+@pytest.mark.parametrize("case", PACKED_CASES)
+def test_packed_attention_at_training_shapes(case):
+    axes = case["axes"]
+    d, h = axes["D"], axes["Hq"] // axes["cp"]
+    q, k, v, dout = attention_inputs(d, h, h, axes["seq"], batch=axes["B"])
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    scale = d**-0.5
+    if not packed_attention_supported(qkv):
+        pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
+    out, lse = flash_attn_v4.packed_mha_fwd(qkv, scale)
+    (grad,) = torch.autograd.grad(out, (qkv,), dout)
+    assert out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous()
+    assert lse.shape == (axes["B"], h, axes["seq"]) and lse.dtype == torch.float32
+    assert grad.shape == qkv.shape and grad.dtype == qkv.dtype and grad.is_contiguous()
+    for b in range(axes["B"]):
+        reference = flash_attn_memoize_reference(q[b], k[b], v[b], scale, True, dout=dout[b])
+        dq, dk, dv = grad[b].split(d, dim=-1)
+        check_attention(case, dict(out=out[b], lse=lse[b], dq=dq, dk=dk, dv=dv), reference)
+
+
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_packed_attention_compiled_backward(monkeypatch, force_fallback):
+    if force_fallback:
+        monkeypatch.setattr(flash_attn_v4, "packed_attention_supported", lambda _: False)
+    q, k, v, dout = attention_inputs(256, 2, 2, 512)
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    compiled = torch.compile(flash_attn_qkvpacked_func, backend="aot_eager", fullgraph=True)
+    out = compiled(qkv, 0.04)
+    q_view, k_view, v_view = qkv.chunk(3, dim=-1)
+    ref = flash_attn_func(q_view, k_view, v_view.contiguous(), 0.04, causal=True)
+    for grad_out in (
+        dout,
+        dout.transpose(-1, -2).contiguous().transpose(-1, -2),
+        torch.ones((), device=qkv.device, dtype=qkv.dtype).expand_as(out),
+    ):
+        (grad,) = torch.autograd.grad(out, (qkv,), grad_out, retain_graph=True)
+        (expected,) = torch.autograd.grad(ref, (qkv,), grad_out, retain_graph=True)
+        if force_fallback:
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+        else:
+            assert rel_l2(out, ref) <= BOUNDS["out"]
+            assert rel_l2(grad, expected) <= BOUNDS["dq"]
+
+
+@pytest.mark.parametrize("compile_op", [False, True], ids=["eager", "compiled"])
+def test_packed_attention_unaligned_backward(monkeypatch, compile_op):
+    q, k, v, dout = attention_inputs(256, 2, 2, 512)
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    assert packed_attention_supported(qkv) == packed_attention_available()
+    if not packed_attention_available():
+        if os.environ.get("PITHTRAIN_REQUIRE_PACKED_ATTENTION") == "1":
+            pytest.fail("Packed Hopper attention fell back to FA4")
+        pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
+
+    op = flash_attn_qkvpacked_func
+    if compile_op:
+        op = torch.compile(op, backend="aot_eager", fullgraph=True)
+    out = op(qkv, 0.04)
+    storage = dout.new_empty(dout.numel() + 1)
+    unaligned = storage[1:].view_as(out)
+    unaligned.copy_(dout)
+    aligned = unaligned.clone()
+    assert unaligned.is_contiguous() and unaligned.storage_offset() == 1
+    assert unaligned.data_ptr() % 16 != 0 and aligned.data_ptr() % 16 == 0
+
+    native_backward = torch.ops.flash_attn_3.bwd
+    pointers = []
+
+    def check_native_backward(grad_out, *args, **kwargs):
+        assert grad_out.is_contiguous() and grad_out.data_ptr() % 16 == 0
+        pointers.append(grad_out.data_ptr())
+        return native_backward(grad_out, *args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.flash_attn_3, "bwd", check_native_backward)
+    (expected,) = torch.autograd.grad(out, (qkv,), aligned, retain_graph=True)
+    (actual,) = torch.autograd.grad(out, (qkv,), unaligned)
+    assert len(pointers) == 2 and pointers[0] == aligned.data_ptr()
+    for got, want in zip(actual.chunk(3, dim=-1), expected.chunk(3, dim=-1), strict=True):
+        assert rel_l2(got, want) <= 5e-5
+
+
+@pytest.mark.parametrize("operand", ["qkv", "dout"])
+@pytest.mark.parametrize("compile_op", [False, True], ids=["eager", "compiled"])
+def test_packed_attention_singleton_stride(monkeypatch, operand, compile_op):
+    q, k, v, dout = attention_inputs(256, 2, 2, 512)
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    if not packed_attention_supported(qkv):
+        if os.environ.get("PITHTRAIN_REQUIRE_PACKED_ATTENTION") == "1":
+            pytest.fail("Packed Hopper attention fell back to FA4")
+        pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
+
+    op = flash_attn_qkvpacked_func
+    if compile_op:
+        op = torch.compile(op, backend="aot_eager", fullgraph=True)
+    expected_out = op(qkv, 0.04)
+    (expected_grad,) = torch.autograd.grad(expected_out, (qkv,), dout)
+
+    operand_tensor = qkv if operand == "qkv" else dout
+    strides = (1, *operand_tensor.stride()[1:])
+    odd = operand_tensor.detach().as_strided(operand_tensor.shape, strides)
+    assert odd.is_contiguous() and odd.stride(0) == 1 and odd.data_ptr() % 16 == 0
+    actual_qkv = odd.requires_grad_() if operand == "qkv" else qkv
+    actual_dout = odd if operand == "dout" else dout
+
+    native_forward, native_backward = torch.ops.flash_attn_3.fwd, torch.ops.flash_attn_3.bwd
+    calls = []
+
+    def check_forward(q, k, v, *args, **kwargs):
+        assert all(t.stride(0) == qkv.stride(0) for t in (q, k, v))
+        assert q.data_ptr() == actual_qkv.data_ptr()
+        calls.append("fwd")
+        return native_forward(q, k, v, *args, **kwargs)
+
+    def check_backward(grad_out, q, k, v, *args, **kwargs):
+        assert grad_out.stride(0) == dout.stride(0)
+        # AOTAutograd can canonicalize the incoming tangent before the custom op.
+        if not compile_op or operand != "dout":
+            assert grad_out.data_ptr() == actual_dout.data_ptr()
+        packed_parts = (q, k, v, kwargs["dq"], kwargs["dk"], kwargs["dv"])
+        assert all(t.stride(0) == qkv.stride(0) for t in packed_parts)
+        assert q.data_ptr() == actual_qkv.data_ptr()
+        calls.append("bwd")
+        return native_backward(grad_out, q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.flash_attn_3, "fwd", check_forward)
+    monkeypatch.setattr(torch.ops.flash_attn_3, "bwd", check_backward)
+    actual_out = op(actual_qkv, 0.04)
+    (actual_grad,) = torch.autograd.grad(actual_out, (actual_qkv,), actual_dout)
+    assert calls == ["fwd", "bwd"]
+    torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+    for got, want in zip(actual_grad.chunk(3, dim=-1), expected_grad.chunk(3, dim=-1), strict=True):
+        assert rel_l2(got, want) <= 5e-5

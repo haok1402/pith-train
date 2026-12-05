@@ -14,6 +14,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
+    packed_attention_available,
     stage_compile_options,
 )
 from pithtrain.models.interface import RoutingInfo
@@ -22,11 +23,15 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
-from pithtrain.operators.cp_head import cp_head
+from pithtrain.operators.cp_head import cp_head, cp_head_packed_qkv, pack_cp_head_qkv
 from pithtrain.operators.cp_ring import cp_ring_mla
 from pithtrain.operators.cp_sequence import cp_position_ids
 from pithtrain.operators.ep_dispatch import prepare_dispatch
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
@@ -278,6 +283,7 @@ class Glm4MoeLiteMoE(nn.Module):
 class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
+        self.packed_attention = not training.fp8 and packed_attention_available()
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -357,18 +363,28 @@ class Glm4MoeLiteAttention(nn.Module):
             case _:
                 kv = self.kv_b_proj(normed_kv).view(B, S, heads, nope + vdim)
                 k_nope, v = kv.split((nope, vdim), dim=-1)
-                q = torch.cat((q_nope, q_pe), dim=-1)
-                k = torch.cat((k_nope, k_pe.expand(-1, -1, heads, -1)), dim=-1)
-                match mode:
-                    case "head":
-                        attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
-                    case _ if cu_seqlens is not None:
-                        q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0).contiguous()
-                        opts = dict(softmax_scale=scale, causal=True)
-                        attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, **opts)
-                        attn_output = attn_output.unsqueeze(0)
-                    case _:
-                        attn_output = flash_attn_func(q, k, v.contiguous(), scale, causal=True)
+                k_pe = k_pe.expand(-1, -1, heads, -1)
+                parts = q_nope, q_pe, k_nope, k_pe, v
+                packed = self.packed_attention and cu_seqlens is None and self.q_head_dim == vdim
+                if packed:
+                    if mode == "head":
+                        send = pack_cp_head_qkv(parts, distributed.cp_size)
+                        attn_output = cp_head_packed_qkv(send, scale, group)
+                    else:
+                        qkv = torch.cat(parts, dim=-1)
+                        attn_output = flash_attn_qkvpacked_func(qkv, scale)
+                else:
+                    q, k = torch.cat(parts[:2], dim=-1), torch.cat(parts[2:4], dim=-1)
+                    match mode:
+                        case "head":
+                            attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
+                        case _ if cu_seqlens is not None:
+                            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0).contiguous()
+                            opts = dict(softmax_scale=scale, causal=True)
+                            attn_output = flash_attn_varlen_func(q, k, v, cu_seqlens, S, **opts)
+                            attn_output = attn_output.unsqueeze(0)
+                        case _:
+                            attn_output = flash_attn_func(q, k, v.contiguous(), scale, causal=True)
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output
