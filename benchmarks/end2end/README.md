@@ -66,3 +66,8 @@ directory use synthetic tokens by default.
 
 The 27B FP8 recipe checkpoints the first 60 token mixers and replays the MLP gate and up
 projections. The dense FP8 path selectively replays mixer projections and DeltaNet convolutions.
+
+To benchmark causal Delta-Matching attention on Hopper, set
+`training.fp8_attention = True` in the FP8 recipe before calling `launch(cfg)`.
+The default recipes use BF16 FlashAttention for the softmax layers and FP8 for
+the supported linear layers.
