@@ -24,8 +24,10 @@ from pithtrain.models import glm4_moe_lite
 from pithtrain.models.glm4_moe_lite import Glm4MoeLiteAttention, Glm4MoeLiteDecoderLayer
 from pithtrain.operators.cp_sequence import _zigzag_head_send, reorder_zigzag_head_receive
 from pithtrain.operators.delta_matching import (
+    attention_bwd,
     delta_matching_attn_from_peers,
     delta_matching_attn_func,
+    mla_split_fwd,
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.linear import BF16Linear
@@ -481,9 +483,9 @@ def test_delta_matching_mla_send_layout(peers, batch, seq, heads, offset):
         return pack_mla_zigzag_rotary_head_send(query, kv, latent, key_tail, coeffs, peers)
 
     inputs = query, kv, shared_key
-    options = (
-        {"cpp_wrapper": True, **stage_compile_options()} if seq == GLM_CP4_32K["S_local"] else None
-    )
+    options = {"emulate_precision_casts": False}
+    if seq == GLM_CP4_32K["S_local"]:
+        options.update(cpp_wrapper=True, **stage_compile_options())
     expected = torch.compile(unfused_send, fullgraph=True, dynamic=False, options=options)(
         *inputs, *coeff_storage
     )
@@ -567,6 +569,105 @@ def test_delta_matching_mla_send_stage_rounding(monkeypatch):
             event.key == "pithtrain::mla_rotary_head_send_pack" for event in trace.key_averages()
         )
         assert launched_inline == (not emulate)
+
+
+@pytest.mark.parametrize("backend", ["inductor", "aot_eager"])
+def test_delta_matching_cp1_stage_query_adjoint(monkeypatch, backend):
+    batch, seq, heads, dim, rope = 2, 4096, 20, 256, 64
+    generator = torch.Generator(device="cuda").manual_seed(306)
+
+    def sample(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+
+    probe = sample(1, 128, heads, dim)
+    require_delta_matching(probe, probe, probe)
+    monkeypatch.setattr(training, "fp8_attention", True)
+    monkeypatch.setattr(training, "Linear", BF16Linear, raising=False)
+    monkeypatch.setattr(distributed, "cp_size", 1, raising=False)
+
+    config = Glm4MoeLiteConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        first_k_dense_replace=1,
+        num_attention_heads=heads,
+        q_lora_rank=None,
+        qk_nope_head_dim=dim - rope,
+        qk_rope_head_dim=rope,
+        kv_lora_rank=512,
+        v_head_dim=dim,
+    )
+    with torch.random.fork_rng(devices=[probe.device]):
+        torch.manual_seed(306)
+        layer = Glm4MoeLiteDecoderLayer(config, 0).to(device=probe.device, dtype=probe.dtype)
+    hidden = sample(batch, seq, config.hidden_size).requires_grad_()
+    fused = backend == "inductor" and not inductor_config.emulate_precision_casts
+    # Power-of-two products are exact for the fused comparison. The fallbacks
+    # exercise rounding-sensitive products under their own compiler policy.
+    coefficient = 0.5 if fused else 0.70703125
+    coeffs = tuple(hidden.new_full((batch, seq, rope), coefficient) for _ in range(2))
+    tangents = tuple(sample(*hidden.shape) for _ in range(2))
+    variables = (hidden, *layer.self_attn.parameters())
+    stage_body = Glm4MoeLiteDecoderLayer._forward_stage1_compute.__wrapped__
+
+    class OrdinarySplitAdjoint(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, query, kv, query_tail, key_tail, scale):
+            output, *state = mla_split_fwd(query, kv, query_tail, key_tail, scale)
+            ctx.save_for_backward(*state)
+            ctx.scale = scale
+            return output
+
+        @staticmethod
+        def backward(ctx, grad):
+            dq, dk, dv = attention_bwd(grad, list(ctx.saved_tensors), ctx.scale)
+            return (
+                torch.nn.functional.pad(dq[..., :192], (0, 64)),
+                torch.cat((dk[..., :192], dv), dim=-1),
+                dq[..., 192:],
+                dk[..., 192:].sum(dim=2, keepdim=True),
+                None,
+            )
+
+    def ordinary_split(query, kv, query_tail, key_tail, rotary, scale):
+        return OrdinarySplitAdjoint.apply(query, kv, query_tail, key_tail, scale)
+
+    def ordinary_stage(value, rotary):
+        return stage_body(layer, value, rotary, None, None, use_inductor_mla_fusions=fused)
+
+    options = {"cpp_wrapper": True, **stage_compile_options()} if backend == "inductor" else None
+    reference = torch.compile(ordinary_stage, backend=backend, fullgraph=True, options=options)
+    actual = layer.forward_stage1_compute
+    if backend == "aot_eager":
+        actual = torch.compile(actual, backend=backend, fullgraph=True)
+
+    def run(entry):
+        normalized, residual, *_ = entry(hidden, coeffs)
+        outputs = (normalized, residual)
+        return outputs, torch.autograd.grad(outputs, variables, tangents)
+
+    with monkeypatch.context() as reference_patch:
+        if fused:
+            # Hold the optimized forward fixed while routing dQ through ordinary RoPE.
+            reference_patch.setattr(
+                glm4_moe_lite, "delta_matching_attn_from_mla_projections", ordinary_split
+            )
+        expected, expected_grads = run(reference)
+    run(actual)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+        outputs, grads = run(actual)
+    events = {event.key: event.count for event in trace.key_averages()}
+    assert events.get("pithtrain::delta_matching_query_projection_bwd", 0) == int(fused)
+    assert events.get("pithtrain::delta_matching_attn_bwd", 0) == int(not fused)
+    labels = (
+        "activation",
+        "residual",
+        "hidden gradient",
+        *dict(layer.self_attn.named_parameters()),
+    )
+    for label, expected_value, actual_value in zip(
+        labels, (*expected, *expected_grads), (*outputs, *grads), strict=True
+    ):
+        assert torch.equal(expected_value.view(torch.int16), actual_value.view(torch.int16)), label
 
 
 def test_delta_matching_strided_projections():

@@ -522,13 +522,13 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         replay_idx: torch.Tensor | None = None,
     ):
-        # Inline rotary skips the intermediate BF16 casts that Inductor can preserve.
+        # The fused rotary paths skip intermediate BF16 casts.
         return self._forward_stage1_compute(
             hidden_states,
             rotary_posemb,
             cu_seqlens,
             replay_idx,
-            use_inductor_mla_send=(
+            use_inductor_mla_fusions=(
                 not torch.compiler.is_compiling() and not inductor_config.emulate_precision_casts
             ),
         )
@@ -545,7 +545,7 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         cu_seqlens: torch.Tensor | None,
         replay_idx: torch.Tensor | None,
         *,
-        use_inductor_mla_send: bool,
+        use_inductor_mla_fusions: bool,
     ):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -553,8 +553,8 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
             hidden_states,
             rotary_posemb,
             cu_seqlens,
-            fuse_query_backward=True,
-            use_inductor_mla_send=use_inductor_mla_send,
+            fuse_query_backward=use_inductor_mla_fusions,
+            use_inductor_mla_send=use_inductor_mla_fusions,
         )
         hidden_states = residual + hidden_states
         residual = hidden_states
