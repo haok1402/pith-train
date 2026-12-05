@@ -15,6 +15,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch._inductor import config as inductor_config
 from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
 
 from pithtrain.contexts import distributed, training
@@ -521,13 +522,15 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         replay_idx: torch.Tensor | None = None,
     ):
-        # An enclosing compiler owns the lowering when it traces this entry point.
+        # Inline rotary skips the intermediate BF16 casts that Inductor can preserve.
         return self._forward_stage1_compute(
             hidden_states,
             rotary_posemb,
             cu_seqlens,
             replay_idx,
-            use_inductor_mla_send=not torch.compiler.is_compiling(),
+            use_inductor_mla_send=(
+                not torch.compiler.is_compiling() and not inductor_config.emulate_precision_casts
+            ),
         )
 
     @torch.compile(

@@ -8,6 +8,7 @@ import os
 import pytest
 import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
+from torch._inductor import config as inductor_config
 from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
 
 from pithtrain.contexts import distributed, training
@@ -549,13 +550,23 @@ def test_delta_matching_mla_send_stage_rounding(monkeypatch):
         fallback = torch.compile(layer.forward_stage1_compute, backend="aot_eager", fullgraph=True)
         staged, *_ = fallback(hidden, (coeff, coeff))
         assert torch.equal(staged[..., 1], hidden.new_full((batch, seq), 0.00390625))
+        pinned_reference = torch.compile(
+            layer.forward_stage1_compute,
+            fullgraph=True,
+            options={"cpp_wrapper": True, **stage_compile_options()},
+        )
+        expected, *_ = pinned_reference(hidden, (coeff, coeff))
         layer.forward_stage1_compute(hidden, (coeff, coeff))
         with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
-            inline, *_ = layer.forward_stage1_compute(hidden, (coeff, coeff))
-        assert torch.equal(inline[..., 1], hidden.new_full((batch, seq), 0.005523681640625))
-        assert any(
+            actual, *_ = layer.forward_stage1_compute(hidden, (coeff, coeff))
+        emulate = inductor_config.emulate_precision_casts
+        rounded = 0.00390625 if emulate else 0.005523681640625
+        assert torch.equal(actual[..., 1], hidden.new_full((batch, seq), rounded))
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        launched_inline = any(
             event.key == "pithtrain::mla_rotary_head_send_pack" for event in trace.key_averages()
         )
+        assert launched_inline == (not emulate)
 
 
 def test_delta_matching_strided_projections():
