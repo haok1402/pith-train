@@ -52,6 +52,7 @@ SM90_ONLY = {
     "delta_matching_fwd_sm90",
     "delta_matching_sm90",
     "group_indices_sm90",
+    "mla_send_pack_sm90",
     "fp8_rowwise_kmajor_sm90",
     "fp8_wgrad_sm90",
 }

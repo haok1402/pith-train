@@ -33,6 +33,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.cp_sequence import (
     exchange_zigzag_head_input,
+    exchange_zigzag_head_payload,
     exchange_zigzag_heads,
     zigzag_spans,
 )
@@ -48,6 +49,7 @@ from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_expert
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
 from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.mla_send_pack import pack_mla_zigzag_head_send
 from pithtrain.operators.ring_attention import mla_ring_attention_func, ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -356,6 +358,19 @@ class Glm4MoeLiteAttention(nn.Module):
 
         return rotate(q), rotate(k)
 
+    @staticmethod
+    def supports_projection_rotary_gradient(query, rotary_posemb):
+        batch, seq = query.shape[:2]
+        cos, sin = rotary_posemb
+        return cos.shape == sin.shape and all(
+            coeff.shape in ((1, seq, 64), (batch, seq, 64))
+            and coeff.dtype == query.dtype
+            and coeff.device == query.device
+            and coeff.is_contiguous()
+            and not coeff.requires_grad
+            for coeff in rotary_posemb
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -403,16 +418,35 @@ class Glm4MoeLiteAttention(nn.Module):
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
                 use_peer_layout = (
-                    exchange_heads and self.fp8_attention and torch.compiler.is_compiling()
+                    exchange_heads
+                    and self.fp8_attention
+                    and torch.compiler.is_compiling()
                     and (cp_size, B, S, self.num_heads, self.q_head_dim, self.v_head_dim)
                     == (4, 1, 8192, 20, 256, 256)
                     and delta_matching_supported(q, k, value_states)
                 )
-                if exchange_heads:
+                if (
+                    use_peer_layout
+                    and (self.qk_nope_head_dim, self.qk_rope_head_dim) == (192, 64)
+                    and self.supports_projection_rotary_gradient(projected_query, rotary_posemb)
+                    and all(tensor.is_contiguous() for tensor in (projected_query, kv, q_pe, k_pe))
+                ):
+                    send = pack_mla_zigzag_head_send(
+                        projected_query,
+                        kv,
+                        q_pe,
+                        k_pe,
+                        rotary_posemb,
+                        cp_size,
+                    )
+                    qkv = exchange_zigzag_head_payload(send, distributed.cp_group)
+                elif exchange_heads:
                     qkv = torch.cat((q, k, value_states), dim=-1)
                     if self.fp8_attention:
                         qkv = exchange_zigzag_head_input(
-                            qkv, distributed.cp_group, reorder=not use_peer_layout,
+                            qkv,
+                            distributed.cp_group,
+                            reorder=not use_peer_layout,
                         )
                     else:
                         qkv = exchange_zigzag_heads(qkv, distributed.cp_group, to_heads=True)
@@ -429,26 +463,27 @@ class Glm4MoeLiteAttention(nn.Module):
                         and cp_size == 1
                         and (B, S, self.num_heads) == (2, 4096, 20)
                         and (self.qk_nope_head_dim, self.qk_rope_head_dim) == (192, 64)
-                        and rotary_posemb[0].shape == rotary_posemb[1].shape
-                        and all(
-                            coeff.shape in ((1, S, 64), (B, S, 64))
-                            and coeff.dtype == q.dtype
-                            and coeff.device == q.device
-                            and coeff.is_contiguous()
-                            and not coeff.requires_grad
-                            for coeff in rotary_posemb
-                        )
+                        and self.supports_projection_rotary_gradient(q, rotary_posemb)
                     )
-                    if use_projection_grad and all(tensor.is_contiguous() for tensor in (projected_query, kv, q_pe, k_pe)):
+                    if use_projection_grad and all(
+                        tensor.is_contiguous() for tensor in (projected_query, kv, q_pe, k_pe)
+                    ):
                         attn_output = delta_matching_attn_from_mla_projections(
-                            projected_query, kv, q_pe, k_pe, rotary_posemb, self.softmax_scale,
+                            projected_query,
+                            kv,
+                            q_pe,
+                            k_pe,
+                            rotary_posemb,
+                            self.softmax_scale,
                         )
                     elif use_projection_grad:
                         attn_output = delta_matching_attn_with_query_projection_grad(
                             q, k, value_states, projected_query, rotary_posemb, self.softmax_scale
                         )
                     else:
-                        attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
+                        attn_output = delta_matching_attn_func(
+                            q, k, value_states, self.softmax_scale
+                        )
                 else:
                     attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
                 if exchange_heads:

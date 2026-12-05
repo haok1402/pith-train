@@ -11,7 +11,12 @@ from pithtrain.kernels import (
     delta_matching_peer_fwd,
 )
 
-__all__ = ["delta_matching_attn_func", "delta_matching_attn_from_mla_projections", "delta_matching_attn_with_query_projection_grad", "delta_matching_attn_from_peers"]
+__all__ = [
+    "delta_matching_attn_func",
+    "delta_matching_attn_from_mla_projections",
+    "delta_matching_attn_with_query_projection_grad",
+    "delta_matching_attn_from_peers",
+]
 
 
 @torch.library.custom_op("pithtrain::delta_matching_attn_fwd", mutates_args=(), device_types="cuda")
@@ -81,9 +86,14 @@ def backward(ctx, gradients):
 attention_fwd.register_autograd(backward, setup_context=setup_context)
 
 
-@torch.library.custom_op("pithtrain::delta_matching_peer_attn_bwd", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "pithtrain::delta_matching_peer_attn_bwd", mutates_args=(), device_types="cuda"
+)
 def peer_attention_bwd(
-    grad_out: torch.Tensor, state: list[torch.Tensor], softmax_scale: float, peers: int,
+    grad_out: torch.Tensor,
+    state: list[torch.Tensor],
+    softmax_scale: float,
+    peers: int,
 ) -> torch.Tensor:
     state_tuple = tuple(state)
     backward_state = delta_matching_bwd_prepare(grad_out, state_tuple)
@@ -96,7 +106,9 @@ def fake_peer_attention_bwd(grad_out, state, softmax_scale, peers):
     return grad_out.new_empty((peers, batch, 2, length // (2 * peers), heads, 3 * dim))
 
 
-@torch.library.custom_op("pithtrain::delta_matching_peer_attn_fwd", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "pithtrain::delta_matching_peer_attn_fwd", mutates_args=(), device_types="cuda"
+)
 def peer_attention_fwd(recv: torch.Tensor, softmax_scale: float) -> list[torch.Tensor]:
     return list(delta_matching_peer_fwd(recv, softmax_scale))
 
@@ -116,7 +128,9 @@ def setup_peer_context(ctx, inputs, output):
 
 
 def peer_backward(ctx, gradients):
-    return peer_attention_bwd(gradients[0], list(ctx.saved_tensors), ctx.softmax_scale, ctx.peers), None
+    return peer_attention_bwd(
+        gradients[0], list(ctx.saved_tensors), ctx.softmax_scale, ctx.peers
+    ), None
 
 
 peer_attention_fwd.register_autograd(peer_backward, setup_context=setup_peer_context)
@@ -129,10 +143,15 @@ def delta_matching_attn_from_peers(recv: torch.Tensor, softmax_scale: float) -> 
     return peer_attention_fwd(recv, softmax_scale)[0]
 
 
-@torch.library.custom_op("pithtrain::delta_matching_query_projection_bwd", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "pithtrain::delta_matching_query_projection_bwd", mutates_args=(), device_types="cuda"
+)
 def query_projection_bwd(
-    grad_out: torch.Tensor, state: list[torch.Tensor], softmax_scale: float,
-    cos: torch.Tensor, sin: torch.Tensor,
+    grad_out: torch.Tensor,
+    state: list[torch.Tensor],
+    softmax_scale: float,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     state_tuple = tuple(state)
     backward_state = delta_matching_bwd_prepare(grad_out, state_tuple)
@@ -147,15 +166,26 @@ def fake_query_projection_bwd(grad_out, state, softmax_scale, cos, sin):
     return grad_out.new_empty(grad_out.shape), grad_key, grad_value
 
 
-@torch.library.custom_op("pithtrain::delta_matching_mla_split_fwd", mutates_args=(), device_types="cuda")
+@torch.library.custom_op(
+    "pithtrain::delta_matching_mla_split_fwd", mutates_args=(), device_types="cuda"
+)
 def mla_split_fwd(
-    query: torch.Tensor, kv: torch.Tensor, query_tail: torch.Tensor, key_tail: torch.Tensor,
+    query: torch.Tensor,
+    kv: torch.Tensor,
+    query_tail: torch.Tensor,
+    key_tail: torch.Tensor,
     softmax_scale: float,
 ) -> list[torch.Tensor]:
     key_prefix, value = kv.split((192, 256), dim=-1)
-    return list(delta_matching_fwd(
-        query, key_prefix, value, softmax_scale, mla_tails=(query_tail, key_tail.squeeze(2)),
-    ))
+    return list(
+        delta_matching_fwd(
+            query,
+            key_prefix,
+            value,
+            softmax_scale,
+            mla_tails=(query_tail, key_tail.squeeze(2)),
+        )
+    )
 
 
 @mla_split_fwd.register_fake
@@ -175,7 +205,11 @@ class _MLASplitProjectionAttention(torch.autograd.Function):
     def backward(ctx, grad_out):
         cos, sin, *state = ctx.saved_tensors
         grad_query, grad_key, grad_value = query_projection_bwd(
-            grad_out, state, ctx.softmax_scale, cos, sin,
+            grad_out,
+            state,
+            ctx.softmax_scale,
+            cos,
+            sin,
         )
         grad_kv = torch.cat((grad_key[..., :192], grad_value), dim=-1)
         grad_key_tail = grad_key[..., 192:].sum(dim=2, keepdim=True)
@@ -183,14 +217,23 @@ class _MLASplitProjectionAttention(torch.autograd.Function):
 
 
 def delta_matching_attn_from_mla_projections(
-    query: torch.Tensor, kv: torch.Tensor, query_tail: torch.Tensor, key_tail: torch.Tensor,
-    rotary_posemb: tuple[torch.Tensor, torch.Tensor], softmax_scale: float,
+    query: torch.Tensor,
+    kv: torch.Tensor,
+    query_tail: torch.Tensor,
+    key_tail: torch.Tensor,
+    rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+    softmax_scale: float,
 ) -> torch.Tensor:
     """
     Consume 4K CP1 MLA projections and rotated tails without assembling BF16 Q or K.
     """
     return _MLASplitProjectionAttention.apply(
-        query, kv, query_tail.detach(), key_tail, *rotary_posemb, softmax_scale,
+        query,
+        kv,
+        query_tail.detach(),
+        key_tail,
+        *rotary_posemb,
+        softmax_scale,
     )
 
 
