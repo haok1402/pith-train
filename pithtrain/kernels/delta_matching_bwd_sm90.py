@@ -846,7 +846,7 @@ class PipelinedKeyValueGradients:
     def score_loop(self, tensors, resident, query_buffers, grad_buffers, score_buffers, score_store, barriers, score_released, coords, NUM_QUERIES: cutlass.Constexpr, tidx):
         mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, _, mDelta = tensors
         PEER_OUTPUT = len(mGradKey.shape) == 6
-        direct_delta = PEER_OUTPUT or (
+        ordinary_direct_delta = (
             len(mGradKey.shape) == 3 and NUM_QUERIES == 32768 // BLOCK_QUERY
             and 1 <= mGradKey.shape[0] <= 5 and mQueryScale.shape[0] == mKeyScale.shape[0]
         )
@@ -880,6 +880,11 @@ class PipelinedKeyValueGradients:
             probabilities = cute.make_rmem_tensor(shape, Float32)
             probability_grad = cute.make_rmem_tensor(shape, Float32)
             prob_rows, grad_rows = reshape_acc_to_mn(probabilities), reshape_acc_to_mn(probability_grad)
+            delta_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
+            if cutlass.const_expr(ordinary_direct_delta):
+                for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
+                    query_row = positions_rows[row_idx, 0][0]
+                    delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
             issue_multiply_tile(mma, mma_thread, probabilities, s_queries[None, None, query_stage], s_keys, False)
             lse_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
             for row_idx in cutlass.range_constexpr(cute.size(lse_rows)):
@@ -895,13 +900,13 @@ class PipelinedKeyValueGradients:
             if tidx % 32 == 0:
                 cute.arch.mbarrier_arrive(released + query_stage)
             log2_scales = ((query_scale * key_scales[0]) * LOG2_E, (query_scale * key_scales[1]) * LOG2_E)
-            delta_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
-            for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
-                query_row = positions_rows[row_idx, 0][0]
-                if cutlass.const_expr(direct_delta):
-                    delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
-                else:
-                    delta_rows[row_idx] = s_delta[query_row, 0, grad_stage]
+            if cutlass.const_expr(not ordinary_direct_delta):
+                for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
+                    query_row = positions_rows[row_idx, 0][0]
+                    if cutlass.const_expr(PEER_OUTPUT):
+                        delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
+                    else:
+                        delta_rows[row_idx] = s_delta[query_row, 0, grad_stage]
             warpgroup.wait_group(0)
             cute.arch.sync_warp()
             if tidx % 32 == 0:
