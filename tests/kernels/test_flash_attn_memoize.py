@@ -14,6 +14,7 @@ from pithtrain.kernels import (
     delta_matching_bwd_prepare,
     delta_matching_fwd,
     delta_matching_supported,
+    packed_attention_supported,
 )
 from pithtrain.operators import flash_attn_v4
 from pithtrain.operators.delta_matching import delta_matching_attn_func
@@ -246,6 +247,8 @@ def test_packed_attention_at_training_shapes(case):
     q, k, v, dout = attention_inputs(d, h, h, axes["seq"], batch=axes["B"])
     qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
     scale = d**-0.5
+    if not packed_attention_supported(qkv):
+        pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
     out, lse = flash_attn_v4.packed_mha_fwd(qkv, scale)
     (grad,) = torch.autograd.grad(out, (qkv,), dout)
     assert out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous()

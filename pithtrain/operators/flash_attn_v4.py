@@ -88,10 +88,7 @@ def flash_attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_s
 
 @torch.library.custom_op("pithtrain::packed_mha_fwd", mutates_args=())
 def packed_mha_fwd(qkv: torch.Tensor, softmax_scale: float) -> Tuple[torch.Tensor, torch.Tensor]:
-    if packed_attention_supported(qkv):
-        return packed_attention_fwd(qkv, softmax_scale)
-    q, k, v = qkv.chunk(3, dim=-1)
-    return mha_fwd(q, k, v.contiguous(), softmax_scale, True, None, None, None)
+    return packed_attention_fwd(qkv, softmax_scale)
 
 
 @packed_mha_fwd.register_fake
@@ -104,11 +101,7 @@ def _(qkv: torch.Tensor, softmax_scale: float):
 def packed_mha_bwd(
     qkv: torch.Tensor, o: torch.Tensor, lse: torch.Tensor, do: torch.Tensor, softmax_scale: float
 ) -> torch.Tensor:
-    if packed_attention_supported(qkv):
-        return packed_attention_bwd(qkv, o, lse, do, softmax_scale)
-    q, k, v = qkv.chunk(3, dim=-1)
-    dq, dk, dv, _ = mha_bwd(q, k, v.contiguous(), o, lse, do, softmax_scale, True, None, None, None)
-    return torch.cat((dq, dk, dv), dim=-1)
+    return packed_attention_bwd(qkv, o, lse, do, softmax_scale)
 
 
 @packed_mha_bwd.register_fake
@@ -138,8 +131,11 @@ def flash_attn_qkvpacked_func(qkv: torch.Tensor, softmax_scale: float) -> torch.
     """
     Causal MHA on BSHD QKV concatenated along the last dimension, with equal Q, K and V widths.
     """
-    o, _ = packed_mha_fwd(qkv, softmax_scale)
-    return o
+    if packed_attention_supported(qkv):
+        o, _ = packed_mha_fwd(qkv, softmax_scale)
+        return o
+    q, k, v = qkv.chunk(3, dim=-1)
+    return flash_attn_func(q, k, v.contiguous(), softmax_scale, causal=True)
 
 
 @torch.library.custom_op("pithtrain::flash_attn4_varlen_fwd", mutates_args=())

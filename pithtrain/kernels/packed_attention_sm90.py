@@ -13,11 +13,16 @@ __all__ = ["packed_attention_available_sm90", "packed_attention_fwd_sm90", "pack
 @cache
 def packed_attention_available_sm90() -> bool:
     try:
+        flags = import_module("flash_attn_3.flash_attn_config").CONFIG["build_flags"]
+        if flags["FLASHATTENTION_DISABLE_BACKWARD"] or flags["FLASHATTENTION_DISABLE_HDIM256"]:
+            return False
         import_module("flash_attn_3._C")
-    except (ImportError, OSError):
+        ops = torch.ops.flash_attn_3
+        fwd_args = {arg.name for arg in ops.fwd.default._schema.arguments}
+        bwd_args = {arg.name for arg in ops.bwd.default._schema.arguments}
+    except (ImportError, OSError, AttributeError, KeyError):
         return False
-    ops = torch.ops.flash_attn_3
-    return hasattr(ops, "fwd") and hasattr(ops, "bwd")
+    return {"softmax_scale", "is_causal", "num_splits"} <= fwd_args and {"dq", "dk", "dv", "softmax_scale", "is_causal"} <= bwd_args
 
 
 def packed_attention_fwd_sm90(qkv: torch.Tensor, softmax_scale: float) -> tuple[torch.Tensor, torch.Tensor]:
