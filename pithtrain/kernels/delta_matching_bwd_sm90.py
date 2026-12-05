@@ -850,6 +850,15 @@ class PipelinedKeyValueGradients:
             len(mGradKey.shape) == 3 and NUM_QUERIES == 32768 // BLOCK_QUERY
             and 1 <= mGradKey.shape[0] <= 5 and mQueryScale.shape[0] == mKeyScale.shape[0]
         )
+        early_peer_delta = False
+        if cutlass.const_expr(PEER_OUTPUT):
+            peers, batch, _, block, heads, dim = mGradKey.shape
+            early_peer_delta = (
+                (peers, batch, block, dim) == (4, 1, 4096, 256)
+                and heads in (2, 3) and mGradKey.stride[3] == 3 * 5 * dim
+                and mQueryScale.shape[0] == mKeyScale.shape[0]
+            )
+        early_direct_delta = ordinary_direct_delta or early_peer_delta
         key_block_idx, query_head_idx, key_head_idx = coords
         s_keys, s_values = resident
         s_queries, _, s_lse = query_buffers
@@ -881,7 +890,7 @@ class PipelinedKeyValueGradients:
             probability_grad = cute.make_rmem_tensor(shape, Float32)
             prob_rows, grad_rows = reshape_acc_to_mn(probabilities), reshape_acc_to_mn(probability_grad)
             delta_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
-            if cutlass.const_expr(ordinary_direct_delta):
+            if cutlass.const_expr(early_direct_delta):
                 for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
                     query_row = positions_rows[row_idx, 0][0]
                     delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
@@ -900,7 +909,7 @@ class PipelinedKeyValueGradients:
             if tidx % 32 == 0:
                 cute.arch.mbarrier_arrive(released + query_stage)
             log2_scales = ((query_scale * key_scales[0]) * LOG2_E, (query_scale * key_scales[1]) * LOG2_E)
-            if cutlass.const_expr(not ordinary_direct_delta):
+            if cutlass.const_expr(not early_direct_delta):
                 for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
                     query_row = positions_rows[row_idx, 0][0]
                     if cutlass.const_expr(PEER_OUTPUT):
