@@ -402,8 +402,8 @@ def test_delta_matching_peer_layout(peers, batch):
     assert torch.equal(expected_grad.view(torch.int16), actual_grad.view(torch.int16))
 
 
-@pytest.mark.parametrize(("peers", "batch"), [(3, 2), (4, 1)])
-def test_delta_matching_mla_send_layout(peers, batch):
+@pytest.mark.parametrize(("peers", "batch", "offset"), [(3, 2, 0), (4, 1, 0), (4, 1, 1)])
+def test_delta_matching_mla_send_layout(peers, batch, offset):
     generator = torch.Generator(device="cuda").manual_seed(305)
     seq, heads = 128, 2 * peers
 
@@ -414,9 +414,17 @@ def test_delta_matching_mla_send_layout(peers, batch):
     require_delta_matching(query, query, query)
     kv = sample((batch, seq, heads, 448)).requires_grad_()
     shared_key = sample((batch, seq, 1, 64)).requires_grad_()
-    coeffs = sample((batch, seq, 64)), sample((batch, seq, 64))
+    coeff_storage = tuple(sample((batch * seq * 64 + offset,)) for _ in range(2))
 
-    def send(query, kv, shared_key, fuse):
+    def get_coeffs(cos, sin):
+        return cos[offset:].view(batch, seq, 64), sin[offset:].view(batch, seq, 64)
+
+    coeffs = get_coeffs(*coeff_storage)
+    assert all(coeff.is_contiguous() and coeff.data_ptr() % 16 == 2 * offset for coeff in coeffs)
+
+    def send(query, kv, shared_key, cos, sin, fuse):
+        # Form the offset views inside the compiled graph.
+        coeffs = get_coeffs(cos, sin)
         query_tail, key_tail = Glm4MoeLiteAttention.apply_rotary_pairs(
             query[..., 192:], shared_key, coeffs
         )
@@ -436,7 +444,10 @@ def test_delta_matching_mla_send_layout(peers, batch):
 
     inputs = query, kv, shared_key
     compiled = torch.compile(send, fullgraph=True, dynamic=False)
-    expected, actual = compiled(*inputs, False), compiled(*inputs, True)
+    expected, actual = (
+        compiled(*inputs, *coeff_storage, False),
+        compiled(*inputs, *coeff_storage, True),
+    )
     grad = sample(expected.shape)
     assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
     for before, after in zip(

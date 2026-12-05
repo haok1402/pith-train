@@ -46,10 +46,14 @@ def mla_send_pack_bwd(grad, cos, sin):
     seq = 2 * block
     if not all(
         coeff.shape in ((1, seq, 64), (batch, seq, 64)) and coeff.dtype == grad.dtype
-        and coeff.device == grad.device and coeff.is_contiguous() and coeff.data_ptr() % 16 == 0
+        and coeff.device == grad.device and coeff.is_contiguous()
         for coeff in (cos, sin)
     ):
-        raise ValueError("MLA send adjoint requires aligned BF16 rotary coefficients")
+        raise ValueError("MLA send adjoint requires contiguous BF16 rotary coefficients on the payload device")
+    if cos.data_ptr() % 16:
+        cos = cos.clone()
+    if sin.data_ptr() % 16:
+        sin = sin.clone()
     grad = grad.contiguous()
     if grad.data_ptr() % 16:
         grad = grad.clone()
