@@ -26,8 +26,8 @@ training.global_batch_size = 64
 training.sequence_length = 32768
 training.moe_load_balance_type = "global-batch"
 training.moe_load_balance_coef = 1e-3
-# Context-parallel MLA uses BF16 ring attention.
 training.fp8 = True
+training.fp8_attention = True
 training.benchmark = True
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ training.sequence_length = 32768
 training.moe_load_balance_type = "global-batch"
 training.moe_load_balance_coef = 1e-3
 training.fp8 = False
+training.mla_cp_backend = "head_exchange"
 training.benchmark = True
 
 if __name__ == "__main__":
