@@ -682,7 +682,7 @@ class PipelinedKeyValueGradients:
             cpasync.CopyBulkTensorTileS2GOp(), score_tensor, make_operand_layout(BLOCK_QUERY, self.tile_keys),
             (BLOCK_QUERY, self.tile_keys),
         )
-        tensors = (mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, mGradValue)
+        tensors = (mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, mGradValue, mDelta)
         copies = ((key_copy, value_copy), query_copies, grad_copies, score_store)
         self.kernel(tensors, copies, N // BLOCK_QUERY).launch(
             grid=(H * (N // self.tile_keys), 1, 1), block=(self.num_threads, 1, 1),
@@ -695,7 +695,7 @@ class PipelinedKeyValueGradients:
         tile_idx, _, _ = cute.arch.block_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         warp_group = warp // 4
-        mQueryScale, mKeyScale, _, _, _, _, _ = tensors
+        mQueryScale, mKeyScale, _, _, _, _, _, _ = tensors
         H = cute.size(mQueryScale, mode=[0])
         section = tile_idx // (NUM_QUERIES * self.head_section)
         tile_in_section = tile_idx % (NUM_QUERIES * self.head_section)
@@ -818,7 +818,7 @@ class PipelinedKeyValueGradients:
 
     @cute.jit
     def score_loop(self, tensors, resident, query_buffers, grad_buffers, score_buffers, score_store, barriers, score_released, coords, NUM_QUERIES: cutlass.Constexpr, tidx):
-        mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, _ = tensors
+        mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, _, mDelta = tensors
         PEER_OUTPUT = len(mGradKey.shape) == 6
         key_block_idx, query_head_idx, key_head_idx = coords
         s_keys, s_values = resident
@@ -867,7 +867,11 @@ class PipelinedKeyValueGradients:
             log2_scales = ((query_scale * key_scales[0]) * LOG2_E, (query_scale * key_scales[1]) * LOG2_E)
             delta_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
             for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
-                delta_rows[row_idx] = s_delta[positions_rows[row_idx, 0][0], 0, grad_stage]
+                query_row = positions_rows[row_idx, 0][0]
+                if cutlass.const_expr(PEER_OUTPUT):
+                    delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
+                else:
+                    delta_rows[row_idx] = s_delta[query_row, 0, grad_stage]
             warpgroup.wait_group(0)
             cute.arch.sync_warp()
             if tidx % 32 == 0:
@@ -914,7 +918,7 @@ class PipelinedKeyValueGradients:
 
     @cute.jit
     def gradient_loop(self, tensors, query_buffers, grad_buffers, score_buffers, s_grad_value, barriers, score_released, coords, NUM_QUERIES: cutlass.Constexpr, tidx, consumer_idx):
-        _, mKeyScale, _, mGradScale, _, mGradKey, mGradValue = tensors
+        _, mKeyScale, _, mGradScale, _, mGradKey, mGradValue, _ = tensors
         key_block_idx, query_head_idx, key_head_idx = coords
         _, s_queries_t, _ = query_buffers
         _, s_grads_t, _ = grad_buffers
