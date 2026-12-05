@@ -108,7 +108,7 @@ def issue_multiply_tile(mma, mma_thread, acc_product, left_operand, s_right, acc
     right = mma_thread.make_fragment_B(mma_thread.partition_B(s_right))  # (MMA, MMA_N, MMA_K)
     warpgroup.fence()
     # Keep the per-issue accumulator flag local to this region.
-    atom = cute.make_mma_atom(mma.reduce_op)
+    atom = cute.make_mma_atom(mma.op)
     atom.set(warpgroup.Field.ACCUMULATE, accumulate)
     for col_idx in cutlass.range_constexpr(cute.size(left, mode=[2])):
         cute.gemm(atom, acc_product, left[None, None, col_idx], right[None, None, col_idx], acc_product)

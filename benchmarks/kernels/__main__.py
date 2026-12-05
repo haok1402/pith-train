@@ -275,9 +275,7 @@ def delta_matching_ops(axes: dict, gen: torch.Generator) -> dict[str, Op]:
     flops = flash_attn_memoize_flops(axes)
     return {
         "delta_matching_fwd": Op(lambda: delta_matching_fwd(query, key, value, scale), flops),
-        "delta_matching_bwd_prepare": Op(
-            lambda: delta_matching_bwd_prepare(grad, state), flops
-        ),
+        "delta_matching_bwd_prepare": Op(lambda: delta_matching_bwd_prepare(grad, state), flops),
         "delta_matching_bwd": Op(
             lambda: delta_matching_bwd(grad, state, correction, scale), 3 * flops
         ),

@@ -15,7 +15,6 @@ from pithtrain.operators.delta_matching import delta_matching_attn_func
 from tests.kernels.cases import params
 from tests.kernels.common import flash_attn_memoize_reference
 
-
 FP32_BOUNDS = (0.08, 0.12, 0.12, 0.08)
 
 
