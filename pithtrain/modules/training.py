@@ -31,6 +31,7 @@ from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
+from pithtrain.pipeline.dualpipev import layer_partition
 
 __all__ = [
     "Prepare",
@@ -227,6 +228,12 @@ class TrainingCfg(SlottedDefault):
     Delta-Matching and latent ring otherwise.
     """
 
+    mla_pipeline_layers: tuple[int, ...] | None = None
+    """
+    GLM trunk layer counts in execution order, one per DualPipeV chunk.
+    Chunks in a PP rank's pair must differ by at most one layer.
+    """
+
     fp8_shard_cache_bytes: int = 0
     """
     Rank-local byte budget for caching FP8 parameter shards in direct FSDP2.
@@ -365,9 +372,25 @@ def setup_model(cfg: TrainingCfg) -> None:
         if cfg.fp8_attention and cp_size > 1 and backend != "head_exchange":
             raise ValueError("Context-parallel GLM Delta-Matching requires head exchange")
         module_config.mla_cp_backend = backend
+        if cfg.mla_pipeline_layers is not None:
+            sizes = cfg.mla_pipeline_layers
+            stage_count = 2 * distributed.pp_size
+            if any(not isinstance(size, int) or size <= 0 for size in sizes):
+                raise ValueError("mla_pipeline_layers must contain positive integer layer counts")
+            try:
+                layer_partition(module_config.num_hidden_layers, stage_count, 0, sizes)
+            except AssertionError as exc:
+                raise ValueError(
+                    f"mla_pipeline_layers={sizes} must partition {module_config.num_hidden_layers} "
+                    f"trunk layers across {stage_count} chunks with at most one layer difference "
+                    "within each DualPipeV pair"
+                ) from exc
+            module_config.mla_pipeline_layers = sizes
     else:
         if cfg.mla_cp_backend is not None:
             raise ValueError("mla_cp_backend is only supported by GLM-4.7-Flash")
+        if cfg.mla_pipeline_layers is not None:
+            raise ValueError("mla_pipeline_layers is only supported by GLM-4.7-Flash")
         if cfg.fp8_attention and (
             model_type not in ("qwen3_5_text", "qwen3_5_moe_text") or cp_size != 1
         ):
