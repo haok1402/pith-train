@@ -601,10 +601,7 @@ def test_delta_matching_cp1_stage_query_adjoint(monkeypatch, backend):
         layer = Glm4MoeLiteDecoderLayer(config, 0).to(device=probe.device, dtype=probe.dtype)
     hidden = sample(batch, seq, config.hidden_size).requires_grad_()
     fused = backend == "inductor" and not inductor_config.emulate_precision_casts
-    # Power-of-two products are exact for the fused comparison. The fallbacks
-    # exercise rounding-sensitive products under their own compiler policy.
-    coefficient = 0.5 if fused else 0.70703125
-    coeffs = tuple(hidden.new_full((batch, seq, rope), coefficient) for _ in range(2))
+    coeffs = tuple(hidden.new_full((batch, seq, rope), 0.70703125) for _ in range(2))
     tangents = tuple(sample(*hidden.shape) for _ in range(2))
     variables = (hidden, *layer.self_attn.parameters())
     stage_body = Glm4MoeLiteDecoderLayer._forward_stage1_compute.__wrapped__
