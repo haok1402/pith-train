@@ -27,7 +27,7 @@ training.sequence_length = 4096
 training.moe_load_balance_type = "global-batch"
 training.moe_load_balance_coef = 1e-3
 training.fp8 = False
-training.mla_pipeline_layers = (10, 13, 13, 11)
+training.pp_layout = (10, 13, 13, 11)
 training.benchmark = True
 
 if __name__ == "__main__":

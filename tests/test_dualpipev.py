@@ -286,7 +286,7 @@ def main(model_name: str):
         config.num_hidden_layers = min(config.num_hidden_layers, 8)
         config.vocab_size = 8192
         if backend := os.environ.get("MLA_CP_BACKEND"):
-            config.mla_cp_backend = backend
+            config.cp_mode = backend
     else:
         raise ValueError(f"Unsupported model: {model_name}")
     # GLM-4.7's MTP layer takes the next tokens as a second input and adds a second output.
