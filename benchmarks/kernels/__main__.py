@@ -257,6 +257,33 @@ def fp8_gemm_dense_ops(axes: dict, gen: torch.Generator) -> dict:
     }
 
 
+def delta_matching_ops(axes: dict, gen: torch.Generator) -> dict[str, Op]:
+    """
+    Time the FP8 forward, matched correction and gradient products separately.
+    """
+    from pithtrain.kernels import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd
+
+    batch, length, dim = axes["B"], axes["Sq"], axes["D"]
+    query = randn(batch, length, axes["Hq"], dim, gen=gen)
+    key = randn(batch, length, axes["Hkv"], dim, gen=gen)
+    value = randn(batch, length, axes["Hkv"], dim, gen=gen)
+    grad = randn(batch, length, axes["Hq"], dim, gen=gen)
+    scale = dim**-0.5
+    _, *saved = delta_matching_fwd(query, key, value, scale)
+    state = tuple(saved)
+    correction = delta_matching_bwd_prepare(grad, state)
+    flops = flash_attn_memoize_flops(axes)
+    return {
+        "delta_matching_fwd": Op(lambda: delta_matching_fwd(query, key, value, scale), flops),
+        "delta_matching_bwd_prepare": Op(
+            lambda: delta_matching_bwd_prepare(grad, state), flops
+        ),
+        "delta_matching_bwd": Op(
+            lambda: delta_matching_bwd(grad, state, correction, scale), 3 * flops
+        ),
+    }
+
+
 def flash_attn_memoize_ops(axes: dict, gen: torch.Generator) -> dict:
     """
     FA4 forward and backward, with the strided views of the ring steps.
@@ -375,6 +402,7 @@ OPS = dict(
     fp8_clamped_swiglu_quant=activation_ops(clamped=True),
     bf16_expert_gemm=bf16_expert_gemm_ops,
     fp8_weight_quant=fp8_weight_quant_ops,
+    delta_matching=delta_matching_ops,
     flash_attn_memoize=flash_attn_memoize_ops,
     gated_delta_rule_pinned=gated_delta_rule_pinned_ops,
     causal_conv1d=causal_conv1d_ops,

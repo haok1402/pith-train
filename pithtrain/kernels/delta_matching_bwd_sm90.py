@@ -270,12 +270,14 @@ def choose_score_scale(amax, s_amax, tidx, max_weight, query_scale, CONSUMERS: c
 @cute.jit
 def store_score_operands(probabilities, score_grad, coords, s_probability, s_score_grad, mScoreGrad, score_head_idx, key_start, scale):
     rcp = cute.arch.rcp_approx(scale) if scale > 0.0 else Float32(0.0)
+    score_base = mScoreGrad.iterator + Int64(score_head_idx) * mScoreGrad.stride[0]
+    score_tile = cute.make_tensor(score_base, cute.make_layout(mScoreGrad.shape[1:], stride=mScoreGrad.stride[1:]))
     for elem_idx in cutlass.range_constexpr(cute.size(probabilities)):
         row_idx, col_idx = coords[elem_idx]
         s_probability[col_idx, row_idx] = cute.arch.fmin(probabilities[elem_idx], 448.0).to(Float8E4M3FN)
         grad_code = (score_grad[elem_idx] * rcp).to(Float8E4M3FN)
         s_score_grad[col_idx, row_idx] = grad_code
-        mScoreGrad[score_head_idx, row_idx, key_start + col_idx] = grad_code
+        score_tile[row_idx, key_start + col_idx] = grad_code
     cute.arch.fence_proxy("async.shared", space="cta")
     cute.arch.barrier(barrier_id=1, number_of_threads=256)
 
