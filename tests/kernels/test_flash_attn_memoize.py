@@ -15,8 +15,13 @@ from pithtrain.kernels import (
     delta_matching_fwd,
     delta_matching_supported,
 )
+from pithtrain.operators import flash_attn_v4
 from pithtrain.operators.delta_matching import delta_matching_attn_func
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
 
@@ -224,6 +229,57 @@ def glm_delta_cases():
         if model in entry.id and entry.values[0]["axes"]["Hq"] % entry.values[0]["axes"]["cp"] == 0
     ]
     return dense + head_exchange
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        entry
+        for entry in params("ring_attention")
+        if "glm-4.7-flash" in entry.id
+        and entry.values[0]["axes"]["Hq"] % entry.values[0]["axes"]["cp"] == 0
+    ],
+)
+def test_packed_attention_at_training_shapes(case):
+    axes = case["axes"]
+    d, h = axes["D"], axes["Hq"] // axes["cp"]
+    q, k, v, dout = attention_inputs(d, h, h, axes["seq"], batch=axes["B"])
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    scale = d**-0.5
+    out, lse = flash_attn_v4.packed_mha_fwd(qkv, scale)
+    (grad,) = torch.autograd.grad(out, (qkv,), dout)
+    assert out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous()
+    assert lse.shape == (axes["B"], h, axes["seq"]) and lse.dtype == torch.float32
+    assert grad.shape == qkv.shape and grad.dtype == qkv.dtype and grad.is_contiguous()
+    for b in range(axes["B"]):
+        reference = flash_attn_memoize_reference(q[b], k[b], v[b], scale, True, dout=dout[b])
+        dq, dk, dv = grad[b].split(d, dim=-1)
+        check_attention(case, dict(out=out[b], lse=lse[b], dq=dq, dk=dk, dv=dv), reference)
+
+
+@pytest.mark.parametrize("force_fallback", [False, True])
+def test_packed_attention_compiled_backward(monkeypatch, force_fallback):
+    if force_fallback:
+        monkeypatch.setattr(flash_attn_v4, "packed_attention_supported", lambda _: False)
+    q, k, v, dout = attention_inputs(256, 2, 2, 512)
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    compiled = torch.compile(flash_attn_qkvpacked_func, backend="aot_eager", fullgraph=True)
+    out = compiled(qkv, 0.04)
+    q_view, k_view, v_view = qkv.chunk(3, dim=-1)
+    ref = flash_attn_func(q_view, k_view, v_view.contiguous(), 0.04, causal=True)
+    for grad_out in (
+        dout,
+        dout.transpose(-1, -2).contiguous().transpose(-1, -2),
+        torch.ones((), device=qkv.device, dtype=qkv.dtype).expand_as(out),
+    ):
+        (grad,) = torch.autograd.grad(out, (qkv,), grad_out, retain_graph=True)
+        (expected,) = torch.autograd.grad(ref, (qkv,), grad_out, retain_graph=True)
+        if force_fallback:
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            torch.testing.assert_close(grad, expected, rtol=0, atol=0)
+        else:
+            assert rel_l2(out, ref) <= BOUNDS["out"]
+            assert rel_l2(grad, expected) <= BOUNDS["dq"]
 
 
 @pytest.mark.parametrize("case", glm_delta_cases())
