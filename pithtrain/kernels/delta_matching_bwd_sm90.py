@@ -1161,9 +1161,14 @@ class PipelinedQueryGradients:
 
     @cute.jit
     def __call__(self, mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_scale: cutlass.Constexpr, stream, mCos=None, mSin=None):
+        sliced_peer_output = False
         if cutlass.const_expr(len(mGradQuery.shape) == 6):
             peers, batch, _, block, heads, D = mGradQuery.shape
             H, N = batch * heads, 2 * peers * block
+            sliced_peer_output = (
+                (peers, batch, block, D) == (4, 1, 4096, 256)
+                and heads in (2, 3) and mGradQuery.stride[3] == 3 * 5 * D
+            )
         elif cutlass.const_expr(mCos is None):
             H, N, D = mGradQuery.shape
         else:
@@ -1171,7 +1176,10 @@ class PipelinedQueryGradients:
         head_group = H // cute.size(mKeyT, mode=[0])
         copies = make_operand_tma(mScoreGrad, BLOCK_QUERY, self.tile_keys), make_operand_tma(mKeyT, D, self.tile_keys)
         query_blocks = N // BLOCK_QUERY
-        descending = len(mGradQuery.shape) == 3 and mCos is None and N >= 32768 and H == cute.size(mKeyT, mode=[0])
+        descending = (
+            (len(mGradQuery.shape) == 3 or sliced_peer_output) and mCos is None
+            and N >= 32768 and H == cute.size(mKeyT, mode=[0])
+        )
         grid = (H, query_blocks, 1) if cutlass.const_expr(descending) else (query_blocks, H, 1)
         self.kernel(mScoreScale, mGradQuery, copies, head_group, query_blocks, softmax_scale, mCos, mSin, descending).launch(
             grid=grid, block=(self.num_threads, 1, 1), stream=stream, min_blocks_per_mp=2,
