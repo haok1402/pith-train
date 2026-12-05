@@ -149,6 +149,7 @@ class Glm4MoeLiteMLP(nn.Module):
 class Glm4MoeLiteExperts(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig, num_experts: int):
         super().__init__()
+        self.recompute_preact = getattr(config, "glm_recompute_expert_preact", False)
         hidden_size = config.hidden_size
         intermediate_size = config.moe_intermediate_size
         self.top_k = getattr(config, "num_experts_per_tok", num_experts)
@@ -194,7 +195,11 @@ class Glm4MoeLiteExperts(nn.Module):
             from pithtrain.operators.bf16_experts import bf16_swiglu_experts
 
             args = (gathered, expert_idxs, expand_idx, self.top_k)
-            return bf16_swiglu_experts(self.gate_proj, self.up_proj, self.down_proj, *args), None
+            out = bf16_swiglu_experts(
+                self.gate_proj, self.up_proj, self.down_proj, *args,
+                recompute_preact=self.recompute_preact,
+            )
+            return out, None
         G = self.gate_proj.num_groups
         x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(gathered, expert_idxs, G, expand_idx, expert_counts)  # fmt: skip
         # self.forward, not self(...): calling the module re-enters FSDP's input cast.

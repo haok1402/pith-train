@@ -123,6 +123,7 @@ class BF16SwiGLUExpertsFunc(torch.autograd.Function):
         max_slots: int,
         act_params: tuple,
         cu_seqlens_host: list[int] | None,
+        recompute_preact: bool,
     ) -> torch.Tensor:
         cu_seqlens = maps.cu_seqlens
         preact, h = bf16_expert_gate_up_fwd(
@@ -133,7 +134,7 @@ class BF16SwiGLUExpertsFunc(torch.autograd.Function):
         # The received tokens (and grad_out in backward) come from the comm stream and are read
         # by the deferred wgrad on this stream; without this the next all-to-all could reuse them.
         gathered.record_stream(torch.cuda.current_stream())
-        ctx.save_for_backward(gathered, preact)
+        ctx.save_for_backward(gathered, None if recompute_preact else preact)
         ctx.weights = (w_gate, w_up, w_down)
         ctx.maps, ctx.wgrad_targets, ctx.max_slots = maps, wgrad_targets, max_slots
         ctx.act_params, ctx.cu_seqlens_host = act_params, cu_seqlens_host
@@ -148,6 +149,11 @@ class BF16SwiGLUExpertsFunc(torch.autograd.Function):
         w_gate, w_up, w_down = ctx.weights
         maps = ctx.maps
         cu_seqlens = maps.cu_seqlens
+        if preact is None:
+            preact, h = bf16_expert_gate_up_fwd(
+                gathered, w_gate, w_up, cu_seqlens, maps.a_idx, None, ctx.act_params
+            )
+            del h
         grad_out = grad_out.contiguous()
         grad_out.record_stream(torch.cuda.current_stream())
         grad_preact, h, is_grad_preact_swapped = bf16_expert_down_dgrad(
@@ -200,6 +206,7 @@ class BF16SwiGLUExpertsFunc(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -211,6 +218,8 @@ def bf16_swiglu_experts(
     expert_idxs: torch.Tensor,
     expand_idx: torch.Tensor | None,
     top_k: int,
+    *,
+    recompute_preact: bool = False,
 ) -> torch.Tensor:
     """
     down_proj(silu(gate(x)) * up(x)) per expert for the slots of the received tokens, x =
@@ -243,6 +252,7 @@ def bf16_swiglu_experts(
         min(top_k, G),
         (),
         None,
+        recompute_preact,
     )
 
 
@@ -289,4 +299,5 @@ def bf16_clamped_swiglu_experts(
         min(top_k, G),
         (alpha, limit),
         cu_seqlens_host,
+        False,
     )

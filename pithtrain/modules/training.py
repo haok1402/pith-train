@@ -234,6 +234,11 @@ class TrainingCfg(SlottedDefault):
     Chunks in a PP rank's pair must differ by at most one layer.
     """
 
+    glm_recompute_expert_preact: bool = False
+    """
+    Replay the BF16 GLM expert gate/up projection during backward to save preactivations.
+    """
+
     fp8_shard_cache_bytes: int = 0
     """
     Rank-local byte budget for caching FP8 parameter shards in direct FSDP2.
@@ -372,6 +377,7 @@ def setup_model(cfg: TrainingCfg) -> None:
         if cfg.fp8_attention and cp_size > 1 and backend != "head_exchange":
             raise ValueError("Context-parallel GLM Delta-Matching requires head exchange")
         module_config.mla_cp_backend = backend
+        module_config.glm_recompute_expert_preact = cfg.glm_recompute_expert_preact
         if cfg.mla_pipeline_layers is not None:
             sizes = cfg.mla_pipeline_layers
             stage_count = 2 * distributed.pp_size
