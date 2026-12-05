@@ -610,6 +610,7 @@ def entry() -> None:
     parser.add_argument(
         "--pp-layout", type=int, nargs="+", help="Decoder layers per DualPipeV chunk"
     )
+    parser.add_argument("--cp-mode", choices=("ring", "head_exchange"), default="ring")
     parser.add_argument("--model", type=str, choices=models, required=True)
     parsed = parser.parse_args()
 
@@ -620,6 +621,7 @@ def entry() -> None:
     cfg.distributed.context_parallel_size = parsed.cp_size
 
     setup_distributed(cfg)
+    training.cp_mode = parsed.cp_mode
     main(parsed.model, tuple(parsed.pp_layout) if parsed.pp_layout is not None else None)
 
 

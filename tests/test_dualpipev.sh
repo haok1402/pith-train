@@ -19,9 +19,10 @@ MODEL="${1:-examples/pretrain_lm/glm-4.7-flash/config.json}"
 PP_SIZE="${PP_SIZE:-2}"
 EP_SIZE="${EP_SIZE:-2}"
 CP_SIZE="${CP_SIZE:-1}"
+CP_MODE="${CP_MODE:-ring}"
 
 MAIN_ARGS=()
-MAIN_ARGS+=(--pp-size "$PP_SIZE" --ep-size "$EP_SIZE" --cp-size "$CP_SIZE")
+MAIN_ARGS+=(--pp-size "$PP_SIZE" --ep-size "$EP_SIZE" --cp-size "$CP_SIZE" --cp-mode "$CP_MODE")
 MAIN_ARGS+=(--model "$MODEL")
 if [[ $# -gt 0 ]]; then
     shift
