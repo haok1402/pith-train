@@ -88,3 +88,64 @@ def test_prepare_dispatch_ragged_token_counts():
             f"rank {rank} (m={m}): expert_idxs has {idxs} entries but {expected} rows were "
             f"received; the old code capped it at m * k * ep_size = {m * 4 * world_size}"
         )
+
+
+def receive_lifetime_worker(rank, world_size):
+    import os
+
+    import torch.distributed as dist
+
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", "29517")
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group("nccl-legacy", rank=rank, world_size=world_size, device_id=device)
+
+    from pithtrain.contexts import distributed
+    from pithtrain.pipeline.execution import ExecutionCtx, comm_all_to_all
+    from tests.kernels.cases import select
+
+    try:
+        distributed.ep_group = dist.group.WORLD
+        shape = next(
+            case["axes"]
+            for case in select("bf16_expert_gemm", "glm-4.7-flash")
+            if case["axes"]["T"] == 8192
+            and case["axes"]["ep"] == world_size
+            and case["axes"]["routing"] == "balanced"
+        )
+        rows, hidden = shape["T"], shape["hidden"]
+        splits = [rows // world_size] * world_size
+        first = torch.full((rows, hidden), rank + 1, device=device, dtype=torch.bfloat16)
+        second = torch.full_like(first, rank + 17)
+        expected = torch.arange(1, world_size + 1, device=device, dtype=first.dtype)
+        expected = expected.repeat_interleave(splits[0]).unsqueeze(1).expand_as(first)
+        ctx = ExecutionCtx(comm_stream=torch.cuda.Stream())
+        torch.cuda.synchronize()
+
+        received, work = comm_all_to_all(ctx, first, splits, splits)
+        # Complete production before dropping the receive so only the consumer keeps it live.
+        with torch.cuda.stream(ctx.comm_stream):
+            work.wait()
+            ready = ctx.comm_stream.record_event()
+        ready.synchronize()
+        work.wait()
+        # Let the communication stream finish a second receive before the compute stream reads.
+        torch.cuda._sleep(200_000_000)
+        observed = received.clone()
+        del received, work
+        replacement, work = comm_all_to_all(ctx, second, splits, splits)
+        work.wait()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+        torch.testing.assert_close(replacement, expected + 16, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+def test_expert_receive_outlives_communication_stream():
+    import torch.multiprocessing as mp
+
+    mp.spawn(receive_lifetime_worker, args=(2,), nprocs=2)
