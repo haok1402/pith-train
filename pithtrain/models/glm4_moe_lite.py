@@ -35,7 +35,7 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
-from pithtrain.operators.cp_sequence import zigzag_spans
+from pithtrain.operators.cp_sequence import exchange_zigzag_heads, zigzag_spans
 from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
@@ -357,7 +357,9 @@ class Glm4MoeLiteAttention(nn.Module):
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
-        if distributed.cp_size > 1:
+        cp_size = distributed.cp_size
+        exchange_heads = cp_size > 1 and self.fp8_attention and self.num_heads % cp_size == 0
+        if cp_size > 1 and not exchange_heads:
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             attn_output = mla_ring_attention_func(q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight, sm_scale=self.softmax_scale, qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, cp_group=distributed.cp_group, kv_b_quant=kv_b_quant)  # fmt: skip
         else:
@@ -367,10 +369,21 @@ class Glm4MoeLiteAttention(nn.Module):
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
             if cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
-            elif self.fp8_attention and delta_matching_supported(q, k, value_states):
-                attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
             else:
-                attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
+                if exchange_heads:
+                    qkv = torch.cat((q, k, value_states), dim=-1)
+                    qkv = exchange_zigzag_heads(qkv, distributed.cp_group, to_heads=True)
+                    q, k, value_states = qkv.split(
+                        (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
+                    )
+                if self.fp8_attention and delta_matching_supported(q, k, value_states):
+                    attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
+                else:
+                    attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
+                if exchange_heads:
+                    attn_output = exchange_zigzag_heads(
+                        attn_output, distributed.cp_group, to_heads=False
+                    )
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output

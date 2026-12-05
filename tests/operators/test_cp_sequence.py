@@ -16,6 +16,7 @@ from pithtrain.kernels import gated_delta_rule_cp_supported
 from pithtrain.modules.distributed import DistributedCfg
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
+    exchange_zigzag_heads,
     prepend_conv_state,
     zigzag_spans,
     zigzag_to_contiguous,
@@ -105,6 +106,26 @@ def verify_prepend(req: Request) -> None:
     torch.testing.assert_close(shard.grad, expected_grad)
 
 
+def verify_head_exchange(req: Request) -> None:
+    group = distributed.cp_group
+    rank, size = group.rank(), group.size()
+    shape = (req.B, req.S, 2 * size, req.D)
+    torch.manual_seed(42)
+    values = torch.randn(shape, device=distributed.device, dtype=torch.bfloat16)
+    grad = torch.randn_like(values)
+    zigzag = zigzag_shard(values, rank, size).requires_grad_(True)
+    heads = exchange_zigzag_heads(zigzag, group, to_heads=True)
+    torch.testing.assert_close(heads, values.chunk(size, dim=2)[rank], rtol=0, atol=0)
+    heads.backward(grad.chunk(size, dim=2)[rank])
+    torch.testing.assert_close(zigzag.grad, zigzag_shard(grad, rank, size), rtol=0, atol=0)
+
+    heads = heads.detach().requires_grad_(True)
+    restored = exchange_zigzag_heads(heads, group, to_heads=False)
+    torch.testing.assert_close(restored, zigzag, rtol=0, atol=0)
+    restored.backward(zigzag_shard(grad, rank, size))
+    torch.testing.assert_close(heads.grad, grad.chunk(size, dim=2)[rank], rtol=0, atol=0)
+
+
 REQUESTS = [
     pytest.param(2, Request(B=1, S=256, D=64), id="CP2-B1"),
     # An odd cp_size is the only case where a rank sends both blocks to one peer.
@@ -126,6 +147,13 @@ def test_prepend_conv_state(cp_size: int, req: Request) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
     launch(cfg, verify_prepend, req)
+
+
+@pytest.mark.parametrize("cp_size,req", REQUESTS)
+def test_exchange_zigzag_heads(cp_size: int, req: Request) -> None:
+    cfg = DistributedCfg()
+    cfg.context_parallel_size = cp_size
+    launch(cfg, verify_head_exchange, req)
 
 
 @pytest.mark.parametrize("cp_size", [2, 3, 4, 8])
