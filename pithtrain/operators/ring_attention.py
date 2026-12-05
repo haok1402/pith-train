@@ -760,7 +760,6 @@ def mla_zigzag_backward(
     rope_dim = k_pe.shape[-1]
     lora_rank = normed_kv.shape[-1]
     out_features = kv_b_weight.shape[0]
-    weight_fp32 = None if use_fp8 else kv_b_weight.to(torch.float32)
     fp8_kwargs = dict(use_fp8=use_fp8, weight_fp8=weight_fp8, scale_weight=scale_weight)
 
     q = torch.cat([q_nope, q_pe], dim=-1)
@@ -843,13 +842,13 @@ def mla_zigzag_backward(
             d_normed_kv_block = d_normed_kv_2d.view(batch, kv_len, lora_rank).to(torch.float32)
             dW += dW_block.to(torch.float32)
         else:
-            d_kv = (
-                torch.cat([dk_nope, dvalue_step], dim=-1)
-                .reshape(batch * kv_len, out_features)
-                .to(torch.float32)
-            )
-            d_normed_kv_block = (d_kv @ weight_fp32).view(batch, kv_len, lora_rank)
-            dW += d_kv.t() @ normed_kv_block.reshape(batch * kv_len, lora_rank).to(torch.float32)
+            # FA4 already returns BF16 gradients. Keep the GEMM operands in that dtype and
+            # accumulate their results in FP32 across ring steps.
+            dy = torch.cat((dk_nope, dvalue_step), dim=-1).reshape(batch * kv_len, out_features)
+            x = normed_kv_block.reshape(batch * kv_len, lora_rank)
+            dx = torch.mm(dy, kv_b_weight, out_dtype=torch.float32)
+            d_normed_kv_block = dx.view(batch, kv_len, lora_rank)
+            torch.addmm(dW, dy.T, x, out_dtype=torch.float32, out=dW)
         d_k_pe_block = dk_pe.sum(dim=2, keepdim=True).to(torch.float32).contiguous()
 
         if step == 0:
