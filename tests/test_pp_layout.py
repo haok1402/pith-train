@@ -59,8 +59,8 @@ def test_invalid_layout_fails_before_model_construction(training_module, monkeyp
 @pytest.mark.parametrize(
     ("recipe", "fp8", "default", "override"),
     [
-        ("deepseek-v2-lite", False, (7, 7, 7, 6), (5, 8, 8, 6)),
-        ("deepseek-v2-lite", False, (14, 13), (13, 14)),
+        ("glm-4.7-flash", False, (12, 12, 12, 11), (11, 12, 13, 11)),
+        ("glm-4.7-flash", False, (24, 23), (23, 24)),
         ("qwen3-30b-a3b", False, (12, 12, 12, 12), (11, 13, 13, 11)),
         ("qwen3.5-35b-a3b", False, (10, 10, 11, 9), (9, 11, 11, 9)),
         ("qwen3.5-27b", False, (16, 16, 17, 15), (15, 17, 17, 15)),
