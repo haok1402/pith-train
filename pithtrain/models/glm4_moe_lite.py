@@ -20,6 +20,7 @@ from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4Mo
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    delta_matching_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
     stage_compile_options,
@@ -31,6 +32,7 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.operators.cp_sequence import zigzag_spans
+from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
@@ -225,13 +227,14 @@ class Glm4MoeLiteTopkRouter(nn.Module):
         else:
             # The bias only steers the choice; the two best experts of each group rank the groups.
             scores_for_choice = scores + self.e_score_correction_bias.type(torch.float32)
-            num_tokens = scores.shape[0]
-            group_scores = scores_for_choice.view(num_tokens, self.num_group, -1).topk(2, dim=-1)[0].sum(dim=-1)  # fmt: skip
-            group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-            group_mask = torch.zeros_like(group_scores)
-            group_mask.scatter_(1, group_idx, 1)
-            score_mask = group_mask.unsqueeze(-1).expand(num_tokens, self.num_group, self.num_experts // self.num_group).reshape(num_tokens, -1)  # fmt: skip
-            scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+            if self.topk_group < self.num_group:
+                num_tokens = scores.shape[0]
+                group_scores = scores_for_choice.view(num_tokens, self.num_group, -1).topk(2, dim=-1)[0].sum(dim=-1)  # fmt: skip
+                group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
+                group_mask = torch.zeros_like(group_scores)
+                group_mask.scatter_(1, group_idx, 1)
+                score_mask = group_mask.unsqueeze(-1).expand(num_tokens, self.num_group, self.num_experts // self.num_group).reshape(num_tokens, -1)  # fmt: skip
+                scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
             topk_idx = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
         topk_weight = scores.gather(-1, topk_idx)
         if self.norm_topk_prob:
@@ -280,6 +283,7 @@ class Glm4MoeLiteMoE(nn.Module):
 class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
+        self.fp8_attention = training.fp8_attention
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -353,6 +357,8 @@ class Glm4MoeLiteAttention(nn.Module):
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
             if cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
+            elif self.fp8_attention and delta_matching_supported(q, k, value_states):
+                attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
             else:
                 attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)

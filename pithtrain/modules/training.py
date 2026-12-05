@@ -351,9 +351,9 @@ def setup_model(cfg: TrainingCfg) -> None:
     module_config.max_position_embeddings = cfg.sequence_length
 
     if cfg.fp8_attention and (
-        model_type not in ("qwen3_5_text", "qwen3_5_moe_text") or cp_size != 1
+        model_type not in ("glm4_moe_lite", "qwen3_5_text", "qwen3_5_moe_text") or cp_size != 1
     ):
-        raise ValueError("FP8 Delta-Matching attention requires Qwen3.5 and CP=1")
+        raise ValueError("FP8 Delta-Matching attention requires GLM-4.7-Flash or Qwen3.5 and CP=1")
     training.fp8 = cfg.fp8
     training.fp8_attention = cfg.fp8_attention
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
