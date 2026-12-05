@@ -19,6 +19,9 @@ dependencies = [
     "ruff",
 ]
 
+[project.optional-dependencies]
+hopper-fa3 = ["flash-attn-3==3.0.0"]
+
 [build-system]
 build-backend = "setuptools.build_meta"
 requires = ["setuptools>=61"]
@@ -37,8 +40,16 @@ explicit = true
 [tool.uv.sources]
 deep-gemm = { git = "https://github.com/deepseek-ai/DeepGEMM", rev = "5081f8513af57e61696de4f4f04b0e707ffb503e" }
 torch = { index = "torch-cu132" }
+flash-attn-3 = { git = "https://github.com/Dao-AILab/flash-attention", rev = "0251105a2fb19d2957484b7f023cd8c115286ced", subdirectory = "hopper" }
+
+[[tool.uv.dependency-metadata]]
+name = "flash-attn-3"
+version = "3.0.0"
+requires-python = ">=3.10"
+requires-dist = ["torch", "einops", "packaging", "ninja"]
 
 [tool.uv.extra-build-dependencies]
+flash-attn-3 = [{ requirement = "torch", match-runtime = true }, "packaging", "ninja", "setuptools", "wheel"]
 deep-gemm = ["torch>=2.15.0,<2.16", "packaging", "setuptools", "wheel"]
 
 [tool.uv.extra-build-variables]

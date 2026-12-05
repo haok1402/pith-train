@@ -22,6 +22,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
+    packed_attention_available,
     stage_compile_options,
 )
 from pithtrain.models.interface import RoutingInfo
@@ -30,9 +31,17 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
-from pithtrain.operators.cp_sequence import zigzag_spans
+from pithtrain.operators.cp_sequence import (
+    exchange_packed_zigzag_heads,
+    exchange_zigzag_heads,
+    zigzag_spans,
+)
 from pithtrain.operators.ep_dispatch import prepare_dispatch
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
@@ -221,17 +230,18 @@ class Glm4MoeLiteTopkRouter(nn.Module):
         logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32), None)  # fmt: skip
         scores = logits.sigmoid()
         if replay_idx is not None:
-            topk_idx = replay_idx
+            topk_idx = replay_idx.to(torch.int64)
         else:
             # The bias only steers the choice; the two best experts of each group rank the groups.
             scores_for_choice = scores + self.e_score_correction_bias.type(torch.float32)
-            num_tokens = scores.shape[0]
-            group_scores = scores_for_choice.view(num_tokens, self.num_group, -1).topk(2, dim=-1)[0].sum(dim=-1)  # fmt: skip
-            group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
-            group_mask = torch.zeros_like(group_scores)
-            group_mask.scatter_(1, group_idx, 1)
-            score_mask = group_mask.unsqueeze(-1).expand(num_tokens, self.num_group, self.num_experts // self.num_group).reshape(num_tokens, -1)  # fmt: skip
-            scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
+            if self.topk_group < self.num_group:
+                num_tokens = scores.shape[0]
+                group_scores = scores_for_choice.view(num_tokens, self.num_group, -1).topk(2, dim=-1)[0].sum(dim=-1)  # fmt: skip
+                group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
+                group_mask = torch.zeros_like(group_scores)
+                group_mask.scatter_(1, group_idx, 1)
+                score_mask = group_mask.unsqueeze(-1).expand(num_tokens, self.num_group, self.num_experts // self.num_group).reshape(num_tokens, -1)  # fmt: skip
+                scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
             topk_idx = torch.topk(scores_for_choice, k=self.top_k, dim=-1, sorted=False)[1]
         topk_weight = scores.gather(-1, topk_idx)
         if self.norm_topk_prob:
@@ -280,6 +290,7 @@ class Glm4MoeLiteMoE(nn.Module):
 class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
+        self.cp_backend = getattr(config, "mla_cp_backend", "latent_ring")
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -287,6 +298,7 @@ class Glm4MoeLiteAttention(nn.Module):
         self.v_head_dim = config.v_head_dim
         self.qk_nope_head_dim = config.qk_nope_head_dim
         self.q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        self.packed_attention = not training.fp8 and packed_attention_available()
         self.q_lora_rank = config.q_lora_rank
         if self.q_lora_rank is None:
             self.q_proj = training.Linear(hidden_size, self.num_heads * self.q_head_dim, bias=False)
@@ -343,18 +355,38 @@ class Glm4MoeLiteAttention(nn.Module):
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
-        if distributed.cp_size > 1:
+        cp_size = distributed.cp_size
+        exchange_heads = cp_size > 1 and self.cp_backend == "head_exchange"
+        if cp_size > 1 and self.cp_backend == "latent_ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             attn_output = mla_ring_attention_func(q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight, sm_scale=self.softmax_scale, qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, cp_group=distributed.cp_group, kv_b_quant=kv_b_quant)  # fmt: skip
         else:
             kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            q = torch.cat([q_nope, q_pe], dim=-1)
-            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
+            k_pe = k_pe.expand(-1, -1, self.num_heads, -1)
+            if exchange_heads:
+                qkv = exchange_packed_zigzag_heads(
+                    (q_nope, q_pe, k_nope, k_pe, value_states), distributed.cp_group
+                )
+                q, k, value_states = qkv.split(
+                    (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
+                )
+            else:
+                q = torch.cat((q_nope, q_pe), dim=-1)
+                k = torch.cat((k_nope, k_pe), dim=-1)
             if cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
-                attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
+                if self.q_head_dim == self.v_head_dim and (exchange_heads or self.packed_attention):
+                    if not exchange_heads:
+                        qkv = torch.cat((q, k, value_states), dim=-1)
+                    attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
+                else:
+                    attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
+                if exchange_heads:
+                    attn_output = exchange_zigzag_heads(
+                        attn_output, distributed.cp_group, to_heads=False
+                    )
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output
@@ -508,10 +540,11 @@ class Glm4MoeLiteStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+        sizes = getattr(config, "mla_pipeline_layers", None) if phase != -1 else None
         self.layers = nn.ModuleDict(
             {
                 str(i): Glm4MoeLiteDecoderLayer(config, i)
-                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index)
+                for i in layer_partition(config.num_hidden_layers, stage_count, stage_index, sizes)
             }
         )
 

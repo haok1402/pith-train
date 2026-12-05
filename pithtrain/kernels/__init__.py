@@ -10,6 +10,7 @@ from pithtrain.kernels.clamped_swiglu import clamped_swiglu_bwd, clamped_swiglu_
 from pithtrain.kernels.delta_matching import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd, delta_matching_supported
 from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
+from pithtrain.kernels.packed_attention import packed_attention_available, packed_attention_bwd, packed_attention_fwd, packed_attention_supported
 from pithtrain.kernels.fp8_clamped_swiglu_quant import fp8_clamped_swiglu_bwd, fp8_clamped_swiglu_kmajor, fp8_clamped_swiglu_rowwise
 from pithtrain.kernels.fp8_cross_entropy import fp8_cross_entropy_fwd_bwd, fp8_cross_entropy_supported
 from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_gemm_fwd, fp8_gemm_bwd, fp8_fused_experts_supported, fp8_gemm_nt, fp8_grouped_wgrad_empty, fp8_grouped_gemm, k_grouped_fp8_gemm, fp8_group_indices, fp8_quant_grouped
@@ -146,3 +147,9 @@ __all__.append("delta_matching_bwd")
 __all__.append("delta_matching_bwd_prepare")
 __all__.append("delta_matching_fwd")
 __all__.append("delta_matching_supported")
+
+# Hopper packed attention
+__all__.append("packed_attention_bwd")
+__all__.append("packed_attention_fwd")
+__all__.append("packed_attention_available")
+__all__.append("packed_attention_supported")
