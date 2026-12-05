@@ -1181,13 +1181,15 @@ class PipelinedQueryGradients:
             and N >= 32768 and H == cute.size(mKeyT, mode=[0])
         )
         grid = (H, query_blocks, 1) if cutlass.const_expr(descending) else (query_blocks, H, 1)
-        self.kernel(mScoreScale, mGradQuery, copies, head_group, query_blocks, softmax_scale, mCos, mSin, descending).launch(
+        self.kernel(mScoreScale, mGradQuery, copies, head_group, query_blocks, softmax_scale,
+                    mCos, mSin, descending, sliced_peer_output).launch(
             grid=grid, block=(self.num_threads, 1, 1), stream=stream, min_blocks_per_mp=2,
         )
 
     @cute.kernel
     def kernel(self, mScoreScale, mGradQuery, copies, HEAD_GROUP: cutlass.Constexpr, NUM_QUERIES: cutlass.Constexpr,
-               softmax_scale: cutlass.Constexpr, mCos, mSin, DESCENDING: cutlass.Constexpr):
+               softmax_scale: cutlass.Constexpr, mCos, mSin, DESCENDING: cutlass.Constexpr,
+               PRELOAD_SCALE_ROW: cutlass.Constexpr):
         tidx, _, _ = cute.arch.thread_idx()
         bx, by, _ = cute.arch.block_idx()
         if cutlass.const_expr(DESCENDING):
@@ -1202,6 +1204,13 @@ class PipelinedQueryGradients:
             allocate_staged_operand(allocator, self.head_dim, self.tile_keys, self.stages),
         )
         _, ready, released = initialize_attention_barriers(allocator, tidx, self.stages, 1)
+        scale_row = mScoreScale[score_head_idx, None]
+        if cutlass.const_expr(PRELOAD_SCALE_ROW):
+            s_scale_row = allocator.allocate_tensor(Float32, cute.make_layout(NUM_QUERIES), 16)
+            for index in range(tidx, query_block_idx + 1, self.num_threads):
+                s_scale_row[index] = scale_row[index]
+            cute.arch.barrier()
+            scale_row = s_scale_row
         tile_shape = (BLOCK_QUERY, self.head_dim)
         # Store adjacent register pairs contiguously and distribute pairs across the shared banks.
         num_pairs = BLOCK_QUERY * self.head_dim // (2 * self.math_threads)
@@ -1217,7 +1226,7 @@ class PipelinedQueryGradients:
             lane_acc = s_query_pairs[None, tidx, None]
             s_query = cute.make_tensor(lane_acc.iterator, cute.composition(lane_acc.layout, cute.make_layout(fragment_shape)))
             s_query.fill(0.0)
-            self.compute_loop(mScoreScale, buffers, barriers, s_query, (mma, mma_thread), coords, tidx)
+            self.compute_loop(scale_row, buffers, barriers, s_query, (mma, mma_thread), coords, tidx)
             if cutlass.const_expr(len(mGradQuery.shape) == 6):
                 peer, local_tile = peer_gradient_view(mGradQuery, query_head_idx, query_block_idx, BLOCK_QUERY)
                 output = cute.local_tile(peer, tile_shape, (local_tile, 0))
@@ -1251,20 +1260,20 @@ class PipelinedQueryGradients:
             copy_tma_operand(key_copy, s_key_t[None, None, stage_idx], 0, key_block_idx, key_head_idx, barrier)
 
     @cute.jit
-    def compute_loop(self, mScoreScale, buffers, barriers, s_query, mma_parts, coords, tidx):
-        last_tile, score_head_idx, _ = coords
+    def compute_loop(self, scale_row, buffers, barriers, s_query, mma_parts, coords, tidx):
+        last_tile, _, _ = coords
         s_score_grad, s_key_t = buffers
         ready, released = barriers
         mma, mma_thread = mma_parts
         acc_window = cute.make_rmem_tensor(s_query.shape, Float32)
         acc_window.fill(0.0)
         max_scale, window_scale = Float32(0.0), Float32(0.0)
-        next_scale = mScoreScale[score_head_idx, 0]
+        next_scale = scale_row[0]
         for key_block_idx in range(last_tile + 1):
             stage_idx, phase = key_block_idx % self.stages, (key_block_idx // self.stages) % 2
             scale = next_scale
             if key_block_idx < last_tile:
-                next_scale = mScoreScale[score_head_idx, key_block_idx + 1]
+                next_scale = scale_row[key_block_idx + 1]
             use_tile = scale > 0.0 and scale >= max_scale * 1e-8
             if use_tile:
                 # The FP32 window update is independent of the incoming operands.
