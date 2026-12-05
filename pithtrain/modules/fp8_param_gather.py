@@ -31,6 +31,7 @@ from pithtrain.kernels import (
     fp8_shard_amax_multi,
     fp8_shard_cast,
 )
+from pithtrain.operators.linear import FP8Linear
 
 __all__ = [
     "fp8_param_operands",
@@ -158,7 +159,9 @@ class FP8ParamState:
 fp8_groups: list[tuple[dist.ProcessGroup, torch.Tensor, list[FP8ParamState]]] = []
 
 
-def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) -> None:
+def install_fp8_param_gather(
+    model: nn.Module, fp8_classes: tuple[type, ...], *, precompute: bool = True
+) -> None:
     """
     Make FSDP2 all-gather the weight of every module of fp8_classes in FP8, registering the
     weight_scale and weight_scale_t buffers on each module and computing the scales once.
@@ -176,6 +179,8 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
         for fsdp_param in param_group.fsdp_params:
             module = fsdp_param._module_info.module
             if not isinstance(module, fp8_classes) or fsdp_param._module_info.param_name != "weight":  # fmt: skip
+                continue
+            if isinstance(module, FP8Linear) and not module.fp8_aligned:
                 continue
             assert fsdp_param.fsdp_placement.dim == 0
             shape = fsdp_param._orig_size
@@ -215,7 +220,8 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
             start += num_tiles
         fp8_groups.append((group, buffer, [state for state, _ in entries]))
 
-    precompute_fp8_param_scales()
+    if precompute:
+        precompute_fp8_param_scales()
 
 
 @torch.no_grad()
