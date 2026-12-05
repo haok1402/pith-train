@@ -134,10 +134,17 @@ def dense_group_max(rows, row: cutlass.Constexpr, begin: cutlass.Constexpr):
 
 
 @cute.jit
+def update_online_row_sum(row_sum, rescale, tile_sums):
+    for row in cutlass.range_constexpr(2):
+        tile_sum = warp_reduce(tile_sums[row], operator.add, threads_in_group=4)
+        row_sum[row] = row_sum[row] * rescale[row] + tile_sum
+
+
+@cute.jit
 def update_probability_tile(scores, weights, ratios, operands, key_scales, value_scales, row_max, row_sum,
                             rescale, tidx, GROUP_KEYS: cutlass.Constexpr, GROUPS: cutlass.Constexpr,
                             GROUP_QUERY_HEADS: cutlass.Constexpr, DELAY_SCALE: cutlass.Constexpr,
-                            QUAD_VALUE_SCALES: cutlass.Constexpr):
+                            QUAD_VALUE_SCALES: cutlass.Constexpr, deferred_row_sums=None):
     rows = reshape_acc_to_mn(scores)
     GROUP_COLUMNS = GROUP_KEYS // 4
     maxima = cute.make_rmem_tensor((2, GROUPS), Float32)
@@ -181,9 +188,10 @@ def update_probability_tile(scores, weights, ratios, operands, key_scales, value
         else:
             encode_probability_group(scores, fragment, row_max, maxima, weights[None, group],
                                      value_scales[group], group, GROUP_KEYS, tidx)
-    for row in cutlass.range_constexpr(2):
-        tile_sum = warp_reduce(tile_sums[row], operator.add, threads_in_group=4)
-        row_sum[row] = row_sum[row] * rescale[row] + tile_sum
+    if cutlass.const_expr(deferred_row_sums is None):
+        update_online_row_sum(row_sum, rescale, tile_sums)
+    else:
+        deferred_row_sums.store(tile_sums.load())
 
 
 @cute.jit
@@ -300,8 +308,8 @@ def accumulate_value_tile(acc_output, cached_output, mma, mma_thread, s_values, 
 
 @cute.jit
 def accumulate_wide_peer_value_tile(acc_output, cached_output, mma, mma_thread, s_values, weights, ratios,
-                                    operands, rescale, stage, GROUP_KEYS: cutlass.Constexpr, GROUPS: cutlass.Constexpr,
-                                    VALUE_COLUMNS: cutlass.Constexpr):
+                                    operands, rescale, row_sum, tile_sums, stage, GROUP_KEYS: cutlass.Constexpr,
+                                    GROUPS: cutlass.Constexpr, VALUE_COLUMNS: cutlass.Constexpr):
     shape = mma_thread.partition_shape_C((BLOCK_QUERY, 2 * VALUE_COLUMNS))
     acc_tile = cute.make_rmem_tensor(shape, Float32)
     current_ratio, last_weights = (cute.make_rmem_tensor(2, Float32) for _ in range(2))
@@ -314,6 +322,8 @@ def accumulate_wide_peer_value_tile(acc_output, cached_output, mma, mma_thread, 
         values = cute.local_tile(value_tile, (2 * VALUE_COLUMNS, GROUP_KEYS), (0, group))
         probabilities = operands[None, None, None, group]
         issue_multiply_tile(mma, mma_thread, acc_tile, probabilities, values, group > 0)
+        if cutlass.const_expr(group == 0):
+            update_online_row_sum(row_sum, rescale, tile_sums)
         if cutlass.const_expr(group < GROUPS - 1):
             for row in cutlass.range_constexpr(2):
                 current_ratio[row] = cute.arch.shuffle_sync(ratios[row], offset=group + 1, mask_and_clamp=quad_mask)
@@ -606,7 +616,7 @@ class CausalAttention:
     @cute.jit
     def build_probabilities(self, mKeyScale, mValueScale, key_head, query, key, mma, thread, row_max, row_sum,
                             rescale, weights, ratios, probabilities, query_start, tile_idx,
-                            scale, tidx, key_empty, peer_barrier, MASKED: cutlass.Constexpr):
+                            scale, tidx, key_empty, peer_barrier, MASKED: cutlass.Constexpr, deferred_row_sums):
         shape = (BLOCK_QUERY, self.tile_keys)
         # The QK destination is born after the previous tile's PV fragment dies.
         scores = cute.make_rmem_tensor(thread.partition_shape_C(shape), Float32)
@@ -625,14 +635,14 @@ class CausalAttention:
             scale_causal_scores(scores, coords, key_scales, query_start, tile_idx * self.tile_keys, MASKED, self.group_keys)
         update_probability_tile(scores, weights, ratios, probabilities, key_scales, value_scales, row_max, row_sum,
                                 rescale, tidx, self.group_keys, self.groups, self.group_query_heads, DELAY_SCALE,
-                                self.quad_value_scales)
+                                self.quad_value_scales, deferred_row_sums)
 
     @cute.jit
     def accumulate_tile(self, acc_output, cached_output, mma, thread, values, weights, ratios,
-                        probabilities, rescale, stage, SLABS: cutlass.Constexpr):
+                        probabilities, rescale, stage, SLABS: cutlass.Constexpr, row_sum, tile_sums):
         if cutlass.const_expr(self.wide_peer_value):
             accumulate_wide_peer_value_tile(acc_output, cached_output, mma, thread, values, weights, ratios,
-                                            probabilities, rescale, stage, self.group_keys, self.groups,
+                                            probabilities, rescale, row_sum, tile_sums, stage, self.group_keys, self.groups,
                                             self.value_columns)
         else:
             accumulate_value_tile(acc_output, cached_output, mma, thread, values, weights, ratios, probabilities,
@@ -667,6 +677,7 @@ class CausalAttention:
             if cutlass.const_expr(not self.group_query_heads):
                 cached_output.fill(0.0)
         row_max, row_sum, rescale = (cute.make_rmem_tensor(2, Float32) for _ in range(3))
+        deferred_row_sums = cute.make_rmem_tensor(2, Float32) if cutlass.const_expr(self.wide_peer_value) else None
         row_max.fill(float("-inf"))
         row_sum.fill(0.0)
         prob_shape = value_thread.partition_shape_A((BLOCK_QUERY, self.group_keys))
@@ -682,7 +693,7 @@ class CausalAttention:
         self.build_probabilities(mKeyScale, mValueScale, key_head, query, s_keys[None, None, first_stage],
                                  mma_score, score_thread, row_max, row_sum, rescale, weights, ratios, probabilities,
                                  query_start, last_tile, scale, tidx, key_empty + first_stage,
-                                 peer_barrier, True)
+                                 peer_barrier, True, deferred_row_sums)
         sync_id = consumer_group + 1
         if cutlass.const_expr(self.group_query_heads):
             if tidx < 32:
@@ -701,7 +712,7 @@ class CausalAttention:
             if cutlass.const_expr(not self.group_query_heads):
                 cute.arch.barrier(barrier_id=own_barrier, number_of_threads=256)
             self.accumulate_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios,
-                                 probabilities, rescale, stage, SLABS)
+                                 probabilities, rescale, stage, SLABS, row_sum, deferred_row_sums)
             if tidx == 0:
                 cute.arch.mbarrier_arrive(value_empty + stage)
             next_offset = stream_offset + 1
@@ -710,7 +721,7 @@ class CausalAttention:
             self.build_probabilities(mKeyScale, mValueScale, key_head, query, s_keys[None, None, next_stage],
                                      mma_score, score_thread, row_max, row_sum, rescale, weights, ratios, probabilities,
                                      query_start, tile_idx - 1, scale, tidx, key_empty + next_stage,
-                                     peer_barrier, False)
+                                     peer_barrier, False, deferred_row_sums)
 
         # Drain the last turn so the named barriers start empty for the next query pair.
         if cutlass.const_expr(not self.group_query_heads):
@@ -722,7 +733,7 @@ class CausalAttention:
         stage, phase = tail_offset % self.stages, (tail_offset // self.stages) % 2
         cute.arch.mbarrier_wait(value_ready + stage, phase)
         self.accumulate_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios,
-                             probabilities, rescale, stage, SLABS)
+                             probabilities, rescale, stage, SLABS, row_sum, deferred_row_sums)
         if tidx == 0:
             cute.arch.mbarrier_arrive(value_empty + stage)
         if cutlass.const_expr(self.group_query_heads or self.wide_peer_value):
