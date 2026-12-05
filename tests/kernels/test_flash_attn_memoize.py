@@ -319,6 +319,56 @@ def test_packed_attention_unaligned_backward(monkeypatch, compile_op):
         assert rel_l2(got, want) <= 5e-5
 
 
+@pytest.mark.parametrize("operand", ["qkv", "dout"])
+@pytest.mark.parametrize("compile_op", [False, True], ids=["eager", "compiled"])
+def test_packed_attention_singleton_stride(monkeypatch, operand, compile_op):
+    q, k, v, dout = attention_inputs(256, 2, 2, 512)
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    if not packed_attention_supported(qkv):
+        pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
+
+    op = flash_attn_qkvpacked_func
+    if compile_op:
+        op = torch.compile(op, backend="aot_eager", fullgraph=True)
+    expected_out = op(qkv, 0.04)
+    (expected_grad,) = torch.autograd.grad(expected_out, (qkv,), dout)
+
+    operand_tensor = qkv if operand == "qkv" else dout
+    odd = operand_tensor.detach().as_strided(operand_tensor.shape, (1, *operand_tensor.stride()[1:]))
+    assert odd.is_contiguous() and odd.stride(0) == 1 and odd.data_ptr() % 16 == 0
+    actual_qkv = odd.requires_grad_() if operand == "qkv" else qkv
+    actual_dout = odd if operand == "dout" else dout
+
+    native_forward, native_backward = torch.ops.flash_attn_3.fwd, torch.ops.flash_attn_3.bwd
+    calls = []
+
+    def check_forward(q, k, v, *args, **kwargs):
+        assert all(t.stride(0) == qkv.stride(0) for t in (q, k, v))
+        assert q.data_ptr() == actual_qkv.data_ptr()
+        calls.append("fwd")
+        return native_forward(q, k, v, *args, **kwargs)
+
+    def check_backward(grad_out, q, k, v, *args, **kwargs):
+        assert grad_out.stride(0) == dout.stride(0)
+        # AOTAutograd can canonicalize the incoming tangent before the custom op.
+        if not compile_op or operand != "dout":
+            assert grad_out.data_ptr() == actual_dout.data_ptr()
+        packed_parts = (q, k, v, kwargs["dq"], kwargs["dk"], kwargs["dv"])
+        assert all(t.stride(0) == qkv.stride(0) for t in packed_parts)
+        assert q.data_ptr() == actual_qkv.data_ptr()
+        calls.append("bwd")
+        return native_backward(grad_out, q, k, v, *args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.flash_attn_3, "fwd", check_forward)
+    monkeypatch.setattr(torch.ops.flash_attn_3, "bwd", check_backward)
+    actual_out = op(actual_qkv, 0.04)
+    (actual_grad,) = torch.autograd.grad(actual_out, (actual_qkv,), actual_dout)
+    assert calls == ["fwd", "bwd"]
+    torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
+    for got, want in zip(actual_grad.chunk(3, dim=-1), expected_grad.chunk(3, dim=-1), strict=True):
+        assert rel_l2(got, want) <= 5e-5
+
+
 @pytest.mark.parametrize("case", glm_delta_cases())
 def test_glm_delta_matching_training_shape(case):
     axes = case["axes"]
