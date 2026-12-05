@@ -32,8 +32,12 @@ def packed_attention_fwd_sm90(qkv: torch.Tensor, softmax_scale: float) -> tuple[
 
 
 def packed_attention_bwd_sm90(qkv: torch.Tensor, out: torch.Tensor, lse: torch.Tensor, dout: torch.Tensor, softmax_scale: float) -> torch.Tensor:
+    dout = dout.contiguous()
+    # TMA requires a 16-byte-aligned address, even for contiguous views.
+    if dout.data_ptr() % 16:
+        dout = dout.clone()
     q, k, v = qkv.split(256, dim=-1)
     dqkv = torch.empty_like(qkv)
     dq, dk, dv = dqkv.split(256, dim=-1)
-    torch.ops.flash_attn_3.bwd(dout.contiguous(), q, k, v, out, lse, dq=dq, dk=dk, dv=dv, softmax_scale=softmax_scale, is_causal=True)
+    torch.ops.flash_attn_3.bwd(dout, q, k, v, out, lse, dq=dq, dk=dk, dv=dv, softmax_scale=softmax_scale, is_causal=True)
     return dqkv
