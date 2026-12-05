@@ -376,16 +376,17 @@ def synchronize_output_group(barrier_id, *, loc=None, ip=None):
 
 
 @cute.jit
-def store_attention_tma(output_copy, mLse, cache_base, acc_output, cached_output, row_sum, row_max,
-                    mma_thread, query_block, head_idx, num_heads, tidx, sync_id,
-                    VALUE_COLUMNS: cutlass.Constexpr, SLABS: cutlass.Constexpr):
+def store_packed_attention(output, mLse, cache_base, acc_output, cached_output, row_sum, row_max,
+                           mma_thread, query_block, head_idx, num_heads, tidx, sync_id,
+                           VALUE_COLUMNS: cutlass.Constexpr, SLABS: cutlass.Constexpr,
+                           VECTOR_STORE: cutlass.Constexpr):
     positions = reshape_acc_to_mn(mma_thread.partition_C(cute.make_identity_tensor((BLOCK_QUERY, VALUE_COLUMNS))))
     if tidx % 4 == 0:
         for row in cutlass.range_constexpr(cute.size(row_sum)):
             token = query_block * BLOCK_QUERY + positions[row, 0][0]
             mLse[head_idx, token] = (row_max[row] + cute.math.log2(row_sum[row], fastmath=True)) * (1.0 / LOG2_E)
 
-    # Normalize the old upper FP32 slab before recycling its storage for TMA.
+    # Normalize the upper FP32 slab before recycling its storage for packed BF16.
     upper = cute.make_rmem_tensor(mma_thread.partition_shape_C((BLOCK_QUERY, VALUE_COLUMNS)), BFloat16)
     reciprocals = cute.make_rmem_tensor(2, Float32)
     cached_rows = reshape_acc_to_mn(cached_output)
@@ -400,26 +401,43 @@ def store_attention_tma(output_copy, mLse, cache_base, acc_output, cached_output
     shared = cute.make_tensor(shared_ptr, layout.outer)
     for slab in cutlass.range_constexpr(SLABS):
         out_tile = cute.local_tile(shared, (BLOCK_QUERY, VALUE_COLUMNS), (0, slab))
-        output = mma_thread.partition_C(out_tile)
+        shared_fragment = mma_thread.partition_C(out_tile)
         if cutlass.const_expr(slab == 1):
-            output.store(upper.load())
+            shared_fragment.store(upper.load())
         else:
-            out_rows = reshape_acc_to_mn(output)
+            out_rows = reshape_acc_to_mn(shared_fragment)
             accum = reshape_acc_to_mn(acc_output[None, None, None, 0])
             for row in cutlass.range_constexpr(2):
                 out_rows[row, None].store((accum[row, None].load() * reciprocals[row]).to(BFloat16))
 
-    cute.arch.fence_proxy("async.shared", space="cta")
+    if cutlass.const_expr(not VECTOR_STORE):
+        cute.arch.fence_proxy("async.shared", space="cta")
     synchronize_output_group(sync_id)
-    if tidx < 32:
-        atom, output_tensor = output_copy
-        out = output_tensor[None, None, head_idx % num_heads, head_idx // num_heads]
-        tile = cute.local_tile(out, (BLOCK_QUERY, dim), (query_block, 0))
-        shared_source, destination = cpasync.tma_partition(
-            atom, 0, cute.make_layout(1), cute.group_modes(shared, 0, 2), cute.group_modes(tile, 0, 2),
-        )
-        cute.copy(atom, shared_source, destination)
-        cute.arch.cp_async_bulk_commit_group()
+    if cutlass.const_expr(VECTOR_STORE):
+        target = output[head_idx // num_heads, None, head_idx % num_heads, None]
+        tile = cute.local_tile(target, (BLOCK_QUERY, dim), (query_block, 0))
+        VECTOR_ELEMENTS = 8
+        VECTORS_PER_ROW = dim // VECTOR_ELEMENTS
+        ROWS_PER_PASS = 128 // VECTORS_PER_ROW
+        fragment = cute.make_rmem_tensor(cute.make_layout(VECTOR_ELEMENTS), BFloat16)
+        column = tidx % VECTORS_PER_ROW
+        for row_pass in cutlass.range_constexpr(BLOCK_QUERY // ROWS_PER_PASS):
+            row = tidx // VECTORS_PER_ROW + row_pass * ROWS_PER_PASS
+            source = cute.local_tile(shared, (1, VECTOR_ELEMENTS), (row, column))[0, None]
+            destination = cute.local_tile(tile, (1, VECTOR_ELEMENTS), (row, column))[0, None]
+            cute.autovec_copy(source, fragment)
+            cute.autovec_copy(fragment, destination)
+        synchronize_output_group(sync_id)
+    else:
+        if tidx < 32:
+            atom, output_tensor = output
+            out = output_tensor[None, None, head_idx % num_heads, head_idx // num_heads]
+            tile = cute.local_tile(out, (BLOCK_QUERY, dim), (query_block, 0))
+            shared_source, destination = cpasync.tma_partition(
+                atom, 0, cute.make_layout(1), cute.group_modes(shared, 0, 2), cute.group_modes(tile, 0, 2),
+            )
+            cute.copy(atom, shared_source, destination)
+            cute.arch.cp_async_bulk_commit_group()
 
 
 class CausalAttention:
@@ -707,12 +725,17 @@ class CausalAttention:
                              probabilities, rescale, stage, SLABS)
         if tidx == 0:
             cute.arch.mbarrier_arrive(value_empty + stage)
-        if cutlass.const_expr(self.group_query_heads):
+        if cutlass.const_expr(self.group_query_heads or self.wide_peer_value):
             cache_base = s_output_cache[None, None, consumer_group].iterator
             num_heads = cute.size(mOut, mode=[2])
-            store_attention_tma(output_copy, mLse, cache_base, acc_output, cached_output, row_sum, row_max,
-                                output_thread, query_block, head_idx, num_heads, tidx, sync_id,
-                                self.value_columns, SLABS)
+            if cutlass.const_expr(self.wide_peer_value):
+                # The two peer math turns use IDs 1 and 2.
+                target, epilogue_barrier = mOut, 3 + consumer_group
+            else:
+                target, epilogue_barrier = output_copy, sync_id
+            store_packed_attention(target, mLse, cache_base, acc_output, cached_output, row_sum, row_max,
+                                   output_thread, query_block, head_idx, num_heads, tidx, epilogue_barrier,
+                                   self.value_columns, SLABS, self.wide_peer_value)
         else:
             store_attention(mOut, mLse, acc_output, cached_output, row_sum, row_max, output_thread,
                             query_block, head_idx, tidx, self.value_columns, SLABS)
