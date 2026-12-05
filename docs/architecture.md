@@ -146,6 +146,14 @@ A few of the most important, roughly in order:
 
 The rest are smaller fused activation, loss, and attention-wrapper kernels.
 
+For causal BF16 GLM head exchange with 256-wide Q, K and V, SM90 can run packed QKV attention
+with the optional Hopper FlashAttention extension from `flash-attention` commit
+`0251105a2fb19d2957484b7f023cd8c115286ced`. Build or install its `hopper/` package against the
+training environment's PyTorch and CUDA with backward and head dimension 256 enabled.
+The kernel reads the three QKV planes as views and writes their gradients directly into
+one packed buffer. The operator uses the existing FA4 path when the provider or layout
+is unsupported.
+
 ## 8. Configs and contexts
 
 PithTrain pairs a declarative config with a runtime context, roughly one-to-one. A `*Cfg` holds user-provided, serializable knobs (a `SlottedDefault` subclass in `pithtrain/config.py`), and the top-level `PretrainLMCfg` composes them. Before training, a `setup_*(cfg)` function constructs the matching context from it.

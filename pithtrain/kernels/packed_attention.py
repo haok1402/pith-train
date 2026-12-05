@@ -9,6 +9,14 @@ from pithtrain.kernels.arch import ARCH_MAJOR
 __all__ = ["packed_attention_supported", "packed_attention_fwd", "packed_attention_bwd"]
 
 
+@torch.compiler.assume_constant_result
+def packed_attention_available() -> bool:
+    if ARCH_MAJOR != 9:
+        return False
+    from pithtrain.kernels.packed_attention_sm90 import packed_attention_available_sm90
+    return packed_attention_available_sm90()
+
+
 def packed_attention_supported(qkv: torch.Tensor) -> bool:
     """
     Whether the SM90 backend supports contiguous BF16 packed BSHD with Dqk = Dv = 256.
@@ -18,8 +26,7 @@ def packed_attention_supported(qkv: torch.Tensor) -> bool:
     batch, sequence, heads, width = qkv.shape
     if width != 3 * 256 or min(batch, sequence, heads) <= 0 or not qkv.is_contiguous() or qkv.storage_offset() % 8:
         return False
-    from pithtrain.kernels.packed_attention_sm90 import packed_attention_available_sm90
-    return packed_attention_available_sm90()
+    return packed_attention_available()
 
 
 def packed_attention_fwd(qkv: torch.Tensor, softmax_scale: float) -> tuple[torch.Tensor, torch.Tensor]:
