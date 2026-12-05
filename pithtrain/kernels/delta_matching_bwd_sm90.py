@@ -818,7 +818,8 @@ class PipelinedKeyValueGradients:
 
     @cute.jit
     def score_loop(self, tensors, resident, query_buffers, grad_buffers, score_buffers, score_store, barriers, score_released, coords, NUM_QUERIES: cutlass.Constexpr, tidx):
-        mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, _, _ = tensors
+        mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, _ = tensors
+        PEER_OUTPUT = len(mGradKey.shape) == 6
         key_block_idx, query_head_idx, key_head_idx = coords
         s_keys, s_values = resident
         s_queries, _, s_lse = query_buffers
@@ -837,7 +838,8 @@ class PipelinedKeyValueGradients:
         next_query_scale = mQueryScale[query_head_idx, key_block_idx]
         next_grad_scale = mGradScale[query_head_idx, key_block_idx]
         max_weight = Float32(0.0)
-        score_tile_idx = causal_score_tile_idx(query_head_idx, key_block_idx, key_block_idx, NUM_QUERIES)
+        if cutlass.const_expr(not PEER_OUTPUT):
+            score_tile_idx = causal_score_tile_idx(query_head_idx, key_block_idx, key_block_idx, NUM_QUERIES)
 
         cute.arch.mbarrier_wait(resident_ready, 0)
         for query_block_idx in range(key_block_idx, NUM_QUERIES):
@@ -899,9 +901,12 @@ class PipelinedKeyValueGradients:
             # dQ reads the separate row-major copy on its next launch.
             stage_score_output(s_output, positions, packed_grad)
             if tidx == 0:
+                if cutlass.const_expr(PEER_OUTPUT):
+                    score_tile_idx = causal_score_tile_idx(query_head_idx, query_block_idx, key_block_idx, NUM_QUERIES)
                 store_pipelined_score_tile(score_store, s_output, score_tile_idx)
-                # Consecutive triangular rows differ by the next row's index.
-                score_tile_idx += query_block_idx + 1
+                if cutlass.const_expr(not PEER_OUTPUT):
+                    # Consecutive triangular rows differ by the next row's index.
+                    score_tile_idx += query_block_idx + 1
             max_weight = cute.arch.fmax(max_weight, key_weight)
         if tidx == 0:
             cute.arch.cp_async_bulk_wait_group(0)
@@ -1161,7 +1166,7 @@ class PipelinedQueryGradients:
         head_group = H // cute.size(mKeyT, mode=[0])
         copies = make_operand_tma(mScoreGrad, BLOCK_QUERY, self.tile_keys), make_operand_tma(mKeyT, D, self.tile_keys)
         query_blocks = N // BLOCK_QUERY
-        descending = N >= 32768 and H == cute.size(mKeyT, mode=[0]) and mCos is None
+        descending = len(mGradQuery.shape) == 3 and mCos is None and N >= 32768 and H == cute.size(mKeyT, mode=[0])
         grid = (H, query_blocks, 1) if cutlass.const_expr(descending) else (query_blocks, H, 1)
         self.kernel(mScoreScale, mGradQuery, copies, head_group, query_blocks, softmax_scale, mCos, mSin, descending).launch(
             grid=grid, block=(self.num_threads, 1, 1), stream=stream, min_blocks_per_mp=2,
