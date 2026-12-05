@@ -290,6 +290,8 @@ def test_packed_attention_unaligned_backward(monkeypatch, compile_op):
     q, k, v, dout = attention_inputs(256, 2, 2, 512)
     qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
     if not packed_attention_supported(qkv):
+        if os.environ.get("PITHTRAIN_REQUIRE_PACKED_ATTENTION") == "1":
+            pytest.fail("Packed Hopper attention fell back to FA4")
         pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
 
     op = flash_attn_qkvpacked_func
