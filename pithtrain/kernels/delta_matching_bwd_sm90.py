@@ -846,6 +846,10 @@ class PipelinedKeyValueGradients:
     def score_loop(self, tensors, resident, query_buffers, grad_buffers, score_buffers, score_store, barriers, score_released, coords, NUM_QUERIES: cutlass.Constexpr, tidx):
         mQueryScale, mKeyScale, mValueScale, mGradScale, mScoreScale, mGradKey, _, mDelta = tensors
         PEER_OUTPUT = len(mGradKey.shape) == 6
+        direct_delta = PEER_OUTPUT or (
+            len(mGradKey.shape) == 3 and NUM_QUERIES == 32768 // BLOCK_QUERY
+            and 1 <= mGradKey.shape[0] <= 5 and mQueryScale.shape[0] == mKeyScale.shape[0]
+        )
         key_block_idx, query_head_idx, key_head_idx = coords
         s_keys, s_values = resident
         s_queries, _, s_lse = query_buffers
@@ -894,7 +898,7 @@ class PipelinedKeyValueGradients:
             delta_rows = cute.make_rmem_tensor(cute.size(prob_rows, mode=[0]), Float32)
             for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
                 query_row = positions_rows[row_idx, 0][0]
-                if cutlass.const_expr(PEER_OUTPUT):
+                if cutlass.const_expr(direct_delta):
                     delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
                 else:
                     delta_rows[row_idx] = s_delta[query_row, 0, grad_stage]
