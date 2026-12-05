@@ -348,6 +348,7 @@ def flash_attn_memoize_flops(axes: dict) -> int:
 
 def mla_qkv_pack_ops(axes: dict, gen: torch.Generator) -> dict:
     batch, seq, heads, dim, rope = (axes[key] for key in ("B", "Sq", "Hq", "D", "rope"))
+    peers = axes.get("cp", 1)
     query = randn(batch, seq, heads, dim, gen=gen)
     key_value = randn(batch, seq, heads, 2 * dim - rope, gen=gen)
     key_tail = randn(batch, seq, 1, 2 * rope, gen=gen)[..., rope:]
@@ -359,7 +360,7 @@ def mla_qkv_pack_ops(axes: dict, gen: torch.Generator) -> dict:
     except ImportError:
         # Before the packed projection kernel, Inductor fused rotary and the QKV cats.
         @torch.compile(fullgraph=True, options={"cpp_wrapper": True})
-        def mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin):
+        def mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin, peers):
             def rotate(tail):
                 batch, seq, heads, rope = tail.shape
                 tail = (
@@ -372,12 +373,21 @@ def mla_qkv_pack_ops(axes: dict, gen: torch.Generator) -> dict:
 
             q_plain, q_tail = query.split((dim - rope, rope), dim=-1)
             k_plain, value = key_value.split((dim - rope, dim), dim=-1)
-            q = torch.cat((q_plain, rotate(q_tail)), dim=-1)
-            k = torch.cat((k_plain, rotate(key_tail).expand_as(q_tail)), dim=-1)
+            parts = q_plain, rotate(q_tail), k_plain, rotate(key_tail).expand_as(q_tail), value
+            if peers > 1:
+                packed_parts = [
+                    part.reshape(batch, 2, seq // 2, peers, heads // peers, part.size(-1)).permute(
+                        3, 0, 1, 2, 4, 5
+                    )
+                    for part in parts
+                ]
+                return torch.cat(packed_parts, dim=-1)
+            q = torch.cat(parts[:2], dim=-1)
+            k = torch.cat(parts[2:4], dim=-1)
             return torch.cat((q, k, value), dim=-1)
 
     inputs = query, key_value, key_tail, cos, sin
-    return {"mla_qkv_pack_fwd": mem(lambda: mla_qkv_pack_fwd(*inputs), *inputs)}
+    return {"mla_qkv_pack_fwd": mem(lambda: mla_qkv_pack_fwd(*inputs, peers), *inputs)}
 
 
 def gated_delta_rule_pinned_ops(axes: dict, gen: torch.Generator) -> dict:

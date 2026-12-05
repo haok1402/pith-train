@@ -11,6 +11,7 @@ from tests.kernels.common import randn
 @pytest.mark.parametrize("case", params("mla_qkv_pack"))
 def test_mla_qkv_pack(case):
     batch, seq, heads, dim, rope = (case["axes"][key] for key in ("B", "Sq", "Hq", "D", "rope"))
+    peers = case["axes"].get("cp", 1)
     gen = torch.Generator(device="cuda").manual_seed(seed_of(case))
     query = randn(gen, batch, seq, heads, dim)
     key_value = randn(gen, batch, seq, heads, 2 * dim - rope)
@@ -32,6 +33,12 @@ def test_mla_qkv_pack(case):
     expected = torch.cat(
         (q_plain, rotate(q_tail), k_plain, rotate(key_tail).expand_as(q_tail), value), dim=-1
     )
-    actual = mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin)
+    if peers > 1:
+        expected = expected.view(batch, 2, seq // 2, peers, heads // peers, 3 * dim)
+        expected = expected.permute(3, 0, 1, 2, 4, 5)
+    out = torch.empty_like(expected, memory_format=torch.contiguous_format) if peers > 1 else None
+    actual = mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin, peers, out=out)
+    if out is not None:
+        assert actual is out
     assert actual.is_contiguous()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)

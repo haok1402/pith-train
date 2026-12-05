@@ -33,6 +33,8 @@ __all__ = [
     "contiguous_to_zigzag",
     "exchange_zigzag_heads",
     "exchange_packed_zigzag_heads",
+    "pack_zigzag_head_send",
+    "exchange_zigzag_head_send",
     "prepend_conv_state",
 ]
 
@@ -227,9 +229,7 @@ _head_all_to_all.register_autograd(_head_exchange_backward, setup_context=_setup
 
 def _sequence_to_head_send(x: torch.Tensor, cp_size: int) -> torch.Tensor:
     batch, seq, heads, width = x.shape
-    return x.reshape(batch, 2, seq // 2, cp_size, heads // cp_size, width).permute(
-        3, 0, 1, 2, 4, 5
-    )
+    return x.reshape(batch, 2, seq // 2, cp_size, heads // cp_size, width).permute(3, 0, 1, 2, 4, 5)
 
 
 def _exchange_to_heads(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
@@ -248,9 +248,17 @@ def exchange_packed_zigzag_heads(
     Pack the supplied BSHD parts into all-to-all send order and return contiguous, full-sequence
     packed heads. All parts share the local zigzag sequence and head axes.
     """
-    cp_size = cp_group.size()
-    send = torch.cat(tuple(_sequence_to_head_send(part, cp_size) for part in parts), dim=-1)
-    return _exchange_to_heads(send, cp_group)
+    return _exchange_to_heads(pack_zigzag_head_send(parts, cp_group.size()), cp_group)
+
+
+def pack_zigzag_head_send(parts: tuple[torch.Tensor, ...], cp_size: int) -> torch.Tensor:
+    """Pack BSHD parts into peer-first all-to-all send order."""
+    return torch.cat(tuple(_sequence_to_head_send(part, cp_size) for part in parts), dim=-1)
+
+
+def exchange_zigzag_head_send(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+    """Exchange packed zigzag sequence blocks for full sequences of local heads."""
+    return _exchange_to_heads(send.contiguous(), cp_group)
 
 
 def exchange_zigzag_heads(

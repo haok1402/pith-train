@@ -35,7 +35,9 @@ from pithtrain.modules.load_balance import (
 from pithtrain.operators.bf16_expert_combine import combine_bf16_experts
 from pithtrain.operators.cp_sequence import (
     exchange_packed_zigzag_heads,
+    exchange_zigzag_head_send,
     exchange_zigzag_heads,
+    pack_zigzag_head_send,
     zigzag_spans,
 )
 from pithtrain.operators.ep_dispatch import prepare_dispatch
@@ -48,7 +50,7 @@ from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_expert
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.mla_qkv_pack import pack_local_mla_qkv
+from pithtrain.operators.mla_qkv_pack import pack_local_mla_qkv, pack_peer_mla_qkv
 from pithtrain.operators.ring_attention import mla_ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -357,23 +359,24 @@ class Glm4MoeLiteAttention(nn.Module):
         compressed_kv, k_pe = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)  # fmt: skip
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
-        if (
+        fused_pack = (
             self.packed_attention
-            and distributed.cp_size == 1
             and cu_seqlens is None
             and self.q_head_dim == self.v_head_dim == 256
             and self.qk_rope_head_dim == 64
             and q.dtype == k_pe.dtype == torch.bfloat16
             and torch.compiler.is_compiling()
             and all(coeff.dtype == q.dtype and not coeff.requires_grad for coeff in rotary_posemb)
-        ):
+        )
+        cp_size = distributed.cp_size
+        if fused_pack and cp_size == 1:
             kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, 448)
             qkv = pack_local_mla_qkv(q, kv, k_pe, *rotary_posemb)
             attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
             return self.o_proj(attn_output.reshape(B, S, self.num_heads * self.v_head_dim))
 
+        key_tail = k_pe
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
-        cp_size = distributed.cp_size
         exchange_heads = cp_size > 1 and self.cp_backend == "head_exchange"
         if cp_size > 1 and self.cp_backend == "latent_ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
@@ -383,9 +386,13 @@ class Glm4MoeLiteAttention(nn.Module):
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             k_pe = k_pe.expand(-1, -1, self.num_heads, -1)
             if exchange_heads:
-                qkv = exchange_packed_zigzag_heads(
-                    (q_nope, q_pe, k_nope, k_pe, value_states), distributed.cp_group
-                )
+                parts = q_nope, q_pe, k_nope, k_pe, value_states
+                if fused_pack:
+                    reference = pack_zigzag_head_send(parts, cp_size)
+                    send = pack_peer_mla_qkv(q, kv, key_tail, rotary_posemb, reference)
+                    qkv = exchange_zigzag_head_send(send, distributed.cp_group)
+                else:
+                    qkv = exchange_packed_zigzag_heads(parts, distributed.cp_group)
                 q, k, value_states = qkv.split(
                     (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
                 )
