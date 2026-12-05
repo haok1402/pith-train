@@ -295,7 +295,7 @@ class Glm4MoeLiteMoE(nn.Module):
 class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
-        self.cp_backend = getattr(config, "mla_cp_backend", "latent_ring")
+        self.cp_backend = getattr(config, "cp_mode", "latent_ring")
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -574,7 +574,7 @@ class Glm4MoeLiteStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
-        sizes = getattr(config, "mla_pipeline_layers", None) if phase != -1 else None
+        sizes = getattr(config, "pp_layout", None) if phase != -1 else None
         self.layers = nn.ModuleDict(
             {
                 str(i): Glm4MoeLiteDecoderLayer(config, i)
