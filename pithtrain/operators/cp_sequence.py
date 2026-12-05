@@ -32,6 +32,7 @@ __all__ = [
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
     "exchange_zigzag_heads",
+    "exchange_packed_zigzag_heads",
     "prepend_conv_state",
 ]
 
@@ -201,55 +202,55 @@ def contiguous_to_zigzag(x: torch.Tensor, cp_group: ProcessGroup) -> torch.Tenso
     return _c2z(x, cp_group.group_name)
 
 
-@torch.library.custom_op("pithtrain::exchange_zigzag_heads", mutates_args=())
-def _exchange_zigzag_heads(
-    x: torch.Tensor, cp_size: int, group_name: str, to_heads: bool
-) -> torch.Tensor:
-    group = _resolve_process_group(group_name)
-    batch, seq, heads, width = x.shape
-    if to_heads:
-        local_heads, block = heads // cp_size, seq // 2
-        send = x.reshape(batch, 2, block, cp_size, local_heads, width)
-        send = send.permute(3, 0, 1, 2, 4, 5).contiguous()
-    else:
-        block = seq // (2 * cp_size)
-        blocks = x.reshape(batch, 2, cp_size, block, heads, width)
-        send = torch.stack((blocks[:, 0], blocks[:, 1].flip(1)), dim=2)
-        send = send.transpose(0, 1).contiguous()
+@torch.library.custom_op("pithtrain::head_all_to_all", mutates_args=())
+def _head_all_to_all(send: torch.Tensor, group_name: str) -> torch.Tensor:
     recv = torch.empty_like(send)
-    all_to_all_single(recv, send, group=group)
-    if to_heads:
-        # The zigzag front blocks arrive in ascending rank order, the back blocks in descending.
-        front = recv[:, :, 0].transpose(0, 1)
-        back = recv[:, :, 1].flip(0).transpose(0, 1)
-        return torch.cat((front, back), dim=1).reshape(batch, seq * cp_size, local_heads, width)
-    return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, seq // cp_size, heads * cp_size, width)
+    all_to_all_single(recv, send, group=_resolve_process_group(group_name))
+    return recv
 
 
-@_exchange_zigzag_heads.register_fake
-def _fake_exchange_zigzag_heads(x, cp_size, group_name, to_heads):
-    batch, seq, heads, width = x.shape
-    if to_heads:
-        return x.new_empty((batch, seq * cp_size, heads // cp_size, width))
-    return x.new_empty((batch, seq // cp_size, heads * cp_size, width))
+@_head_all_to_all.register_fake
+def _fake_head_all_to_all(send, group_name):
+    return send.new_empty(send.shape)
 
 
 def _setup_head_exchange(ctx, inputs, output):
-    _, ctx.cp_size, ctx.group_name, ctx.to_heads = inputs
+    _, ctx.group_name = inputs
 
 
 def _head_exchange_backward(ctx, grad):
-    return (
-        _exchange_zigzag_heads(grad, ctx.cp_size, ctx.group_name, not ctx.to_heads),
-        None,
-        None,
-        None,
+    return _head_all_to_all(grad.contiguous(), ctx.group_name), None
+
+
+_head_all_to_all.register_autograd(_head_exchange_backward, setup_context=_setup_head_exchange)
+
+
+def _sequence_to_head_send(x: torch.Tensor, cp_size: int) -> torch.Tensor:
+    batch, seq, heads, width = x.shape
+    return x.reshape(batch, 2, seq // 2, cp_size, heads // cp_size, width).permute(
+        3, 0, 1, 2, 4, 5
     )
 
 
-_exchange_zigzag_heads.register_autograd(
-    _head_exchange_backward, setup_context=_setup_head_exchange
-)
+def _exchange_to_heads(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+    cp_size, batch, _, block, heads, width = send.shape
+    recv = _head_all_to_all(send, cp_group.group_name)
+    # Front blocks arrive in ascending rank order, back blocks in descending rank order.
+    front = recv[:, :, 0].transpose(0, 1)
+    back = recv[:, :, 1].flip(0).transpose(0, 1)
+    return torch.cat((front, back), dim=1).reshape(batch, 2 * cp_size * block, heads, width)
+
+
+def exchange_packed_zigzag_heads(
+    parts: tuple[torch.Tensor, ...], cp_group: ProcessGroup
+) -> torch.Tensor:
+    """
+    Pack the supplied BSHD parts into all-to-all send order and return contiguous, full-sequence
+    packed heads. All parts share the local zigzag sequence and head axes.
+    """
+    cp_size = cp_group.size()
+    send = torch.cat(tuple(_sequence_to_head_send(part, cp_size) for part in parts), dim=-1)
+    return _exchange_to_heads(send, cp_group)
 
 
 def exchange_zigzag_heads(
@@ -260,7 +261,15 @@ def exchange_zigzag_heads(
     or do the inverse. All ranks must hold equal-sized sequence and head shards. This lets
     independent attention heads see the full causal sequence while the residual stays zigzag.
     """
-    return _exchange_zigzag_heads(x, cp_group.size(), cp_group.group_name, to_heads)
+    cp_size = cp_group.size()
+    if to_heads:
+        return _exchange_to_heads(_sequence_to_head_send(x, cp_size).contiguous(), cp_group)
+    batch, seq, heads, width = x.shape
+    block = seq // (2 * cp_size)
+    blocks = x.reshape(batch, 2, cp_size, block, heads, width)
+    send = torch.stack((blocks[:, 0].transpose(0, 1), blocks[:, 1].flip(1).transpose(0, 1)), dim=2)
+    recv = _head_all_to_all(send.contiguous(), cp_group.group_name)
+    return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, seq // cp_size, heads * cp_size, width)
 
 
 def _shift(payload: torch.Tensor, into: torch.Tensor, group: ProcessGroup, forward: bool) -> None:

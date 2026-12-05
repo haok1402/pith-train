@@ -31,7 +31,11 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
-from pithtrain.operators.cp_sequence import exchange_zigzag_heads, zigzag_spans
+from pithtrain.operators.cp_sequence import (
+    exchange_packed_zigzag_heads,
+    exchange_zigzag_heads,
+    zigzag_spans,
+)
 from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import (
@@ -362,8 +366,17 @@ class Glm4MoeLiteAttention(nn.Module):
         else:
             kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            q = torch.cat([q_nope, q_pe], dim=-1)
-            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
+            k_pe = k_pe.expand(-1, -1, self.num_heads, -1)
+            if exchange_heads:
+                qkv = exchange_packed_zigzag_heads(
+                    (q_nope, q_pe, k_nope, k_pe, value_states), distributed.cp_group
+                )
+                q, k, value_states = qkv.split(
+                    (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
+                )
+            else:
+                q = torch.cat((q_nope, q_pe), dim=-1)
+                k = torch.cat((k_nope, k_pe), dim=-1)
             if cp_size > 1 and self.cp_backend == "expanded_ring":
                 attn_output = ring_attention_func(
                     q,
@@ -375,12 +388,6 @@ class Glm4MoeLiteAttention(nn.Module):
             elif cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
-                if exchange_heads:
-                    qkv = torch.cat((q, k, value_states), dim=-1)
-                    qkv = exchange_zigzag_heads(qkv, distributed.cp_group, to_heads=True)
-                    q, k, value_states = qkv.split(
-                        (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
-                    )
                 if self.fp8_attention and delta_matching_supported(q, k, value_states):
                     attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
                 elif self.q_head_dim == self.v_head_dim and (exchange_heads or not training.fp8):
