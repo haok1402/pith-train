@@ -19,6 +19,7 @@ from pithtrain.operators.cp_sequence import (
     exchange_packed_zigzag_heads,
     exchange_zigzag_heads,
     prepend_conv_state,
+    reorder_zigzag_head_receive,
     zigzag_spans,
     zigzag_to_contiguous,
     zigzag_varlen_index,
@@ -128,15 +129,24 @@ def verify_head_exchange(req: Request) -> None:
 
     split = req.D // 2
     local = zigzag.detach()
-    part = local[..., :split].requires_grad_(True)
-    shared = local[..., :1, split:].requires_grad_(True)
-    packed = exchange_packed_zigzag_heads((part, shared.expand_as(part)), group)
-    expected = torch.cat((values[..., :split], values[..., :1, split:].expand_as(values[..., :split])), -1)
-    torch.testing.assert_close(packed, expected.chunk(size, dim=2)[rank], rtol=0, atol=0)
-    packed.backward(grad.chunk(size, dim=2)[rank])
+    expected = torch.cat(
+        (values[..., :split], values[..., :1, split:].expand_as(values[..., :split])), -1
+    )
     local_grad = zigzag_shard(grad, rank, size)
-    torch.testing.assert_close(part.grad, local_grad[..., :split], rtol=0, atol=0)
-    torch.testing.assert_close(shared.grad, local_grad[..., split:].sum(dim=2, keepdim=True), rtol=0, atol=0)
+    for reorder in (True, False):
+        part = local[..., :split].detach().requires_grad_(True)
+        shared = local[..., :1, split:].detach().requires_grad_(True)
+        packed = exchange_packed_zigzag_heads(
+            (part, shared.expand_as(part)), group, reorder=reorder
+        )
+        if not reorder:
+            packed = reorder_zigzag_head_receive(packed)
+        torch.testing.assert_close(packed, expected.chunk(size, dim=2)[rank], rtol=0, atol=0)
+        packed.backward(grad.chunk(size, dim=2)[rank])
+        torch.testing.assert_close(part.grad, local_grad[..., :split], rtol=0, atol=0)
+        torch.testing.assert_close(
+            shared.grad, local_grad[..., split:].sum(dim=2, keepdim=True), rtol=0, atol=0
+        )
 
 
 REQUESTS = [

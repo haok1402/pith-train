@@ -7,7 +7,7 @@ from pithtrain.kernels.bf16_expert_slots import bf16_expert_gather_rows, bf16_ex
 from pithtrain.kernels.bf16_expert_support import bf16_experts_supported
 from pithtrain.kernels.causal_conv1d import causal_conv1d_bwd, causal_conv1d_fwd, causal_conv1d_empty
 from pithtrain.kernels.clamped_swiglu import clamped_swiglu_bwd, clamped_swiglu_fwd
-from pithtrain.kernels.delta_matching import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd, delta_matching_supported
+from pithtrain.kernels.delta_matching import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd, delta_matching_peer_fwd, delta_matching_supported
 from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
 from pithtrain.kernels.packed_attention import packed_attention_available, packed_attention_bwd, packed_attention_fwd, packed_attention_supported
@@ -25,6 +25,7 @@ from pithtrain.kernels.gated_delta_rule_cp import chunk_gdr_cp_bwd_post, chunk_g
 from pithtrain.kernels.gated_delta_rule_pinned import chunk_gdr_bwd_pinned, chunk_gdr_fwd_pinned, gated_delta_rule_pinned_supported
 from pithtrain.kernels.group_bias_add import group_bias_add
 from pithtrain.kernels.log_prob import log_prob_bwd, log_prob_fwd
+from pithtrain.kernels.mla_send_pack import mla_send_pack_bwd, mla_send_pack_fwd
 from pithtrain.kernels.segment_sum import segment_sum
 from pithtrain.kernels.silu_mul import silu_mul_bwd, silu_mul_fwd
 from pithtrain.kernels.compile_options import stage_compile_options
@@ -146,6 +147,7 @@ __all__.append("stage_compile_options")
 __all__.append("delta_matching_bwd")
 __all__.append("delta_matching_bwd_prepare")
 __all__.append("delta_matching_fwd")
+__all__.append("delta_matching_peer_fwd")
 __all__.append("delta_matching_supported")
 
 # Hopper packed attention
@@ -153,3 +155,7 @@ __all__.append("packed_attention_bwd")
 __all__.append("packed_attention_fwd")
 __all__.append("packed_attention_available")
 __all__.append("packed_attention_supported")
+
+# MLA context-parallel send layout
+__all__.append("mla_send_pack_fwd")
+__all__.append("mla_send_pack_bwd")
