@@ -46,6 +46,7 @@ from pithtrain.operators.flash_attn_v4 import (
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
+from pithtrain.operators.glm_moe_combine import combine_slots
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import mla_ring_attention_func, ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -500,6 +501,8 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         if distributed.ep_size == 1:
             weighted = moe_outs.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)
             return residual + weighted.sum(dim=1).to(moe_outs.dtype).view(*residual.shape)
+        if not training.fp8:
+            return combine_slots(moe_outs, moe_local_idxs, topk_weight, residual)
         permuted_probs = topk_weight.view(-1)[moe_local_idxs]
         token_indices = moe_local_idxs // topk_weight.shape[1]
         weighted = (moe_outs.float() * permuted_probs.unsqueeze(-1)).to(moe_outs.dtype)

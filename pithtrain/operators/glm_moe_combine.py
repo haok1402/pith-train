@@ -12,7 +12,7 @@ class CombineSlots(torch.autograd.Function):
         ordered = outputs[slot_to_row].view(*weights.shape, outputs.shape[-1])
         weighted = (ordered.float() * weights.unsqueeze(-1)).to(outputs.dtype)
         ctx.save_for_backward(outputs, slots, weights)
-        return residual + weighted.sum(dim=1).view_as(residual)
+        return residual + weighted.sum(dim=1, dtype=torch.float32).to(outputs.dtype).view_as(residual)
 
     @staticmethod
     def backward(ctx, grad):
