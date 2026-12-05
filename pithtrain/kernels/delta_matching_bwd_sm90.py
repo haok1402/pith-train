@@ -60,29 +60,51 @@ def compute_backward_products(mma, mma_thread, probabilities, probability_grad, 
 
 
 @cute.jit
-def reduce_delta_tile(probabilities, probability_grad, coords, acc_delta, mValueScale, key_head_idx, key_start, grad_out_scale, GROUP_KEYS: cutlass.Constexpr):
-    prob_rows, grad_rows = reshape_acc_to_mn(probabilities), reshape_acc_to_mn(probability_grad)  # (query rows, key columns)
-    positions = reshape_acc_to_mn(coords)  # (query rows, key columns)
-    # Match the kernel's own FP32 Pi and dequantized dP, then combine 32-key partials in FP64.
+def delta_group_partial(prob_rows, grad_rows, product_scale, row_idx: cutlass.Constexpr,
+                        group_col: cutlass.Constexpr, COLS_PER_GROUP: cutlass.Constexpr):
+    partial = Float32(0.0)
+    for col_idx in cutlass.range_constexpr(COLS_PER_GROUP):
+        elem_idx = group_col + col_idx
+        partial += prob_rows[row_idx, elem_idx] * (grad_rows[row_idx, elem_idx] * product_scale)
+    return (warp_reduce(partial, operator.add, threads_in_group=4) * PROBABILITY_SCALE).to(Float64)
+
+
+@cute.jit
+def reduce_delta_tile(probabilities, probability_grad, coords, acc_delta, mValueScale,
+                      key_head_idx, key_start, grad_out_scale, GROUP_KEYS: cutlass.Constexpr,
+                      GROUP_FIRST: cutlass.Constexpr):
+    prob_rows, grad_rows = reshape_acc_to_mn(probabilities), reshape_acc_to_mn(probability_grad)
+    positions = reshape_acc_to_mn(coords)
+    # Match the FP32 Pi and dequantized dP, then combine 32-key partials in FP64.
     COLS_PER_GROUP = 32 // 4
-    for row_idx in cutlass.range_constexpr(cute.size(prob_rows, mode=[0])):
-        for group_idx in cutlass.range_constexpr(cute.size(prob_rows, mode=[1]) // COLS_PER_GROUP):
+    ROWS = cute.size(prob_rows, mode=[0])
+    GROUPS = cute.size(prob_rows, mode=[1]) // COLS_PER_GROUP
+    if cutlass.const_expr(GROUP_FIRST):
+        # The lane's local query rows share key coordinates and value scales.
+        for group_idx in cutlass.range_constexpr(GROUPS):
             group_col = group_idx * COLS_PER_GROUP
-            key_pos = key_start + positions[row_idx, group_col][1]
+            key_pos = key_start + positions[0, group_col][1]
             product_scale = grad_out_scale * mValueScale[key_head_idx, key_pos // GROUP_KEYS]
-            partial = Float32(0.0)
-            for col_idx in cutlass.range_constexpr(COLS_PER_GROUP):
-                elem_idx = group_col + col_idx
-                partial += prob_rows[row_idx, elem_idx] * (grad_rows[row_idx, elem_idx] * product_scale)
-            acc_delta[row_idx] += (warp_reduce(partial, operator.add, threads_in_group=4) * PROBABILITY_SCALE).to(Float64)
+            for row_idx in cutlass.range_constexpr(ROWS):
+                acc_delta[row_idx] += delta_group_partial(
+                    prob_rows, grad_rows, product_scale, row_idx, group_col, COLS_PER_GROUP)
+    else:
+        for row_idx in cutlass.range_constexpr(ROWS):
+            for group_idx in cutlass.range_constexpr(GROUPS):
+                group_col = group_idx * COLS_PER_GROUP
+                key_pos = key_start + positions[row_idx, group_col][1]
+                product_scale = grad_out_scale * mValueScale[key_head_idx, key_pos // GROUP_KEYS]
+                acc_delta[row_idx] += delta_group_partial(
+                    prob_rows, grad_rows, product_scale, row_idx, group_col, COLS_PER_GROUP)
 
 
 class MatchedCorrection:
     """
     Recompute FP8 code products and form the backward row correction.
     """
-    def __init__(self, head_dim):
+    def __init__(self, head_dim, group_first):
         self.head_dim = head_dim
+        self.group_first = group_first
         self.group_keys, self.tile_keys = 8192 // head_dim, 128
         self.stages, self.consumer_groups, self.load_group = 2, 2, 0
         self.consumer_registers, self.load_registers = 200, 24
@@ -216,7 +238,8 @@ class MatchedCorrection:
                 cute.arch.sync_warp()
                 if tidx % 32 == 0:
                     cute.arch.mbarrier_arrive(tile_released + self.stages + stage_idx)
-            reduce_delta_tile(probabilities, probability_grad, coords, acc_delta, mValueScale, key_head_idx, key_start, grad_out_scale, self.group_keys)
+            reduce_delta_tile(probabilities, probability_grad, coords, acc_delta, mValueScale,
+                              key_head_idx, key_start, grad_out_scale, self.group_keys, self.group_first)
 
         if tidx % 4 == 0:
             positions = reshape_acc_to_mn(coords)
@@ -226,7 +249,10 @@ class MatchedCorrection:
 
 @cute.jit
 def launch_matched_delta(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mGrad, mGradScale, mLse, mDelta, stream):
-    MatchedCorrection(mQuery.shape[2])(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mGrad, mGradScale, mLse, mDelta, stream)
+    heads, tokens, head_dim = mQuery.shape
+    group_first = head_dim == 256 and tokens >= 32768 and heads == mKey.shape[0]
+    MatchedCorrection(head_dim, group_first)(
+        mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mGrad, mGradScale, mLse, mDelta, stream)
 
 
 @cute.jit
