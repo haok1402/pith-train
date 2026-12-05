@@ -1217,52 +1217,6 @@ def delta_matching_bwd_prepare_sm90(grad_out, state):
     return grad, grad_scale, grad_t, delta
 
 
-@cute.jit
-def fold_six_heads(mInput, mOutput, output_head, vector_idx):
-    first_head = output_head * 6
-    head0 = cute.local_tile(mInput[first_head, None], (4,), (vector_idx,)).load()
-    head1 = cute.local_tile(mInput[first_head + 1, None], (4,), (vector_idx,)).load()
-    head2 = cute.local_tile(mInput[first_head + 2, None], (4,), (vector_idx,)).load()
-    head3 = cute.local_tile(mInput[first_head + 3, None], (4,), (vector_idx,)).load()
-    head4 = cute.local_tile(mInput[first_head + 4, None], (4,), (vector_idx,)).load()
-    head5 = cute.local_tile(mInput[first_head + 5, None], (4,), (vector_idx,)).load()
-    # CUDA sum groups six inputs in four zero-initialized FP32 lanes.
-    partial0, partial1 = (head0 + 0.0) + head4, (head1 + 0.0) + head5
-    partial2, partial3 = head2 + 0.0, head3 + 0.0
-    folded = ((partial0 + partial1) + partial2) + partial3
-    output = cute.local_tile(mOutput[output_head, None], (4,), (vector_idx,))  # (channel vector,)
-    output.store(folded.to(BFloat16))
-
-
-@cute.kernel
-def fold_attention_gradients(mGradKey, mGradValue, mKey, mValue):
-    tidx, _, _ = cute.arch.thread_idx()
-    bx, by, bz = cute.arch.block_idx()
-    vector_idx = bx * 128 + tidx
-    if bz == 0:
-        fold_six_heads(mGradKey, mKey, by, vector_idx)
-    else:
-        fold_six_heads(mGradValue, mValue, by, vector_idx)
-
-
-@cute.jit
-def launch_fold_attention_gradients(mGradKey, mGradValue, mKey, mValue, stream):
-    output_heads, elements = mKey.shape
-    fold_attention_gradients(mGradKey, mGradValue, mKey, mValue).launch(grid=(elements // 512, output_heads, 2), block=(128, 1, 1), stream=stream)
-
-
-def launch_query_and_fold(query_operands, fold_operands, softmax_scale):
-    device = query_operands[0].device
-    caller_stream = torch.cuda.current_stream(device)
-    fold_stream = torch.cuda.Stream(device=device)
-    # The two consumers share only the preceding dK/dV launch.
-    fold_stream.wait_stream(caller_stream)
-    launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, query_operands, (softmax_scale,))
-    with torch.cuda.stream(fold_stream):
-        launch_delta_matching_kernel("delta_matching_fold_gradients", launch_fold_attention_gradients, fold_operands)
-    caller_stream.wait_stream(fold_stream)
-
-
 def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale):
     """
     Compute the three BF16 gradients with E4M3 operands and deterministic GQA reduction.
@@ -1285,13 +1239,8 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale):
     grad_key, grad_value = (torch.empty_like(grad, dtype=torch.float32) for _ in range(2))
 
     launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (query, query_scale, key, key_scale, value, value_scale, query_t, grad, grad_scale, grad_t, lse, delta, score_grad, score_scale, grad_key, grad_value))
-    query_operands = (key_t, score_grad, score_scale, grad_query)
+    launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, (key_t, score_grad, score_scale, grad_query), (softmax_scale,))
     query_out = grad_query.reshape(B, H, N, head_dim).transpose(1, 2)
-    if head_dim == 256 and H == 6 * num_key_heads:
-        folded_shape = (B * num_key_heads, N * head_dim)
-        key_out, value_out = (torch.empty(folded_shape, dtype=torch.bfloat16, device=query.device) for _ in range(2))
-        launch_query_and_fold(query_operands, (grad_key.flatten(1), grad_value.flatten(1), key_out, value_out), softmax_scale)
-        return query_out, key_out.reshape(B, num_key_heads, N, head_dim).transpose(1, 2), value_out.reshape(B, num_key_heads, N, head_dim).transpose(1, 2)
-    launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, query_operands, (softmax_scale,))
-    grad_key, grad_value = (tensor.reshape(B, num_key_heads, H // num_key_heads, N, head_dim).sum(dim=2).to(torch.bfloat16).transpose(1, 2) for tensor in (grad_key, grad_value))
+    grouped_shape = (B, num_key_heads, H // num_key_heads, N, head_dim)
+    grad_key, grad_value = (tensor.reshape(grouped_shape).sum(dim=2).to(torch.bfloat16).transpose(1, 2) for tensor in (grad_key, grad_value))
     return query_out, grad_key, grad_value
