@@ -134,6 +134,46 @@ def fp8_gemm_ops(axes: dict, gen: torch.Generator) -> dict:
     }
 
 
+def bf16_expert_combine_ops(axes: dict, gen: torch.Generator) -> dict:
+    tokens, hidden, topk = (axes[key] for key in ("T", "hidden", "top_k"))
+    routes = torch.randint(axes["num_experts"], (tokens * topk,), device=DEV, generator=gen)
+    slots = routes.argsort(stable=True)
+    inverse = slots.argsort().view(tokens, topk)
+    outputs = randn(tokens * topk, hidden, gen=gen)
+    residual, grad = randn(tokens, hidden, gen=gen), randn(tokens, hidden, gen=gen)
+    weights = randn(tokens, topk, gen=gen).float().softmax(dim=-1)
+
+    try:
+        from pithtrain.kernels import bf16_expert_combine_bwd, bf16_expert_combine_fwd
+    except ImportError:
+
+        @torch.compile(fullgraph=True)
+        def bf16_expert_combine_fwd(outputs, inverse, weights, residual):
+            token = slots // topk
+            weighted = (outputs.float() * weights.flatten()[slots, None]).bfloat16()
+            combined = torch.zeros_like(residual)
+            combined.scatter_add_(0, token[:, None].expand_as(weighted), weighted)
+            return residual + combined
+
+        @torch.compile(fullgraph=True)
+        def bf16_expert_combine_bwd(outputs, slots, weights, grad):
+            grad_rows = grad[slots // topk].float()
+            dweights = (grad_rows * outputs.float()).sum(dim=-1)
+            dweights = torch.empty_like(slots, dtype=weights.dtype).scatter_(0, slots, dweights)
+            return (grad_rows * weights.flatten()[slots, None]).bfloat16(), dweights.view_as(
+                weights
+            )
+
+    return {
+        "bf16_expert_combine_fwd": mem(
+            lambda: bf16_expert_combine_fwd(outputs, inverse, weights, residual), outputs, residual
+        ),
+        "bf16_expert_combine_bwd": mem(
+            lambda: bf16_expert_combine_bwd(outputs, slots, weights, grad), outputs, grad
+        ),
+    }
+
+
 def bf16_expert_gemm_ops(axes: dict, gen: torch.Generator) -> dict:
     """
     The fused BF16 expert gate_up and down forward GEMMs, where the fused path runs.
@@ -407,6 +447,7 @@ OPS = dict(
     fp8_gemm=fp8_gemm_ops,
     fp8_silu_mul_quant=activation_ops(clamped=False),
     fp8_clamped_swiglu_quant=activation_ops(clamped=True),
+    bf16_expert_combine=bf16_expert_combine_ops,
     bf16_expert_gemm=bf16_expert_gemm_ops,
     fp8_weight_quant=fp8_weight_quant_ops,
     flash_attn_memoize=flash_attn_memoize_ops,

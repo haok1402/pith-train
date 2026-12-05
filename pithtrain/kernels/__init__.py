@@ -2,6 +2,7 @@
 PithTrain's kernel library: __all__ is its interface, each name's docstring its contract.
 """
 
+from pithtrain.kernels.bf16_expert_combine import bf16_expert_combine_bwd, bf16_expert_combine_fwd, bf16_expert_combine_supported
 from pithtrain.kernels.bf16_expert_gemm import bf16_expert_down_dgrad, bf16_expert_gate_up_dgrad, bf16_expert_down_fwd, bf16_expert_gate_up_fwd, bf16_expert_down_wgrad, bf16_expert_gate_up_wgrad
 from pithtrain.kernels.bf16_expert_slots import bf16_expert_gather_rows, bf16_expert_gather_sum, bf16_expert_group_slots, bf16_expert_segment_sum
 from pithtrain.kernels.bf16_expert_support import bf16_experts_supported
@@ -95,6 +96,9 @@ __all__.append("memoized_launch")
 __all__.append("mla_qkv_pack_fwd")
 
 # BF16 fused experts (CuTe on SM90, TIRx on SM100)
+__all__.append("bf16_expert_combine_bwd")
+__all__.append("bf16_expert_combine_fwd")
+__all__.append("bf16_expert_combine_supported")
 __all__.append("bf16_expert_down_dgrad")
 __all__.append("bf16_expert_gate_up_dgrad")
 __all__.append("bf16_expert_down_fwd")
