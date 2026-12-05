@@ -47,6 +47,7 @@ KERNELS = PKG / "kernels"
 
 # SM90 kernels with no SM100 sibling.
 SM90_ONLY = {
+    "fp8_cross_entropy_sm90",
     "delta_matching_bwd_sm90",
     "delta_matching_fwd_sm90",
     "delta_matching_sm90",
