@@ -800,10 +800,16 @@ def mla_zigzag_backward(
     grad_recv_slot_k_pe: Optional[torch.Tensor] = None
     grad_work: Optional[List[Work]] = None
 
+    # Strided FA4 V-gradient stores are safe when every head starts at a 16-byte boundary.
+    direct_dv = qk_nope_head_dim % 8 == 0 and v_head_dim % 8 == 0
     for step in range(cp_size):
         if step + 1 < cp_size:
             next_kv, next_pe, kv_work = post_ring_kv(normed_kv, k_pe, cp_group, dst, src)
 
+        front = 0 < step <= cp_rank
+        kv_len = block if front else normed_kv.shape[1]
+        dkv = dkv_buffer[:, :kv_len]
+        value_grad = dkv[..., qk_nope_head_dim:] if direct_dv else None
         if step == 0:
             normed_kv_block = normed_kv
             k_nope, value = mla_decompress(
@@ -812,9 +818,8 @@ def mla_zigzag_backward(
             key = key_buffer
             mla_pack_key(k_nope, k_pe, key)
             dq_step, dkey_step, dvalue_step = _flash_attn_bwd(
-                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=True
+                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=True, dv=value_grad
             )
-            front = False
         elif step <= cp_rank:
             normed_kv_block = normed_kv[:, :block]
             k_nope, value = mla_decompress(
@@ -823,9 +828,8 @@ def mla_zigzag_backward(
             key = key_buffer[:, :block]
             mla_pack_key(k_nope, k_pe[:, :block], key)
             dq_step, dkey_step, dvalue_step = _flash_attn_bwd(
-                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=False
+                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=False, dv=value_grad
             )
-            front = True
         else:
             normed_kv_block = normed_kv
             k_nope, value = mla_decompress(
@@ -842,13 +846,14 @@ def mla_zigzag_backward(
                 lse_back,
                 softmax_scale=sm_scale,
                 causal=False,
+                dv=value_grad,
             )
-            front = False
 
         dk_nope, dk_pe = torch.split(dkey_step, [qk_nope_head_dim, rope_dim], dim=-1)
-        kv_len = dk_nope.shape[1]
-        dkv = dkv_buffer[:, :kv_len]
-        mla_pack_kv_grad(dk_nope, dvalue_step, dkv)
+        if direct_dv:
+            dkv[..., :qk_nope_head_dim].copy_(dk_nope)
+        else:
+            mla_pack_kv_grad(dk_nope, dvalue_step, dkv)
         dy = dkv.reshape(batch * kv_len, out_features)
         if use_fp8:
             # The wgrad's transposed FP8 latent block is quantized again rather than saved.
