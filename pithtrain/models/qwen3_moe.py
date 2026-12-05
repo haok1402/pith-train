@@ -9,6 +9,7 @@ from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
+    bf16_expert_combine_supported,
     bf16_experts_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
@@ -21,6 +22,7 @@ from pithtrain.modules.load_balance import (
     replay_indices,
 )
 from pithtrain.modules.recompute import norm_recompute
+from pithtrain.operators.bf16_expert_combine import combine_bf16_experts
 from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
@@ -372,6 +374,17 @@ class Qwen3MoeDecoderLayer(nn.Module):
         if distributed.ep_size == 1:
             weighted = moe_outs.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)
             return residual + weighted.sum(dim=1).to(moe_outs.dtype).view(*residual.shape)
+        if (
+            not training.fp8
+            and moe_outs.dtype == residual.dtype == torch.bfloat16
+            and moe_local_idxs.dtype == torch.int64
+            and topk_weight.dtype in (torch.float32, torch.bfloat16)
+            and topk_weight.numel() > 0
+            and moe_local_idxs.numel() == topk_weight.numel()
+            and all(t.is_contiguous() for t in (moe_outs, residual, moe_local_idxs, topk_weight))
+            and bf16_expert_combine_supported(moe_outs.size(-1))
+        ):
+            return combine_bf16_experts(moe_outs, moe_local_idxs, topk_weight, residual)
         permuted_probs = topk_weight.view(-1)[moe_local_idxs]
         token_indices = moe_local_idxs // topk_weight.shape[1]
         weighted = (moe_outs.float() * permuted_probs.unsqueeze(-1)).to(moe_outs.dtype)

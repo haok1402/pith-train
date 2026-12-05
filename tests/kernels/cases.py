@@ -375,6 +375,7 @@ def meshes_of(model: Model) -> list[Mesh]:
 # Families ----------------------------------------------------------------------------------------
 
 FAMILIES = {
+    'bf16_expert_combine': dict(shapes=['bf16_expert_combine'], kernels=['bf16_expert_combine_supported', 'bf16_expert_combine_fwd', 'bf16_expert_combine_bwd']),
     'bf16_expert_gemm': dict(shapes=['moe_experts'], kernels=['bf16_expert_gate_up_fwd', 'bf16_expert_down_fwd', 'bf16_expert_down_dgrad', 'bf16_expert_gate_up_dgrad', 'bf16_expert_gate_up_wgrad', 'bf16_expert_down_wgrad']),
     'bf16_expert_slots': dict(shapes=['moe_experts'], kernels=['bf16_expert_group_slots', 'bf16_expert_gather_rows', 'bf16_expert_gather_sum', 'bf16_expert_segment_sum']),
     'causal_conv1d': dict(shapes=['causal_conv1d'], kernels=['causal_conv1d_fwd', 'causal_conv1d_bwd', 'causal_conv1d_empty']),
@@ -560,6 +561,28 @@ def moe_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
     return collect.cases
 
 
+def bf16_expert_combine_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
+    experts = model.experts
+    collect = Collector()
+    for mesh in meshes:
+        if mesh.ep > 1:
+            tokens = mesh.tokens_per_gpu
+            collect.add(
+                f"T{k(tokens)}",
+                mesh,
+                lambda tokens=tokens: dict(
+                    axes=dict(
+                        T=tokens,
+                        hidden=experts.hidden,
+                        top_k=experts.top_k,
+                        num_experts=experts.num_experts,
+                    ),
+                    weight=dict(layers=experts.layers),
+                ),
+            )
+    return collect.cases
+
+
 def dense_gemm_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
     collect = Collector()
     Ts = sorted({m.tokens_per_gpu for m in meshes})
@@ -717,6 +740,7 @@ def pointwise_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
 def shapes_of(model: Model) -> list[str]:
     shapes = ["dense_gemm", "weight_quant"]
     shapes += ["moe_experts"] if model.experts is not None else []
+    shapes += ["bf16_expert_combine"] if model.name == "qwen3-30b-a3b" else []
     shapes += ["attention"] + (["ring_attention"] if model.attention.supports_cp else [])
     shapes += ["gated_delta_rule", "causal_conv1d"] if model.linear_attention is not None else []
     shapes += ["cross_entropy"] + (["swiglu_dense"] if model.swiglu_widths else [])
@@ -750,6 +774,7 @@ def model_cases(model: Model) -> list[dict]:
 
 
 GENERATORS = dict(
+    bf16_expert_combine=bf16_expert_combine_cases,
     moe_experts=moe_cases,
     dense_gemm=dense_gemm_cases,
     weight_quant=weight_quant_cases,
