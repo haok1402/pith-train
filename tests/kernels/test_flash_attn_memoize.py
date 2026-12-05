@@ -8,26 +8,31 @@ import os
 import pytest
 import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
+from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
 
+from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     delta_matching_bwd,
     delta_matching_bwd_prepare,
     delta_matching_fwd,
     delta_matching_peer_fwd,
     delta_matching_supported,
+    stage_compile_options,
 )
-from pithtrain.models.glm4_moe_lite import Glm4MoeLiteAttention
+from pithtrain.models import glm4_moe_lite
+from pithtrain.models.glm4_moe_lite import Glm4MoeLiteAttention, Glm4MoeLiteDecoderLayer
 from pithtrain.operators.cp_sequence import _zigzag_head_send, reorder_zigzag_head_receive
 from pithtrain.operators.delta_matching import (
     delta_matching_attn_from_peers,
     delta_matching_attn_func,
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.mla_send_pack import (
     pack_mla_zigzag_head_send,
     pack_mla_zigzag_rotary_head_send,
 )
-from tests.kernels.cases import params, seed_of
+from tests.kernels.cases import params, seed_of, select
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
 
 BOUNDS = {
@@ -405,10 +410,28 @@ def test_delta_matching_peer_layout(peers, batch):
     assert torch.equal(expected_grad.view(torch.int16), actual_grad.view(torch.int16))
 
 
-@pytest.mark.parametrize(("peers", "batch", "offset"), [(3, 2, 0), (4, 1, 0), (4, 1, 1)])
-def test_delta_matching_mla_send_layout(peers, batch, offset):
+(GLM_CP4_32K,) = (
+    case["axes"]
+    for case in select("ring_attention", "glm-4.7-flash")
+    if case["axes"]["seq"] == 32768 and case["axes"]["cp"] == 4
+)
+
+
+@pytest.mark.parametrize(
+    ("peers", "batch", "seq", "heads", "offset"),
+    [
+        (3, 2, 128, 6, 0),
+        (4, 1, 128, 8, 0),
+        (4, 1, 128, 8, 1),
+        pytest.param(
+            *(GLM_CP4_32K[key] for key in ("cp", "B", "S_local", "Hq")),
+            0,
+            id="glm-32k-cp4",
+        ),
+    ],
+)
+def test_delta_matching_mla_send_layout(peers, batch, seq, heads, offset):
     generator = torch.Generator(device="cuda").manual_seed(305)
-    seq, heads = 128, 2 * peers
 
     def sample(shape):
         return torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
@@ -457,16 +480,82 @@ def test_delta_matching_mla_send_layout(peers, batch, offset):
         return pack_mla_zigzag_rotary_head_send(query, kv, latent, key_tail, coeffs, peers)
 
     inputs = query, kv, shared_key
-    expected = torch.compile(unfused_send, fullgraph=True, dynamic=False)(*inputs, *coeff_storage)
+    options = (
+        {"cpp_wrapper": True, **stage_compile_options()} if seq == GLM_CP4_32K["S_local"] else None
+    )
+    expected = torch.compile(unfused_send, fullgraph=True, dynamic=False, options=options)(
+        *inputs, *coeff_storage
+    )
     grad = sample(expected.shape)
     expected_grads = torch.autograd.grad(expected, inputs, grad)
     for send in (staged_send, inline_send):
-        actual = torch.compile(send, fullgraph=True, dynamic=False)(*inputs, *coeff_storage)
+        actual = torch.compile(send, fullgraph=True, dynamic=False, options=options)(
+            *inputs, *coeff_storage
+        )
         assert torch.equal(expected.view(torch.int16), actual.view(torch.int16)), send.__name__
         for before, after in zip(
             expected_grads, torch.autograd.grad(actual, inputs, grad), strict=True
         ):
             assert torch.equal(before.view(torch.int16), after.view(torch.int16)), send.__name__
+
+
+def test_delta_matching_mla_send_stage_rounding(monkeypatch):
+    peers, batch, seq, heads = (GLM_CP4_32K[key] for key in ("cp", "B", "S_local", "Hq"))
+    dim, value_dim, rope, lora = (GLM_CP4_32K[key] for key in ("D", "Dv", "rope", "lora"))
+    hidden = torch.zeros((batch, seq, 2), device="cuda", dtype=torch.bfloat16)
+    probe = hidden.new_empty((batch, 128, heads, dim))
+    require_delta_matching(probe, probe, probe)
+    hidden[..., 0] = 1
+    coeff = hidden.new_full((batch, seq, rope), 0.70703125)
+    monkeypatch.setattr(training, "fp8_attention", True)
+    monkeypatch.setattr(training, "Linear", BF16Linear, raising=False)
+    monkeypatch.setattr(distributed, "cp_size", peers, raising=False)
+    monkeypatch.setattr(distributed, "cp_group", None, raising=False)
+
+    def exchange_input(qkv, group, *, reorder):
+        assert not reorder
+        return _zigzag_head_send(qkv, peers)
+
+    def keep_layout(value, group):
+        return value
+
+    def observe_query_tail(payload, scale):
+        return payload[0, 0, 0, 0, 0, dim - rope].expand(batch, seq, heads, value_dim)
+
+    monkeypatch.setattr(glm4_moe_lite, "exchange_zigzag_head_input", exchange_input)
+    monkeypatch.setattr(glm4_moe_lite, "exchange_zigzag_head_payload", keep_layout)
+    monkeypatch.setattr(glm4_moe_lite, "exchange_zigzag_head_output", keep_layout)
+    monkeypatch.setattr(glm4_moe_lite, "delta_matching_attn_from_peers", observe_query_tail)
+    config = Glm4MoeLiteConfig(
+        hidden_size=2,
+        intermediate_size=4,
+        first_k_dense_replace=1,
+        num_attention_heads=heads,
+        q_lora_rank=None,
+        qk_nope_head_dim=dim - rope,
+        qk_rope_head_dim=rope,
+        kv_lora_rank=lora,
+        v_head_dim=value_dim,
+    )
+    layer = Glm4MoeLiteDecoderLayer(config, 0).to(device=hidden.device, dtype=hidden.dtype)
+    layer.input_layernorm = layer.post_attention_layernorm = torch.nn.Identity()
+    with torch.no_grad():
+        attn = layer.self_attn
+        for projection in (attn.q_proj, attn.kv_a_proj_with_mqa, attn.kv_b_proj, attn.o_proj):
+            projection.weight.zero_()
+        attn.q_proj.weight[dim - rope, 0] = 1.0078125
+        attn.q_proj.weight[dim - rope + 1, 0] = 1
+        attn.o_proj.weight[1, 0] = 1
+        fallback = torch.compile(layer.forward_stage1_compute, backend="aot_eager", fullgraph=True)
+        staged, *_ = fallback(hidden, (coeff, coeff))
+        assert torch.equal(staged[..., 1], hidden.new_full((batch, seq), 0.00390625))
+        layer.forward_stage1_compute(hidden, (coeff, coeff))
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as trace:
+            inline, *_ = layer.forward_stage1_compute(hidden, (coeff, coeff))
+        assert torch.equal(inline[..., 1], hidden.new_full((batch, seq), 0.005523681640625))
+        assert any(
+            event.key == "pithtrain::mla_rotary_head_send_pack" for event in trace.key_averages()
+        )
 
 
 def test_delta_matching_strided_projections():

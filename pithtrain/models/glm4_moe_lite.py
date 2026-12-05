@@ -382,6 +382,7 @@ class Glm4MoeLiteAttention(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         *,
         fuse_query_backward: bool = False,
+        use_inductor_mla_send: bool = False,
     ) -> torch.Tensor:
         B, S, _ = hidden_states.size()
         q_in_proj = self.q_proj if self.q_lora_rank is None else self.q_a_proj
@@ -432,6 +433,7 @@ class Glm4MoeLiteAttention(nn.Module):
                 )
                 if (
                     use_peer_layout
+                    and use_inductor_mla_send
                     and (self.qk_nope_head_dim, self.qk_rope_head_dim) == (192, 64)
                     and self.supports_projection_rotary_gradient(projected_query, rotary_posemb)
                     and all(tensor.is_contiguous() for tensor in (projected_query, kv, q_pe, k_pe))
@@ -512,7 +514,6 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    @torch.compile(fullgraph=True, options={"cpp_wrapper": True, **stage_compile_options()})
     def forward_stage1_compute(
         self,
         hidden_states: torch.Tensor,
@@ -520,10 +521,37 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
         cu_seqlens: torch.Tensor | None = None,
         replay_idx: torch.Tensor | None = None,
     ):
+        # An enclosing compiler owns the lowering when it traces this entry point.
+        return self._forward_stage1_compute(
+            hidden_states,
+            rotary_posemb,
+            cu_seqlens,
+            replay_idx,
+            use_inductor_mla_send=not torch.compiler.is_compiling(),
+        )
+
+    @torch.compile(
+        backend="inductor",
+        fullgraph=True,
+        options={"cpp_wrapper": True, **stage_compile_options()},
+    )
+    def _forward_stage1_compute(
+        self,
+        hidden_states: torch.Tensor,
+        rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: torch.Tensor | None,
+        replay_idx: torch.Tensor | None,
+        *,
+        use_inductor_mla_send: bool,
+    ):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(
-            hidden_states, rotary_posemb, cu_seqlens, fuse_query_backward=True
+            hidden_states,
+            rotary_posemb,
+            cu_seqlens,
+            fuse_query_backward=True,
+            use_inductor_mla_send=use_inductor_mla_send,
         )
         hidden_states = residual + hidden_states
         residual = hidden_states
