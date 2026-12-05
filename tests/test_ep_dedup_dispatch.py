@@ -110,8 +110,7 @@ def receive_lifetime_worker(rank, world_size):
         shape = next(
             case["axes"]
             for case in select("bf16_expert_gemm", "qwen3-30b-a3b")
-            if case["axes"]["ep"] == world_size
-            and case["axes"]["routing"] == "balanced"
+            if case["axes"]["ep"] == world_size and case["axes"]["routing"] == "balanced"
         )
         rows, hidden = shape["T"], shape["hidden"]
         splits = [rows // world_size] * world_size
