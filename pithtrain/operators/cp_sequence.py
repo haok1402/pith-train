@@ -16,6 +16,7 @@ from torch.distributed import (
     P2POp,
     ProcessGroup,
     all_to_all,
+    all_to_all_single,
     batch_isend_irecv,
     get_global_rank,
     get_rank,
@@ -30,6 +31,7 @@ __all__ = [
     "zigzag_varlen_index",
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
+    "exchange_zigzag_heads",
     "prepend_conv_state",
 ]
 
@@ -197,6 +199,68 @@ def contiguous_to_zigzag(x: torch.Tensor, cp_group: ProcessGroup) -> torch.Tenso
     softmax attention layers that follow.
     """
     return _c2z(x, cp_group.group_name)
+
+
+@torch.library.custom_op("pithtrain::exchange_zigzag_heads", mutates_args=())
+def _exchange_zigzag_heads(
+    x: torch.Tensor, cp_size: int, group_name: str, to_heads: bool
+) -> torch.Tensor:
+    group = _resolve_process_group(group_name)
+    batch, seq, heads, width = x.shape
+    if to_heads:
+        local_heads, block = heads // cp_size, seq // 2
+        send = x.reshape(batch, 2, block, cp_size, local_heads, width)
+        send = send.permute(3, 0, 1, 2, 4, 5).contiguous()
+    else:
+        block = seq // (2 * cp_size)
+        blocks = x.reshape(batch, 2, cp_size, block, heads, width)
+        send = torch.stack((blocks[:, 0], blocks[:, 1].flip(1)), dim=2)
+        send = send.transpose(0, 1).contiguous()
+    recv = torch.empty_like(send)
+    all_to_all_single(recv, send, group=group)
+    if to_heads:
+        # The zigzag front blocks arrive in ascending rank order, the back blocks in descending.
+        front = recv[:, :, 0].transpose(0, 1)
+        back = recv[:, :, 1].flip(0).transpose(0, 1)
+        return torch.cat((front, back), dim=1).reshape(batch, seq * cp_size, local_heads, width)
+    return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, seq // cp_size, heads * cp_size, width)
+
+
+@_exchange_zigzag_heads.register_fake
+def _fake_exchange_zigzag_heads(x, cp_size, group_name, to_heads):
+    batch, seq, heads, width = x.shape
+    if to_heads:
+        return x.new_empty((batch, seq * cp_size, heads // cp_size, width))
+    return x.new_empty((batch, seq // cp_size, heads * cp_size, width))
+
+
+def _setup_head_exchange(ctx, inputs, output):
+    _, ctx.cp_size, ctx.group_name, ctx.to_heads = inputs
+
+
+def _head_exchange_backward(ctx, grad):
+    return (
+        _exchange_zigzag_heads(grad, ctx.cp_size, ctx.group_name, not ctx.to_heads),
+        None,
+        None,
+        None,
+    )
+
+
+_exchange_zigzag_heads.register_autograd(
+    _head_exchange_backward, setup_context=_setup_head_exchange
+)
+
+
+def exchange_zigzag_heads(
+    x: torch.Tensor, cp_group: ProcessGroup, *, to_heads: bool
+) -> torch.Tensor:
+    """
+    Exchange [B, local zigzag sequence, all heads, D] for [B, full sequence, local heads, D],
+    or do the inverse. All ranks must hold equal-sized sequence and head shards. This lets
+    independent attention heads see the full causal sequence while the residual stays zigzag.
+    """
+    return _exchange_zigzag_heads(x, cp_group.size(), cp_group.group_name, to_heads)
 
 
 def _shift(payload: torch.Tensor, into: torch.Tensor, group: ProcessGroup, forward: bool) -> None:
