@@ -14,6 +14,7 @@ from pithtrain.kernels import (
     delta_matching_bwd_prepare,
     delta_matching_fwd,
     delta_matching_supported,
+    packed_attention_available,
     packed_attention_supported,
 )
 from pithtrain.operators import flash_attn_v4
@@ -289,7 +290,8 @@ def test_packed_attention_compiled_backward(monkeypatch, force_fallback):
 def test_packed_attention_unaligned_backward(monkeypatch, compile_op):
     q, k, v, dout = attention_inputs(256, 2, 2, 512)
     qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
-    if not packed_attention_supported(qkv):
+    assert packed_attention_supported(qkv) == packed_attention_available()
+    if not packed_attention_available():
         if os.environ.get("PITHTRAIN_REQUIRE_PACKED_ATTENTION") == "1":
             pytest.fail("Packed Hopper attention fell back to FA4")
         pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")

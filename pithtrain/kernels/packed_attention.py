@@ -6,11 +6,14 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["packed_attention_supported", "packed_attention_fwd", "packed_attention_bwd"]
+__all__ = ["packed_attention_available", "packed_attention_supported", "packed_attention_fwd", "packed_attention_bwd"]
 
 
 @torch.compiler.assume_constant_result
 def packed_attention_available() -> bool:
+    """
+    Whether this device can dispatch to the optional Hopper packed attention provider.
+    """
     if ARCH_MAJOR != 9:
         return False
     from pithtrain.kernels.packed_attention_sm90 import packed_attention_available_sm90

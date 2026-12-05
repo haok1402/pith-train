@@ -23,6 +23,7 @@ from pithtrain.kernels import (
     delta_matching_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
+    packed_attention_available,
     stage_compile_options,
 )
 from pithtrain.models.interface import RoutingInfo
@@ -298,6 +299,7 @@ class Glm4MoeLiteAttention(nn.Module):
         self.v_head_dim = config.v_head_dim
         self.qk_nope_head_dim = config.qk_nope_head_dim
         self.q_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        self.packed_attention = not training.fp8 and packed_attention_available()
         self.q_lora_rank = config.q_lora_rank
         if self.q_lora_rank is None:
             self.q_proj = training.Linear(hidden_size, self.num_heads * self.q_head_dim, bias=False)
@@ -383,7 +385,7 @@ class Glm4MoeLiteAttention(nn.Module):
                     )
                 if self.fp8_attention and delta_matching_supported(q, k, value_states):
                     attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
-                elif self.q_head_dim == self.v_head_dim and (exchange_heads or not training.fp8):
+                elif self.q_head_dim == self.v_head_dim and (exchange_heads or self.packed_attention):
                     if not exchange_heads:
                         qkv = torch.cat((q, k, value_states), dim=-1)
                     attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
