@@ -4,6 +4,7 @@ Dense Qwen3.5 text tower, including checkpoints published as Qwen3.8-27B.
 
 import torch
 from torch import nn
+from torch.distributed.fsdp import FSDPModule
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
 from pithtrain.contexts import distributed, training
@@ -18,7 +19,12 @@ from pithtrain.models.qwen35_moe import (
 from pithtrain.operators.cp_sequence import contiguous_to_zigzag, zigzag_to_contiguous
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import (
+    FP8_MLP_CHECKPOINT,
+    BF16Linear,
+    FP8Linear,
+    fp8_swiglu_main_grad,
+)
 from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
@@ -44,7 +50,31 @@ class Qwen35MLP(nn.Module):
         """
         Project, gate, and reduce the hidden states.
         """
-        quantized_x = training.Linear.quantize_input(x)
+        projections = self.gate_proj, self.up_proj, self.down_proj
+        sharded_projections = any(isinstance(layer, FSDPModule) for layer in projections)
+        if (
+            torch.is_grad_enabled()
+            and x.numel() > 0
+            and x.numel() // x.shape[-1] % 128 == 0
+            and not sharded_projections
+            and all(
+                isinstance(layer, FP8Linear) and layer.main_grad is not None
+                for layer in projections
+            )
+        ):
+            return fp8_swiglu_main_grad(x, *projections)
+        if (
+            torch.is_grad_enabled()
+            and FP8_MLP_CHECKPOINT.get()
+            and not sharded_projections
+            and all(not isinstance(layer, FP8Linear) or layer.fp8_aligned for layer in projections)
+        ):
+            raise RuntimeError("FP8 MLP checkpointing requires the fused FP8 main-grad path")
+        quantized_x = (
+            None
+            if any(isinstance(layer, FSDPModule) for layer in (self.gate_proj, self.up_proj))
+            else training.Linear.quantize_input(x)
+        )
         gate = self.gate_proj(x, quantized_x)
         up = self.up_proj(x, quantized_x)
         return self.down_proj(silu_mul(gate, up))
@@ -148,6 +178,13 @@ class Qwen35DecoderLayer(nn.Module):
         Run attention and the dense MLP with residuals, restoring zigzag context order at the end of
         a linear-attention run.
         """
+        if self.is_linear:
+            mixer = self.linear_attn
+            if isinstance(mixer.in_proj_qkv, FP8Linear) and any(
+                isinstance(projection, FSDPModule)
+                for projection in (mixer.in_proj_qkv, mixer.in_proj_z, mixer.out_proj)
+            ):
+                return self.reference_forward(hidden_states, rotary_posemb, cu_seqlens)
         hidden_states, residual, _ = self.forward_stage1(hidden_states, rotary_posemb, cu_seqlens)
         hidden_states = self.forward_stage3(hidden_states)
         return self.forward_stage5(hidden_states, None, None, residual)

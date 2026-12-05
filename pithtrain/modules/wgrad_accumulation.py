@@ -127,17 +127,16 @@ def _attach_main_grads(
             return
         # Keep any gradient the weight got outside its layer, e.g. kv_b_proj in MLA ring attention.
         for fsdp_param, main_grad in pairs:
+            param = getattr(fsdp_param, "_unsharded_param", None)
+            if param is None or not param.requires_grad:
+                continue
             storage = main_grad.untyped_storage()
             if storage.nbytes() == 0:
-                # FSDP may call post_backward on a group that has never been unsharded.
-                if not lazy or not hasattr(fsdp_param, "_unsharded_param"):
-                    continue
-                if not fsdp_param.unsharded_param.requires_grad:
+                if not lazy:
                     continue
                 # Keep the reduce-scatter inputs consistent across ranks for unused weights.
                 storage.resize_(main_grad.numel() * main_grad.element_size())
                 main_grad.zero_()
-            param = fsdp_param.unsharded_param
             if param.grad is not None:
                 main_grad.add_(param.grad)
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.

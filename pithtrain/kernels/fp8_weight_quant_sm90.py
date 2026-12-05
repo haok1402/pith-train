@@ -32,7 +32,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from pithtrain.kernels.cute_compile_sm90 import TORCH2CUTE, fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import lds_b32, lds_v4, max_u16x2, prmt_args_last, st_v2, st_v4
+from pithtrain.kernels.cute_ptx_sm90 import lds_b32, lds_v4, max_u16x2, prmt, st_v2, st_v4
 from pithtrain.kernels.fp8_e8m0_scale_sm90 import AMAX_MIN, FP8_MAX_RCP
 
 __all__ = ["fp8_quant_weight_sm90", "fp8_quant_weight_grouped_sm90", "fp8_shard_amax_sm90", "fp8_shard_cast_sm90", "fp8_scales_sm90", "fp8_pack_transpose_sm90", "fp8_shard_amax_multi_sm90", "fp8_scales_multi_sm90"]
@@ -275,11 +275,11 @@ def transpose4(row0_word: Uint32, row1_word: Uint32, row2_word: Uint32, row3_wor
     """
     4x4 byte transpose: word r holds row r; result word c holds column c.
     """
-    rows01_cols01 = prmt_args_last(row0_word, row1_word, 0x5140)
-    rows01_cols23 = prmt_args_last(row0_word, row1_word, 0x7362)
-    rows23_cols01 = prmt_args_last(row2_word, row3_word, 0x5140)
-    rows23_cols23 = prmt_args_last(row2_word, row3_word, 0x7362)
-    return [prmt_args_last(rows01_cols01, rows23_cols01, 0x5410), prmt_args_last(rows01_cols01, rows23_cols01, 0x7632), prmt_args_last(rows01_cols23, rows23_cols23, 0x5410), prmt_args_last(rows01_cols23, rows23_cols23, 0x7632)]
+    rows01_cols01 = prmt(row0_word, row1_word, 0x5140)
+    rows01_cols23 = prmt(row0_word, row1_word, 0x7362)
+    rows23_cols01 = prmt(row2_word, row3_word, 0x5140)
+    rows23_cols23 = prmt(row2_word, row3_word, 0x7362)
+    return [prmt(rows01_cols01, rows23_cols01, 0x5410), prmt(rows01_cols01, rows23_cols01, 0x7632), prmt(rows01_cols23, rows23_cols23, 0x5410), prmt(rows01_cols23, rows23_cols23, 0x7632)]
 
 
 @cute.jit
