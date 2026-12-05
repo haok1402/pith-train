@@ -24,7 +24,7 @@ from pithtrain.kernels.gated_delta_rule_cp import chunk_gdr_cp_bwd_post, chunk_g
 from pithtrain.kernels.gated_delta_rule_pinned import chunk_gdr_bwd_pinned, chunk_gdr_fwd_pinned, gated_delta_rule_pinned_supported
 from pithtrain.kernels.group_bias_add import group_bias_add
 from pithtrain.kernels.log_prob import log_prob_bwd, log_prob_fwd
-from pithtrain.kernels.mla_send_pack import mla_send_pack_bwd, mla_send_pack_fwd
+from pithtrain.kernels.mla_send_pack import mla_send_pack_bwd, mla_send_pack_fwd, mla_send_pack_rotary_fwd
 from pithtrain.kernels.segment_sum import segment_sum
 from pithtrain.kernels.silu_mul import silu_mul_bwd, silu_mul_fwd
 from pithtrain.kernels.compile_options import stage_compile_options
@@ -149,4 +149,5 @@ __all__.append("delta_matching_fwd")
 __all__.append("delta_matching_peer_fwd")
 __all__.append("delta_matching_supported")
 __all__.append("mla_send_pack_fwd")
+__all__.append("mla_send_pack_rotary_fwd")
 __all__.append("mla_send_pack_bwd")

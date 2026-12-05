@@ -10,7 +10,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from pithtrain.kernels.cute_compile_sm90 import TORCH2CUTE, fake, fake_stream
 from pithtrain.kernels.cute_ptx_sm90 import asm, to_ir
 
-__all__ = ["mla_send_pack_fwd_sm90", "mla_send_pack_bwd_sm90"]
+__all__ = ["mla_send_pack_fwd_sm90", "mla_send_pack_rotary_fwd_sm90", "mla_send_pack_bwd_sm90"]
 
 TILE_ROWS = 32
 THREADS = 256
@@ -64,6 +64,78 @@ def pack_send(mQuery, mKV, mQueryTail, mKeyTail, mSend):
 def launch_pack_send(mQuery, mKV, mQueryTail, mKeyTail, mSend, stream):
     batch, seq, heads, _ = mQuery.shape
     pack_send(mQuery, mKV, mQueryTail, mKeyTail, mSend).launch(
+        grid=(cute.ceil_div(batch * seq * heads, TILE_ROWS), 3, 1),
+        block=(THREADS, 1, 1), stream=stream,
+    )
+
+
+@dsl_user_op
+def rotary_forward(primary, peer, cos, sin, *, loc=None, ip=None):
+    instructions = """{
+        .reg .f32 product;
+        mul.rn.f32 product, $2, $4;
+        fma.rn.f32 $0, $1, $3, product;
+    }"""
+    operands = [to_ir(item, Float32, loc, ip) for item in (primary, peer, cos, sin)]
+    return Float32(asm(T.f32(), operands, instructions, "=f,f,f,f,f"))
+
+
+@cute.jit
+def copy_send_vector(source, destination, group):
+    part = cute.local_tile(source, (VECTOR,), (group,))
+    destination.store(part.load())
+
+
+@cute.jit
+def write_rotary_vector(source, cos, sin, destination, group, input_group):
+    tail_group = group - 192 // VECTOR
+    half_groups = 32 // VECTOR
+    raw = cute.local_tile(source, (2 * VECTOR,), (input_group + tail_group % half_groups,)).load().to(Float32)
+    cosines = cute.local_tile(cos, (VECTOR,), (tail_group,)).load().to(Float32)
+    sines = cute.local_tile(sin, (VECTOR,), (tail_group,)).load().to(Float32)
+    result = cute.make_rmem_tensor(VECTOR, BFloat16)
+    for index in cutlass.range_constexpr(VECTOR):
+        even, odd = raw[2 * index], raw[2 * index + 1]
+        primary = cutlass.select_(tail_group < half_groups, even, odd)
+        peer = cutlass.select_(tail_group < half_groups, -odd, even)
+        result[index] = rotary_forward(primary, peer, cosines[index], sines[index]).to(BFloat16)
+    destination.store(result.load())
+
+
+@cute.kernel
+def pack_rotary_send(mQuery, mKV, mLatent, mCos, mSin, mSend):
+    tidx, _, _ = cute.arch.thread_idx()
+    tile, part, _ = cute.arch.block_idx()
+    batch_count, seq, heads, _ = mQuery.shape
+    group, row_base = tidx % 32, tidx // 32
+    for row_offset in cutlass.range_constexpr(TILE_ROWS // 8):
+        row = tile * TILE_ROWS + row_base + 8 * row_offset
+        if row < batch_count * seq * heads:
+            batch, token, head = projection_slot(row, seq, heads)
+            cos_batch = 0 if const_expr(mCos.shape[0] == 1) else batch
+            sin_batch = 0 if const_expr(mSin.shape[0] == 1) else batch
+            cos, sin = mCos[cos_batch, token, None], mSin[sin_batch, token, None]
+            payload = payload_row(mSend, batch, token, head)
+            destination = cute.local_tile(payload, (VECTOR,), (part * 32 + group,))
+            if part == 0:
+                source = mQuery[batch, token, head, None]
+                if group < 192 // VECTOR:
+                    copy_send_vector(source, destination, group)
+                else:
+                    write_rotary_vector(source, cos, sin, destination, group, 192 // (2 * VECTOR))
+            elif part == 1:
+                if group < 192 // VECTOR:
+                    copy_send_vector(mKV[batch, token, head, None], destination, group)
+                else:
+                    write_rotary_vector(mLatent[batch, token, None], cos, sin, destination, group, 512 // (2 * VECTOR))
+            else:
+                copy_send_vector(mKV[batch, token, head, None], destination, 192 // VECTOR + group)
+
+
+@cute.jit
+def launch_pack_rotary_send(mQuery, mKV, mLatent, mCos, mSin, mSend, stream):
+    batch, seq, heads, _ = mQuery.shape
+    pack_rotary_send(mQuery, mKV, mLatent, mCos, mSin, mSend).launch(
         grid=(cute.ceil_div(batch * seq * heads, TILE_ROWS), 3, 1),
         block=(THREADS, 1, 1), stream=stream,
     )
@@ -158,6 +230,13 @@ def mla_send_pack_fwd_sm90(query, kv, query_tail, key_tail, peers):
     batch, seq, heads, _ = query.shape
     packed = query.new_empty((peers, batch, 2, seq // 2, heads // peers, 768))
     launch(launch_pack_send, query, kv, query_tail, key_tail, packed)
+    return packed
+
+
+def mla_send_pack_rotary_fwd_sm90(query, kv, latent, cos, sin, peers):
+    batch, seq, heads, _ = query.shape
+    packed = query.new_empty((peers, batch, 2, seq // 2, heads // peers, 768))
+    launch(launch_pack_rotary_send, query, kv, latent, cos, sin, packed)
     return packed
 
 

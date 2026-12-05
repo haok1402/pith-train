@@ -23,7 +23,10 @@ from pithtrain.operators.delta_matching import (
     delta_matching_attn_func,
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
-from pithtrain.operators.mla_send_pack import pack_mla_zigzag_head_send
+from pithtrain.operators.mla_send_pack import (
+    pack_mla_zigzag_head_send,
+    pack_mla_zigzag_rotary_head_send,
+)
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
 
@@ -422,14 +425,16 @@ def test_delta_matching_mla_send_layout(peers, batch, offset):
     coeffs = get_coeffs(*coeff_storage)
     assert all(coeff.is_contiguous() and coeff.data_ptr() % 16 == 2 * offset for coeff in coeffs)
 
-    def send(query, kv, shared_key, cos, sin, fuse):
+    def rotate(query, shared_key, cos, sin):
         # Form the offset views inside the compiled graph.
         coeffs = get_coeffs(cos, sin)
         query_tail, key_tail = Glm4MoeLiteAttention.apply_rotary_pairs(
             query[..., 192:], shared_key, coeffs
         )
-        if fuse:
-            return pack_mla_zigzag_head_send(query, kv, query_tail, key_tail, coeffs, peers)
+        return query_tail, key_tail, coeffs
+
+    def unfused_send(query, kv, shared_key, cos, sin):
+        query_tail, key_tail, _ = rotate(query, shared_key, cos, sin)
         qkv = torch.cat(
             (
                 query[..., :192],
@@ -442,20 +447,26 @@ def test_delta_matching_mla_send_layout(peers, batch, offset):
         )
         return _zigzag_head_send(qkv, peers)
 
+    def staged_send(query, kv, shared_key, cos, sin):
+        query_tail, key_tail, coeffs = rotate(query, shared_key, cos, sin)
+        return pack_mla_zigzag_head_send(query, kv, query_tail, key_tail, coeffs, peers)
+
+    def inline_send(query, kv, shared_key, cos, sin):
+        _, key_tail, coeffs = rotate(query, shared_key, cos, sin)
+        latent = torch.nn.functional.pad(shared_key.squeeze(2), (512, 0))
+        return pack_mla_zigzag_rotary_head_send(query, kv, latent, key_tail, coeffs, peers)
+
     inputs = query, kv, shared_key
-    compiled = torch.compile(send, fullgraph=True, dynamic=False)
-    expected, actual = (
-        compiled(*inputs, *coeff_storage, False),
-        compiled(*inputs, *coeff_storage, True),
-    )
+    expected = torch.compile(unfused_send, fullgraph=True, dynamic=False)(*inputs, *coeff_storage)
     grad = sample(expected.shape)
-    assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
-    for before, after in zip(
-        torch.autograd.grad(expected, inputs, grad),
-        torch.autograd.grad(actual, inputs, grad),
-        strict=True,
-    ):
-        assert torch.equal(before.view(torch.int16), after.view(torch.int16))
+    expected_grads = torch.autograd.grad(expected, inputs, grad)
+    for send in (staged_send, inline_send):
+        actual = torch.compile(send, fullgraph=True, dynamic=False)(*inputs, *coeff_storage)
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16)), send.__name__
+        for before, after in zip(
+            expected_grads, torch.autograd.grad(actual, inputs, grad), strict=True
+        ):
+            assert torch.equal(before.view(torch.int16), after.view(torch.int16)), send.__name__
 
 
 def test_delta_matching_strided_projections():

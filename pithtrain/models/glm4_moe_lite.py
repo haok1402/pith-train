@@ -50,7 +50,10 @@ from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_expert
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.mla_send_pack import pack_mla_zigzag_head_send
+from pithtrain.operators.mla_send_pack import (
+    pack_mla_zigzag_head_send,
+    pack_mla_zigzag_rotary_head_send,
+)
 from pithtrain.operators.ring_attention import mla_ring_attention_func, ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -385,6 +388,7 @@ class Glm4MoeLiteAttention(nn.Module):
         quantized_hidden = training.Linear.quantize_input(hidden_states)
         q = q_in_proj(hidden_states, quantized_hidden)
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states, quantized_hidden)
+        projected_latent = compressed_kv
         if self.q_lora_rank is not None:
             q = self.q_b_proj(self.q_a_layernorm(q))
         q = q.view(B, S, self.num_heads, self.q_head_dim)
@@ -432,14 +436,14 @@ class Glm4MoeLiteAttention(nn.Module):
                     and self.supports_projection_rotary_gradient(projected_query, rotary_posemb)
                     and all(tensor.is_contiguous() for tensor in (projected_query, kv, q_pe, k_pe))
                 ):
-                    send = pack_mla_zigzag_head_send(
-                        projected_query,
-                        kv,
-                        q_pe,
-                        k_pe,
-                        rotary_posemb,
-                        cp_size,
-                    )
+                    if self.kv_lora_rank == 512 and projected_latent.is_contiguous():
+                        send = pack_mla_zigzag_rotary_head_send(
+                            projected_query, kv, projected_latent, k_pe, rotary_posemb, cp_size
+                        )
+                    else:
+                        send = pack_mla_zigzag_head_send(
+                            projected_query, kv, q_pe, k_pe, rotary_posemb, cp_size
+                        )
                     qkv = exchange_zigzag_head_payload(send, distributed.cp_group)
                 elif exchange_heads:
                     qkv = torch.cat((q, k, value_states), dim=-1)
