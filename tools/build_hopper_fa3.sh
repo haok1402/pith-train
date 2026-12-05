@@ -2,11 +2,14 @@
 set -euo pipefail
 
 : "${CUDA_HOME:?Set CUDA_HOME to the CUDA 13.2 toolkit}"
+CUDA_HOME=$(cd "$CUDA_HOME" && pwd)
+export CUDA_HOME
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/compat:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 output=${1:?Usage: bash tools/build_hopper_fa3.sh OUTPUT_DIRECTORY}
-python=${PYTHON:-python}
+python_path=$(command -v "${PYTHON:-python}")
+python="$(cd "$(dirname "$python_path")" && pwd)/$(basename "$python_path")"
 flash_rev=0251105a2fb19d2957484b7f023cd8c115286ced
 cutlass_rev=7127592069c2fe01b041e174ba4345ef9b279671
 flash_repo=${PITHTRAIN_FLASH_ATTN_REPOSITORY:-https://github.com/Dao-AILab/flash-attention}
