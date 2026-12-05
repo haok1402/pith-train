@@ -285,6 +285,40 @@ def test_packed_attention_compiled_backward(monkeypatch, force_fallback):
             assert rel_l2(grad, expected) <= BOUNDS["dq"]
 
 
+@pytest.mark.parametrize("compile_op", [False, True], ids=["eager", "compiled"])
+def test_packed_attention_unaligned_backward(monkeypatch, compile_op):
+    q, k, v, dout = attention_inputs(256, 2, 2, 512)
+    qkv = torch.cat((q, k, v), dim=-1).detach().requires_grad_()
+    if not packed_attention_supported(qkv):
+        pytest.skip("Packed attention requires the optional Hopper FlashAttention provider")
+
+    op = flash_attn_qkvpacked_func
+    if compile_op:
+        op = torch.compile(op, backend="aot_eager", fullgraph=True)
+    out = op(qkv, 0.04)
+    storage = dout.new_empty(dout.numel() + 1)
+    unaligned = storage[1:].view_as(out)
+    unaligned.copy_(dout)
+    aligned = unaligned.clone()
+    assert unaligned.is_contiguous() and unaligned.storage_offset() == 1
+    assert unaligned.data_ptr() % 16 != 0 and aligned.data_ptr() % 16 == 0
+
+    native_backward = torch.ops.flash_attn_3.bwd
+    pointers = []
+
+    def check_native_backward(grad_out, *args, **kwargs):
+        assert grad_out.is_contiguous() and grad_out.data_ptr() % 16 == 0
+        pointers.append(grad_out.data_ptr())
+        return native_backward(grad_out, *args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.flash_attn_3, "bwd", check_native_backward)
+    (expected,) = torch.autograd.grad(out, (qkv,), aligned, retain_graph=True)
+    (actual,) = torch.autograd.grad(out, (qkv,), unaligned)
+    assert len(pointers) == 2 and pointers[0] == aligned.data_ptr()
+    for got, want in zip(actual.chunk(3, dim=-1), expected.chunk(3, dim=-1), strict=True):
+        assert rel_l2(got, want) <= 5e-5
+
+
 @pytest.mark.parametrize("case", glm_delta_cases())
 def test_glm_delta_matching_training_shape(case):
     axes = case["axes"]
