@@ -426,7 +426,7 @@ class CausalAttention:
     """
     Persistent causal work with a PV-first consumer schedule.
     """
-    def __init__(self, head_dim, group_query_heads, quad_value_scales, wide_peer_value=False):
+    def __init__(self, head_dim, group_query_heads, quad_value_scales, wide_peer_value=False, late_peer_turn=False):
         self.head_dim = head_dim
         self.group_keys, self.tile_keys = 8192 // head_dim, 32768 // head_dim
         self.groups = self.tile_keys // self.group_keys
@@ -434,6 +434,7 @@ class CausalAttention:
         self.group_query_heads = group_query_heads
         self.quad_value_scales = quad_value_scales
         self.wide_peer_value = wide_peer_value
+        self.late_peer_turn = late_peer_turn
         self.full_value_tile = group_query_heads or wide_peer_value
         self.stages = 1 if group_query_heads else 2
         self.consumer_groups = 3 if group_query_heads else 2
@@ -592,10 +593,12 @@ class CausalAttention:
         # The QK destination is born after the previous tile's PV fragment dies.
         scores = cute.make_rmem_tensor(thread.partition_shape_C(shape), Float32)
         issue_multiply_tile(mma, thread, scores, query, key, False)
-        if cutlass.const_expr(not MASKED and not self.group_query_heads):
+        if cutlass.const_expr(not MASKED and not self.group_query_heads and not self.late_peer_turn):
             cute.arch.barrier_arrive(barrier_id=peer_barrier, number_of_threads=256)
         key_scales, value_scales = read_tile_scales(mKeyScale, mValueScale, key_head, tile_idx, scale, self.groups)
         warpgroup.wait_group(0)
+        if cutlass.const_expr(not MASKED and self.late_peer_turn):
+            cute.arch.barrier_arrive(barrier_id=peer_barrier, number_of_threads=256)
         if tidx == 0:
             cute.arch.mbarrier_arrive(key_empty)
         coords = thread.partition_C(cute.make_identity_tensor(shape))
@@ -728,7 +731,7 @@ def launch_forward_attention(mQuery, mQueryScale, mKey, mKeyScale, mValueT, mVal
 
 @cute.jit
 def launch_wide_peer_attention(mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream):
-    CausalAttention(mQuery.shape[2], False, True, wide_peer_value=True)(
+    CausalAttention(mQuery.shape[2], False, True, wide_peer_value=True, late_peer_turn=True)(
         mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream,
     )
 
