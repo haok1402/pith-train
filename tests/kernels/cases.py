@@ -697,11 +697,16 @@ def ring_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
 
 
 def mla_qkv_pack_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
-    return OrderedDict(
+    cases = OrderedDict(
         (label, case)
         for label, case in attention_cases(model, meshes).items()
         if case["axes"]["kind"] == "dense"
     )
+    for label, case in ring_cases(model, meshes).items():
+        axes = case["axes"]
+        if axes["Hq"] % axes["cp"] == 0:
+            cases[label] = {**case, "axes": {**axes, "Sq": axes["S_local"]}}
+    return cases
 
 
 def gdn_cases(model: Model, meshes: list[Mesh]) -> tuple[OrderedDict, OrderedDict]:
