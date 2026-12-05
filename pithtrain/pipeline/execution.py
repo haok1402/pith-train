@@ -112,9 +112,15 @@ def comm_all_to_all(ctx: ExecutionCtx, send_tensor: torch.Tensor, output_splits:
     prev = torch._C._cuda_getCurrentStream(stream.device_index)
     torch._C._cuda_setStream(stream.stream_id, stream.device_index, stream.device_type)
     try:
-        return all_to_all_async(send_tensor, output_splits, input_splits, distributed.ep_group)
+        received, work = all_to_all_async(
+            send_tensor, output_splits, input_splits, distributed.ep_group
+        )
     finally:
         torch._C._cuda_setStream(*prev)
+    # Work.wait() orders the read. Track the consumer as well so a receive buffer freed by the
+    # compute path cannot be reused on the communication stream before that read finishes.
+    received.record_stream(ctx.comp_stream)
+    return received, work
 
 
 class Stage1Args(NamedTuple):
