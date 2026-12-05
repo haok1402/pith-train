@@ -616,11 +616,14 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
             weighted = moe_outs.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)
             return residual + weighted.sum(dim=1).to(moe_outs.dtype).view(*residual.shape)
         if (
-            not training.fp8
-            and moe_outs.dtype == residual.dtype == torch.bfloat16
+            moe_outs.dtype == residual.dtype == torch.bfloat16
             and moe_local_idxs.dtype == torch.int64
             and topk_weight.dtype in (torch.float32, torch.bfloat16)
             and topk_weight.numel() > 0
+            and all(
+                tensor.is_contiguous()
+                for tensor in (moe_outs, moe_local_idxs, topk_weight, residual)
+            )
             and bf16_expert_combine_supported(moe_outs.size(-1))
         ):
             return combine_bf16_experts(moe_outs, moe_local_idxs, topk_weight, residual)
