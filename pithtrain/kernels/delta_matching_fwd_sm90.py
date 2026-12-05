@@ -457,7 +457,8 @@ class CausalAttention:
         inputs = (mQueryScale, mKeyScale, mValueScale, mOut, mLse)
         query_blocks = N // BLOCK_QUERY
         query_groups = (query_blocks + self.query_blocks_per_task - 1) // self.query_blocks_per_task
-        ctas = min(SM_COUNT, query_groups * (H // self.heads_per_task))
+        task_count = query_groups * (H // self.heads_per_task)
+        ctas = task_count if cutlass.const_expr(self.three_query_blocks) else min(SM_COUNT, task_count)
         output_copy = make_attention_output_tma(mOut) if cutlass.const_expr(self.group_query_heads) else None
         self.kernel(inputs, (query_copy, key_copy, value_copy), output_copy, mTicket, query_groups, query_blocks, ctas).launch(
             grid=(ctas, 1, 1), block=((1 + self.consumer_groups) * 128, 1, 1), stream=stream,
@@ -492,7 +493,9 @@ class CausalAttention:
             )
             s_lower_cache = allocator.allocate_tensor(Float32, lower_layout, 128)
         buffers = (s_query, s_keys, s_values)
-        work_slot = allocator.allocate_tensor(Int32, cute.make_layout(1), 4)
+        work_slot = None
+        if cutlass.const_expr(not self.three_query_blocks):
+            work_slot = allocator.allocate_tensor(Int32, cute.make_layout(1), 4)
         barriers = self.initialize_barriers(allocator, tidx)
 
         task_count = QUERY_GROUPS * (query_heads // self.heads_per_task)
@@ -504,21 +507,31 @@ class CausalAttention:
                     head_idx, query_block, last_tile, key_head = self.work_item(
                         task_idx, query_heads, key_heads, QUERY_GROUPS, QUERY_BLOCKS,
                     )
-                    work_slot[0] = task_idx
+                    if cutlass.const_expr(not self.three_query_blocks):
+                        work_slot[0] = task_idx
                     self.load_loop(copies, buffers, barriers, query_block, head_idx, key_head,
                                    last_tile, tile_base, QUERY_BLOCKS)
-                    task_idx = CTAS + cute.arch.atomic_add(mTicket.iterator, Int32(1), sem="relaxed", scope="gpu")
-                    tile_base += last_tile + 1
-                    cute.arch.mbarrier_wait(barriers[5], wave % 2)
-                    wave += 1
-                # The sentinel releases the consumers from their next query wait.
-                work_slot[0] = task_count
-                cute.arch.mbarrier_arrive(barriers[0])
+                    if cutlass.const_expr(self.three_query_blocks):
+                        task_idx = Int32(task_count)
+                    else:
+                        task_idx = CTAS + cute.arch.atomic_add(mTicket.iterator, Int32(1), sem="relaxed", scope="gpu")
+                        tile_base += last_tile + 1
+                        cute.arch.mbarrier_wait(barriers[5], wave % 2)
+                        wave += 1
+                if cutlass.const_expr(not self.three_query_blocks):
+                    # The sentinel releases the consumers from their next query wait.
+                    work_slot[0] = task_count
+                    cute.arch.mbarrier_arrive(barriers[0])
         else:
             cute.arch.setmaxregister_increase(self.consumer_registers)
             consumer_group = warp_group - 1
             tile_base, wave = Int32(0), Int32(0)
-            task_idx = self.read_work(work_slot, barriers[0], 0)
+            if cutlass.const_expr(self.three_query_blocks):
+                # Every warpgroup in this CTA derives the work item from the same block index.
+                task_idx = bx
+                cute.arch.mbarrier_wait(barriers[0], 0)
+            else:
+                task_idx = self.read_work(work_slot, barriers[0], 0)
             while task_idx < task_count:
                 head_idx, query_block, last_tile, key_head = self.work_item(
                     task_idx, query_heads, key_heads, QUERY_GROUPS, QUERY_BLOCKS,
@@ -544,9 +557,12 @@ class CausalAttention:
                     self.compute_loop(inputs, output_copy, buffers, s_output_cache, s_lower_cache, barriers,
                                       consumer_query, head_idx + consumer_group * self.head_step, key_head,
                                       last_tile, consumer_group, local_thread, tile_base)
-                tile_base += last_tile + 1
-                wave += 1
-                task_idx = self.read_work(work_slot, barriers[0], wave % 2)
+                if cutlass.const_expr(self.three_query_blocks):
+                    task_idx = Int32(task_count)
+                else:
+                    tile_base += last_tile + 1
+                    wave += 1
+                    task_idx = self.read_work(work_slot, barriers[0], wave % 2)
             if cutlass.const_expr(self.group_query_heads):
                 if tidx % 128 < 32:
                     cute.arch.cp_async_bulk_wait_group(0)
