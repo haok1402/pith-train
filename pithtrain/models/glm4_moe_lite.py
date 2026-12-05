@@ -404,6 +404,7 @@ class Glm4MoeLiteAttention(nn.Module):
         normed_kv = self.kv_a_layernorm(compressed_kv)
         fused_pack = (
             self.packed_attention
+            and not self.fp8_attention
             and cu_seqlens is None
             and self.q_head_dim == self.v_head_dim == 256
             and self.qk_rope_head_dim == 64
@@ -444,7 +445,9 @@ class Glm4MoeLiteAttention(nn.Module):
             )
             if exchange_heads:
                 if fused_pack:
-                    parts = q_nope, q_pe, k_nope, k_pe.expand(-1, -1, self.num_heads, -1), value_states
+                    parts = (
+                        q_nope, q_pe, k_nope, k_pe.expand(-1, -1, self.num_heads, -1), value_states
+                    )
                     reference = pack_zigzag_head_send(parts, cp_size)
                     send = pack_peer_mla_qkv(q, kv, key_tail, rotary_posemb, reference)
                     qkv = exchange_zigzag_head_send(send, distributed.cp_group)
