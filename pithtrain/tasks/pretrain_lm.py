@@ -86,6 +86,7 @@ def get_global_batch(
     return [
         Microbatch(
             model_inputs=(tokens,),
+            cu_seqlens=None,
             objective_inputs=(labels, mtp_labels) if mtp else (labels,),
             epilog_inputs=(labels,) if mtp else (),
         )
