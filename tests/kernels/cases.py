@@ -381,12 +381,13 @@ def meshes_of(model: Model) -> list[Mesh]:
 # Families ----------------------------------------------------------------------------------------
 
 FAMILIES = {
+    'bf16_expert_combine': dict(shapes=['bf16_expert_combine'], kernels=['bf16_expert_combine_supported', 'bf16_expert_combine_fwd', 'bf16_expert_combine_bwd']),
     'bf16_expert_gemm': dict(shapes=['moe_experts'], kernels=['bf16_expert_gate_up_fwd', 'bf16_expert_down_fwd', 'bf16_expert_down_dgrad', 'bf16_expert_gate_up_dgrad', 'bf16_expert_gate_up_wgrad', 'bf16_expert_down_wgrad']),
     'bf16_expert_slots': dict(shapes=['moe_experts'], kernels=['bf16_expert_group_slots', 'bf16_expert_gather_rows', 'bf16_expert_gather_sum', 'bf16_expert_segment_sum']),
     'causal_conv1d': dict(shapes=['causal_conv1d'], kernels=['causal_conv1d_fwd', 'causal_conv1d_bwd', 'causal_conv1d_empty']),
     'clamped_swiglu': dict(shapes=['moe_experts'], kernels=['clamped_swiglu_fwd', 'clamped_swiglu_bwd']),
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
-    'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch']),
+    'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch', 'packed_attention_available', 'packed_attention_supported', 'packed_attention_fwd', 'packed_attention_bwd']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
     'fp8_gemm': dict(shapes=['dense_gemm', 'moe_experts', 'swiglu_dense'], kernels=['fp8_gemm_fwd', 'fp8_gemm_bwd', 'fp8_gemm_nt', 'fp8_channels_as_rows', 'fp8_grouped_gemm', 'k_grouped_fp8_gemm', 'fp8_grouped_wgrad_empty', 'fp8_quant_grouped', 'fp8_quant_act', 'fp8_quant_grad', 'act_scale_like']),
     'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices']),
@@ -396,6 +397,7 @@ FAMILIES = {
     'gated_delta_rule_pinned': dict(shapes=['gated_delta_rule'], kernels=['chunk_gdr_fwd_pinned', 'chunk_gdr_bwd_pinned']),
     'group_bias_add': dict(shapes=['moe_experts'], kernels=['group_bias_add']),
     'log_prob': dict(shapes=['cross_entropy'], kernels=['log_prob_fwd', 'log_prob_bwd']),
+    'mla_qkv_pack': dict(shapes=['mla_qkv_pack'], kernels=['mla_qkv_pack_fwd']),
     'ring_attention': dict(shapes=['ring_attention'], kernels=[]),
     'segment_sum': dict(shapes=['moe_experts'], kernels=['segment_sum']),
     'silu_mul': dict(shapes=['swiglu_dense'], kernels=['silu_mul_fwd', 'silu_mul_bwd']),
@@ -566,6 +568,28 @@ def moe_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
     return collect.cases
 
 
+def bf16_expert_combine_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
+    experts = model.experts
+    collect = Collector()
+    for mesh in meshes:
+        if mesh.ep > 1:
+            tokens = mesh.tokens_per_gpu
+            collect.add(
+                f"T{k(tokens)}",
+                mesh,
+                lambda tokens=tokens: dict(
+                    axes=dict(
+                        T=tokens,
+                        hidden=experts.hidden,
+                        top_k=experts.top_k,
+                        num_experts=experts.num_experts,
+                    ),
+                    weight=dict(layers=experts.layers),
+                ),
+            )
+    return collect.cases
+
+
 def dense_gemm_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
     collect = Collector()
     Ts = sorted({m.tokens_per_gpu for m in meshes})
@@ -597,7 +621,10 @@ def weight_quant_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
         experts = model.experts
         for ep in sorted({m.ep for m in meshes}):
             G = experts.num_experts // ep
-            for name, N, K in (("gate_up", 2 * experts.inter, experts.hidden), ("down", experts.hidden, experts.inter)):  # fmt: skip
+            # A model with separate gate and up weights gathers two (G, inter, hidden) weights, a fused
+            # one a (G, 2 * inter, hidden) weight; the up weight has the gate weight's shape.
+            gate_up = ("gate", experts.inter) if experts.gate_up_layout == "separate" else ("gate_up", 2 * experts.inter)  # fmt: skip
+            for name, N, K in ((*gate_up, experts.hidden), ("down", experts.hidden, experts.inter)):
                 make = lambda G=G, name=name, N=N, K=K, ep=ep: dict(axes=dict(weight_name=name, G=G, ep=ep, N=N, K=K))  # fmt: skip
                 for mesh in meshes:
                     if mesh.ep == ep:
@@ -669,6 +696,19 @@ def ring_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
     return collect.cases
 
 
+def mla_qkv_pack_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
+    cases = OrderedDict(
+        (label, case)
+        for label, case in attention_cases(model, meshes).items()
+        if case["axes"]["kind"] == "dense"
+    )
+    for label, case in ring_cases(model, meshes).items():
+        axes = case["axes"]
+        if axes["Hq"] % axes["cp"] == 0:
+            cases[label] = {**case, "axes": {**axes, "Sq": axes["S_local"]}}
+    return cases
+
+
 def gdn_cases(model: Model, meshes: list[Mesh]) -> tuple[OrderedDict, OrderedDict]:
     gdn = model.linear_attention
     rule, conv = Collector(), Collector()
@@ -724,6 +764,8 @@ def shapes_of(model: Model) -> list[str]:
     shapes = ["dense_gemm", "weight_quant"]
     shapes += ["moe_experts"] if model.experts is not None else []
     shapes += ["attention"] + (["ring_attention"] if model.attention.supports_cp else [])
+    shapes += ["mla_qkv_pack"] if model.name == "glm-4.7-flash" else []
+    shapes += ["bf16_expert_combine"] if model.name == "glm-4.7-flash" else []
     shapes += ["gated_delta_rule", "causal_conv1d"] if model.linear_attention is not None else []
     shapes += ["cross_entropy"] + (["swiglu_dense"] if model.swiglu_widths else [])
     return shapes + ["pointwise_layers"]
@@ -756,10 +798,12 @@ def model_cases(model: Model) -> list[dict]:
 
 
 GENERATORS = dict(
+    bf16_expert_combine=bf16_expert_combine_cases,
     moe_experts=moe_cases,
     dense_gemm=dense_gemm_cases,
     weight_quant=weight_quant_cases,
     attention=attention_cases,
+    mla_qkv_pack=mla_qkv_pack_cases,
     ring_attention=ring_cases,
     cross_entropy=cross_entropy_cases,
     swiglu_dense=swiglu_cases,

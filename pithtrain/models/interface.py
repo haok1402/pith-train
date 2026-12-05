@@ -2,7 +2,7 @@ from typing import Dict, List, NamedTuple, Optional, Protocol, Tuple
 
 import torch
 
-__all__ = ["AllToAllSplits", "LayerProtocol", "MLPProtocol", "MTPLayerProtocol", "ModelProtocol", "RoutingInfo"]  # fmt: skip
+__all__ = ["AllToAllSplits", "LayerProtocol", "MLPProtocol", "MTPLayerProtocol", "StageProtocol", "RoutingInfo"]  # fmt: skip
 
 
 class AllToAllSplits(NamedTuple):
@@ -104,7 +104,7 @@ class MTPLayerProtocol(LayerProtocol, Protocol):
         """
 
 
-class ModelProtocol(Protocol):
+class StageProtocol(Protocol):
     stage_index: int
     stage_count: int
     hidden_size: int

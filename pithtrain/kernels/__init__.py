@@ -2,6 +2,7 @@
 PithTrain's kernel library: __all__ is its interface, each name's docstring its contract.
 """
 
+from pithtrain.kernels.bf16_expert_combine import bf16_expert_combine_bwd, bf16_expert_combine_fwd, bf16_expert_combine_supported
 from pithtrain.kernels.bf16_expert_gemm import bf16_expert_down_dgrad, bf16_expert_gate_up_dgrad, bf16_expert_down_fwd, bf16_expert_gate_up_fwd, bf16_expert_down_wgrad, bf16_expert_gate_up_wgrad
 from pithtrain.kernels.bf16_expert_slots import bf16_expert_gather_rows, bf16_expert_gather_sum, bf16_expert_group_slots, bf16_expert_segment_sum
 from pithtrain.kernels.bf16_expert_support import bf16_experts_supported
@@ -9,6 +10,7 @@ from pithtrain.kernels.causal_conv1d import causal_conv1d_bwd, causal_conv1d_fwd
 from pithtrain.kernels.clamped_swiglu import clamped_swiglu_bwd, clamped_swiglu_fwd
 from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
+from pithtrain.kernels.packed_attention import packed_attention_available, packed_attention_bwd, packed_attention_fwd, packed_attention_supported
 from pithtrain.kernels.fp8_clamped_swiglu_quant import fp8_clamped_swiglu_bwd, fp8_clamped_swiglu_kmajor, fp8_clamped_swiglu_rowwise
 from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_gemm_fwd, fp8_gemm_bwd, fp8_fused_experts_supported, fp8_gemm_nt, fp8_grouped_wgrad_empty, fp8_grouped_gemm, k_grouped_fp8_gemm, fp8_group_indices, fp8_quant_grouped
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act
@@ -21,6 +23,7 @@ from pithtrain.kernels.gated_delta_rule_cp import chunk_gdr_cp_bwd_post, chunk_g
 from pithtrain.kernels.gated_delta_rule_pinned import chunk_gdr_bwd_pinned, chunk_gdr_fwd_pinned, gated_delta_rule_pinned_supported
 from pithtrain.kernels.group_bias_add import group_bias_add
 from pithtrain.kernels.log_prob import log_prob_bwd, log_prob_fwd
+from pithtrain.kernels.mla_qkv_pack import mla_qkv_pack_fwd
 from pithtrain.kernels.segment_sum import segment_sum
 from pithtrain.kernels.silu_mul import silu_mul_bwd, silu_mul_fwd
 from pithtrain.kernels.compile_options import stage_compile_options
@@ -89,7 +92,13 @@ __all__.append("scatter_by_expert")
 # FlashAttention-4 launch memoization
 __all__.append("memoized_launch")
 
+# MLA rotary embedding and packed QKV
+__all__.append("mla_qkv_pack_fwd")
+
 # BF16 fused experts (CuTe on SM90, TIRx on SM100)
+__all__.append("bf16_expert_combine_bwd")
+__all__.append("bf16_expert_combine_fwd")
+__all__.append("bf16_expert_combine_supported")
 __all__.append("bf16_expert_down_dgrad")
 __all__.append("bf16_expert_gate_up_dgrad")
 __all__.append("bf16_expert_down_fwd")
@@ -127,3 +136,9 @@ __all__.append("tune_kernels")
 
 # Inductor options of the models' compiled stages
 __all__.append("stage_compile_options")
+
+# Hopper packed attention
+__all__.append("packed_attention_bwd")
+__all__.append("packed_attention_fwd")
+__all__.append("packed_attention_available")
+__all__.append("packed_attention_supported")

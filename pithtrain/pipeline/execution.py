@@ -30,7 +30,7 @@ from torch.autograd import Variable
 
 from pithtrain.contexts import distributed, training
 from pithtrain.contexts.weight_grad_store import WeightGradStore
-from pithtrain.models.interface import AllToAllSplits, LayerProtocol, ModelProtocol, RoutingInfo
+from pithtrain.models.interface import AllToAllSplits, LayerProtocol, RoutingInfo, StageProtocol
 from pithtrain.operators.all_to_all import all_to_all_async, direct_all_to_all
 
 __all__ = [
@@ -112,9 +112,15 @@ def comm_all_to_all(ctx: ExecutionCtx, send_tensor: torch.Tensor, output_splits:
     prev = torch._C._cuda_getCurrentStream(stream.device_index)
     torch._C._cuda_setStream(stream.stream_id, stream.device_index, stream.device_type)
     try:
-        return all_to_all_async(send_tensor, output_splits, input_splits, distributed.ep_group)
+        received, work = all_to_all_async(
+            send_tensor, output_splits, input_splits, distributed.ep_group
+        )
     finally:
         torch._C._cuda_setStream(*prev)
+    # Work.wait() orders the read. Track the consumer as well so a receive buffer freed by the
+    # compute path cannot be reused on the communication stream before that read finishes.
+    received.record_stream(ctx.comp_stream)
+    return received, work
 
 
 class Stage1Args(NamedTuple):
@@ -457,7 +463,11 @@ class PrologRecord:
     outs: Optional[PrologOuts] = None
 
 
-def prolog_f(module: ModelProtocol, hidden_states: torch.Tensor, record: PrologRecord) -> torch.Tensor:  # fmt: skip
+def prolog_f(module: StageProtocol, hidden_states: torch.Tensor, record: PrologRecord) -> torch.Tensor:  # fmt: skip
+    """
+    Run the first stage's token embedding, save its output for backward and return the hidden
+    states.
+    """
     nvtx.range_push("prolog_f")
     hidden_states = module.forward_prolog(hidden_states)
     record.outs = PrologOuts(hidden_states)
@@ -465,7 +475,10 @@ def prolog_f(module: ModelProtocol, hidden_states: torch.Tensor, record: PrologR
     return hidden_states
 
 
-def prolog_b(module: ModelProtocol, record: PrologRecord, grad_tensors: tuple):
+def prolog_b(module: StageProtocol, record: PrologRecord, grad_tensors: tuple):
+    """
+    Backpropagate the supplied gradients through the recorded first-stage prolog output.
+    """
     nvtx.range_push("prolog_b")
 
     run_backward(record.outs, grad_tensors)
@@ -488,7 +501,7 @@ class EpilogRecord:
     mtp_output: Optional[torch.Tensor] = None
 
 
-def decoder_layers(module: ModelProtocol) -> List[LayerProtocol]:
+def decoder_layers(module: StageProtocol) -> List[LayerProtocol]:
     """
     The layers the pipeline runs in order: every entry of module.layers but the MTP layer, which
     the epilog runs.
@@ -497,7 +510,7 @@ def decoder_layers(module: ModelProtocol) -> List[LayerProtocol]:
 
 
 def epilog_f(
-    module: ModelProtocol,
+    module: StageProtocol,
     hidden_states: torch.Tensor,
     record: EpilogRecord,
     epilog_inputs: Tuple[torch.Tensor, ...] = (),
@@ -529,7 +542,7 @@ def epilog_f(
     return logits
 
 
-def epilog_b(module: ModelProtocol, loss: torch.Tensor, record: EpilogRecord) -> torch.Tensor:
+def epilog_b(module: StageProtocol, loss: torch.Tensor, record: EpilogRecord) -> torch.Tensor:
     """
     Backward of the loss through the epilog; returns the gradient of the decoder layers' output.
     """
@@ -574,7 +587,7 @@ def create_layer_record() -> LayerRecord:
     return layer
 
 
-def create_chunk_record(module: ModelProtocol) -> ChunkRecord:
+def create_chunk_record(module: StageProtocol) -> ChunkRecord:
     record = ChunkRecord()
     record.prolog = PrologRecord() if module.stage_index == 0 else None
     record.epilog = None
@@ -767,7 +780,7 @@ def clear_epilog_records(record: EpilogRecord) -> None:
 
 
 def model_forward(
-    module: ModelProtocol,
+    module: StageProtocol,
     hidden_states: torch.Tensor,
     chunk_record: ChunkRecord,
     cu_seqlens: Optional[torch.Tensor] = None,
@@ -798,7 +811,7 @@ def model_forward(
 
 
 def model_backward(
-    module: ModelProtocol,
+    module: StageProtocol,
     output_grads: Optional[List[torch.Tensor]],
     loss: Optional[torch.Tensor],
     chunk_record: ChunkRecord,

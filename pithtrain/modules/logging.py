@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from logging import INFO, Formatter, Logger, StreamHandler
 from typing import Optional
@@ -80,7 +81,7 @@ def setup_wandb(cfg: LoggingCfg) -> None:
         return
     kwargs = asdict(cfg.wandb)
     kwargs["resume"] = "allow"
-    kwargs["dir"] = os.environ.get("WANDB_DIR", "/tmp/wandb")
+    kwargs["dir"] = os.environ.get("WANDB_DIR", os.path.join(tempfile.gettempdir(), "wandb"))
     logging.wandb = wandb.init(**kwargs)
     # Define the metrics for monitoring.
     logging.wandb.define_metric("train/step", hidden=True)

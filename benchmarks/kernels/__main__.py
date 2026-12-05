@@ -134,6 +134,46 @@ def fp8_gemm_ops(axes: dict, gen: torch.Generator) -> dict:
     }
 
 
+def bf16_expert_combine_ops(axes: dict, gen: torch.Generator) -> dict:
+    tokens, hidden, topk = (axes[key] for key in ("T", "hidden", "top_k"))
+    routes = torch.randint(axes["num_experts"], (tokens * topk,), device=DEV, generator=gen)
+    slots = routes.argsort(stable=True)
+    inverse = slots.argsort().view(tokens, topk)
+    outputs = randn(tokens * topk, hidden, gen=gen)
+    residual, grad = randn(tokens, hidden, gen=gen), randn(tokens, hidden, gen=gen)
+    weights = randn(tokens, topk, gen=gen).float().softmax(dim=-1)
+
+    try:
+        from pithtrain.kernels import bf16_expert_combine_bwd, bf16_expert_combine_fwd
+    except ImportError:
+
+        @torch.compile(fullgraph=True)
+        def bf16_expert_combine_fwd(outputs, inverse, weights, residual):
+            token = slots // topk
+            weighted = (outputs.float() * weights.flatten()[slots, None]).bfloat16()
+            combined = torch.zeros_like(residual)
+            combined.scatter_add_(0, token[:, None].expand_as(weighted), weighted)
+            return residual + combined
+
+        @torch.compile(fullgraph=True)
+        def bf16_expert_combine_bwd(outputs, slots, weights, grad):
+            grad_rows = grad[slots // topk].float()
+            dweights = (grad_rows * outputs.float()).sum(dim=-1)
+            dweights = torch.empty_like(slots, dtype=weights.dtype).scatter_(0, slots, dweights)
+            return (grad_rows * weights.flatten()[slots, None]).bfloat16(), dweights.view_as(
+                weights
+            )
+
+    return {
+        "bf16_expert_combine_fwd": mem(
+            lambda: bf16_expert_combine_fwd(outputs, inverse, weights, residual), outputs, residual
+        ),
+        "bf16_expert_combine_bwd": mem(
+            lambda: bf16_expert_combine_bwd(outputs, slots, weights, grad), outputs, grad
+        ),
+    }
+
+
 def bf16_expert_gemm_ops(axes: dict, gen: torch.Generator) -> dict:
     """
     The fused BF16 expert gate_up and down forward GEMMs, where the fused path runs.
@@ -306,6 +346,50 @@ def flash_attn_memoize_flops(axes: dict) -> int:
     return 2 * axes["Hq"] * pairs * (axes["D"] + axes["Dv"])
 
 
+def mla_qkv_pack_ops(axes: dict, gen: torch.Generator) -> dict:
+    batch, seq, heads, dim, rope = (axes[key] for key in ("B", "Sq", "Hq", "D", "rope"))
+    peers = axes.get("cp", 1)
+    query = randn(batch, seq, heads, dim, gen=gen)
+    key_value = randn(batch, seq, heads, 2 * dim - rope, gen=gen)
+    key_tail = randn(batch, seq, 1, 2 * rope, gen=gen)[..., rope:]
+    angle = randn(1, seq, rope, gen=gen).float()
+    cos, sin = angle.cos().bfloat16(), angle.sin().bfloat16()
+
+    try:
+        from pithtrain.kernels import mla_qkv_pack_fwd
+    except ImportError:
+        # Before the packed projection kernel, Inductor fused rotary and the QKV cats.
+        @torch.compile(fullgraph=True, options={"cpp_wrapper": True})
+        def mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin, peers):
+            def rotate(tail):
+                batch, seq, heads, rope = tail.shape
+                tail = (
+                    tail.view(batch, seq, heads, rope // 2, 2).transpose(3, 4).reshape(tail.shape)
+                )
+                first, second = tail.chunk(2, dim=-1)
+                return tail * cos.unsqueeze(2) + torch.cat(
+                    (-second, first), dim=-1
+                ) * sin.unsqueeze(2)
+
+            q_plain, q_tail = query.split((dim - rope, rope), dim=-1)
+            k_plain, value = key_value.split((dim - rope, dim), dim=-1)
+            parts = q_plain, rotate(q_tail), k_plain, rotate(key_tail).expand_as(q_tail), value
+            if peers > 1:
+                packed_parts = [
+                    part.reshape(batch, 2, seq // 2, peers, heads // peers, part.size(-1)).permute(
+                        3, 0, 1, 2, 4, 5
+                    )
+                    for part in parts
+                ]
+                return torch.cat(packed_parts, dim=-1)
+            q = torch.cat(parts[:2], dim=-1)
+            k = torch.cat(parts[2:4], dim=-1)
+            return torch.cat((q, k, value), dim=-1)
+
+    inputs = query, key_value, key_tail, cos, sin
+    return {"mla_qkv_pack_fwd": mem(lambda: mla_qkv_pack_fwd(*inputs, peers), *inputs)}
+
+
 def gated_delta_rule_pinned_ops(axes: dict, gen: torch.Generator) -> dict:
     from pithtrain.kernels import (
         chunk_gdr_bwd_pinned,
@@ -373,12 +457,14 @@ OPS = dict(
     fp8_gemm=fp8_gemm_ops,
     fp8_silu_mul_quant=activation_ops(clamped=False),
     fp8_clamped_swiglu_quant=activation_ops(clamped=True),
+    bf16_expert_combine=bf16_expert_combine_ops,
     bf16_expert_gemm=bf16_expert_gemm_ops,
     fp8_weight_quant=fp8_weight_quant_ops,
     flash_attn_memoize=flash_attn_memoize_ops,
     gated_delta_rule_pinned=gated_delta_rule_pinned_ops,
     causal_conv1d=causal_conv1d_ops,
     log_prob=log_prob_ops,
+    mla_qkv_pack=mla_qkv_pack_ops,
 )
 
 

@@ -22,7 +22,6 @@ from pithtrain.modules.checkpoint import (
 )
 from pithtrain.modules.dataset import ConcatDataset, MemmapDataset, SyntheticDataset
 from pithtrain.modules.distributed import DistributedCfg, setup_distributed
-from pithtrain.modules.fp8_param_gather import precompute_fp8_param_scales
 from pithtrain.modules.hf_loader import load_hf_into_model
 from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
@@ -30,7 +29,7 @@ from pithtrain.modules.optimizer import clip_grad_norm, local_grads, scale_grads
 from pithtrain.modules.training import TrainingCfg, setup_training
 from pithtrain.operators.cp_sequence import zigzag_spans
 from pithtrain.operators.cross_entropy import cross_entropy
-from pithtrain.pipeline import Microbatch
+from pithtrain.pipeline import DualPipeV, Microbatch
 
 __all__ = [
     "PretrainLMCfg",
@@ -62,15 +61,6 @@ class PretrainLMCfg(SlottedDefault):
     """
 
 
-def has_mtp_layer() -> bool:
-    """
-    Whether this rank's last stage holds a multi-token-prediction layer: the first pipeline rank
-    with GLM-4.7-Flash. Only that rank reads the values of the micro-batches; the others size
-    their buffers from the model inputs.
-    """
-    return training.model.module[1].mtp_layer is not None
-
-
 def setup_dataset(cfg: PretrainLMCfg) -> ConcatDataset:
     if cfg.training.benchmark:
         vocab_size = AutoConfig.from_pretrained(cfg.training.model).get_text_config().vocab_size
@@ -91,6 +81,29 @@ def get_global_batch(
     Every pipeline rank builds the same list, so DualPipeV needs no broadcast of shapes; only
     pipeline rank 0 feeds the tensors to the model.
     """
+    mtp = training.model.module[1].mtp_layer is not None
+    return [
+        Microbatch(
+            model_inputs=(tokens,),
+            cu_seqlens=None,
+            objective_inputs=(labels, mtp_labels) if mtp else (labels,),
+            epilog_inputs=(labels,) if mtp else (),
+        )
+        for tokens, labels, mtp_labels in get_batch_tensors(cfg, dataset, step, device, mtp=mtp)
+    ]
+
+
+def get_batch_tensors(
+    cfg: PretrainLMCfg,
+    dataset: ConcatDataset,
+    step: int,
+    device: torch.device,
+    *,
+    mtp: bool = False,
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
+    """
+    Return the micro-batches for this data-parallel rank, with each row in zigzag context order.
+    """
     micro_batch_size = cfg.training.micro_batch_size
     global_batch_size = cfg.training.global_batch_size
     dp_size = distributed.dp_size
@@ -108,7 +121,6 @@ def get_global_batch(
 
     # With an MTP layer the model also takes the next tokens (the labels) and predicts the tokens
     # after them; the last sample of a shard has no such token at its end (label -100).
-    mtp = has_mtp_layer()
     local_tokens = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
     local_labels = torch.empty((local_batch_size, local_seq_len), dtype=torch.long)
     local_mtp_labels = torch.empty_like(local_labels) if mtp else None
@@ -129,15 +141,14 @@ def get_global_batch(
     if mtp:
         local_mtp_labels = local_mtp_labels.to(device, non_blocking=True)
 
-    microbatches = []
-    for i in range(0, local_batch_size, micro_batch_size):
-        tokens, labels = local_tokens[i : i + micro_batch_size], local_labels[i : i + micro_batch_size]  # fmt: skip
-        microbatch = Microbatch(model_inputs=(tokens,), cu_seqlens=None, objective_inputs=(labels,))
-        if mtp:
-            microbatch.objective_inputs = (labels, local_mtp_labels[i : i + micro_batch_size])
-            microbatch.epilog_inputs = (labels,)
-        microbatches.append(microbatch)
-    return microbatches
+    return [
+        (
+            local_tokens[i : i + micro_batch_size],
+            local_labels[i : i + micro_batch_size],
+            local_mtp_labels[i : i + micro_batch_size] if mtp else None,
+        )
+        for i in range(0, local_batch_size, micro_batch_size)
+    ]
 
 
 def token_sum_cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
@@ -150,6 +161,7 @@ def token_sum_cross_entropy(logits: torch.Tensor, labels: torch.Tensor) -> torch
 def objective(
     model_outputs: Tuple[torch.Tensor, ...],
     objective_inputs: Tuple[torch.Tensor, ...],
+    *,
     mtp_loss_coef: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
@@ -167,6 +179,9 @@ def objective(
 
 
 def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
+    """
+    Train on one global batch, normalize its gradients and log its metrics.
+    """
     start = cfg.training.nsys_start
     if start is not None and step == start:
         torch.cuda.cudart().cudaProfilerStart()
@@ -197,43 +212,44 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     global_batch_size = cfg.training.global_batch_size
     assert global_batch_size % (micro_batch_size * dp_size) == 0
 
-    microbatches = get_global_batch(cfg, dataset, step, device)
+    if isinstance(model, DualPipeV):
+        microbatches = get_global_batch(cfg, dataset, step, device)
+        step_objective = partial(objective, mtp_loss_coef=cfg.mtp_loss_coef)
+        objective_outputs = model.step(microbatches, step_objective)
+        counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
+        loss_sum = (
+            torch.stack(objective_outputs).sum(dim=0)
+            if objective_outputs
+            else counted.new_zeros(())
+        )
+        totals = torch.cat((loss_sum.double().reshape(-1), counted.double().reshape(1)))
+        group = distributed.attn_mesh.get_group("dp_cp")
+    else:
+        losses, counts = [], []
+        batches = get_batch_tensors(cfg, dataset, step, device)
+        for index, (tokens, labels, _) in enumerate(batches, start=1):
+            if training.defer_gradient_sync:
+                last = index == len(batches)
+                model.set_reshard_after_backward(last)
+                model.set_requires_gradient_sync(last)
+            loss, detached = objective((model(tokens),), (labels,))
+            loss.backward()
+            losses.append(detached)
+            counts.append((labels != -100).sum())
 
-    # One detached loss per micro-batch on pipeline rank 0, an empty list on the other ranks.
-    step_objective = partial(objective, mtp_loss_coef=cfg.mtp_loss_coef)
-    objective_outputs = model.step(microbatches, step_objective)
+        totals = torch.stack((torch.stack(losses).sum(), torch.stack(counts).sum()))
+        group = None
 
-    # Every pipeline rank holds the same labels, so all stages count the same total for the scale.
-    counted = 0
-    for microbatch in microbatches:
-        labels, *_ = microbatch.objective_inputs
-        counted = counted + (labels != -100).sum()
-    num_tokens = counted.clamp_min(1).to(device=device, dtype=torch.float32)
-
-    cp_size = distributed.cp_size
-    if distributed.pp_rank == 0:
-        # The cross-entropy sum, or with an MTP layer [cross-entropy sum, MTP cross-entropy sum].
-        loss = torch.stack(objective_outputs).sum(dim=0) / num_tokens
-        if cp_size > 1:
-            torch.distributed.all_reduce(loss, group=distributed.cp_group)
-            loss /= cp_size
-
-    # The one gradient normalization: FSDP reduces with a plain sum, so this gives the
-    # token-weighted mean. The global count is the local count times dp * cp only while every rank
-    # counts the same number of tokens: true for pretraining, not for packed data with -100 masks.
-    scale = 1.0 / (num_tokens * distributed.dp_size * distributed.cp_size)
-    scale_grads_(local_grads(model), scale)
-
-    gradient_norm = clip_grad_norm(
-        model, max_norm=1.0, norm_type=2, hsdp_replica=cfg.distributed.hsdp_replica
-    )
+    torch.distributed.all_reduce(totals, group=group)
+    num_tokens = totals[-1].float().clamp_min(1)
+    loss = (totals[:-1] / num_tokens).squeeze(0)
+    scale_grads_(local_grads(model), 1.0 / num_tokens)
+    gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
     for optimizer, scheduler in zip(optimizers, schedulers):
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)
         scheduler.step()
-    if training.fp8:
-        precompute_fp8_param_scales()
     MoELoadBalanceLossTracker.reset()
 
     torch.cuda.synchronize()
@@ -309,13 +325,11 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
         torch.cuda.memory._dump_snapshot(str(path))
         torch.cuda.memory._record_memory_history(enabled=None)
 
-    if cfg.training.save_interval is not None:
-        should_save = False
-        should_save |= completed % cfg.training.save_interval == 0
-        should_save |= completed == cfg.training.max_steps
-        if should_save:
-            assert cfg.training.save_location is not None
-            save_checkpoint(cfg.training.save_location, completed)
+    if cfg.training.save_interval is not None and (
+        completed % cfg.training.save_interval == 0 or completed == cfg.training.max_steps
+    ):
+        assert cfg.training.save_location is not None
+        save_checkpoint(cfg.training.save_location, completed)
 
     # Collect here so cyclic collection never fires mid-forward or mid-backward.
     gc.collect()
@@ -323,21 +337,20 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
 @record
 def launch(cfg: PretrainLMCfg) -> None:
+    """
+    Validate and set up the model before building corpus indices, then run or resume training.
+    """
     setup_logging(cfg)
     setup_distributed(cfg)
-    dataset = setup_dataset(cfg)
     setup_training(cfg)
+    dataset = setup_dataset(cfg)
     logger = logging.stdout
     logger.info("launch(cfg=%s)" % cfg)
     step = find_checkpoint(cfg.training.save_location)
     if step is not None:
         load_checkpoint(cfg.training.save_location, step)
-        if training.fp8:
-            precompute_fp8_param_scales()
     elif cfg.training.hf_import_path is not None:
         load_hf_into_model(cfg.training.hf_import_path, training.model)
-        if training.fp8:
-            precompute_fp8_param_scales()
     step = step or 0
     # Freeze the startup heap (model, datasets, compiled graphs) out of the collector, so the
     # per-step gc.collect() in train_step scans only what the step allocated.

@@ -65,7 +65,7 @@ class LayerProtocol(Protocol):
 Stages 2 and 4 (dispatch/combine) are framework-owned. The layer doesn't implement them; it hands the scheduler the routing metadata (the `RoutingInfo` returned by `forward_stage1`) and the scheduler drives the all-to-alls. The model-level contract is just:
 
 ```python
-class ModelProtocol(Protocol):
+class StageProtocol(Protocol):
     stage_index: int
     stage_count: int
     layers: Dict[str, LayerProtocol]
@@ -109,9 +109,9 @@ Each view puts its high-traffic axis innermost, so the CP group and the EP group
 
 Which rank reads which data is `dp_rank`, and only `dp_rank`. `ep_rank` names the experts a rank hosts and the all-to-all peers of that rank, and says nothing about data. The transition between the two regions costs no communication: the MoE layer flattens `(B, S, hidden)` into a batch of tokens and routes each one independently, so it does not care whether the tokens on a rank arrived by a batch split (DP) or a sequence split (CP).
 
-What FSDP shards over. There are two parameter classes. The **expt** parameters are the routed expert weights, unique per EP rank and replicated across the `dp` axis of the expert view, so FSDP shards them over that axis. The **attn** parameters are everything else (attention, router, shared experts, embeddings, `norm`, `lm_head`), replicated across the whole stage, so FSDP shards them over the flattened `dp x cp`. That is two `fully_shard` calls per layer, and the FSDP2 module walk stops at an already-sharded submodule, so the two parameter classes land in disjoint reduction groups. (That is `hsdp_replica=1`, the default. Above 1, both replica groups split into that many replicas, and FSDP shards within one and all-reduces across them; raise it when one replica already holds the model.) The per-parameter-class mesh selection is in `apply_fsdp` in `pithtrain/modules/training.py`.
+What FSDP shards over. There are two parameter classes. The **expt** parameters are the routed expert weights, unique per EP rank and replicated across the `dp` axis of the expert view, so FSDP shards them over that axis. The **attn** parameters are everything else (attention, router, shared experts, embeddings, `norm`, `lm_head`), replicated across the whole stage, so FSDP shards them over the flattened `dp x cp`. That is two `fully_shard` calls per layer, and the FSDP2 module walk stops at an already-sharded submodule, so the two parameter classes land in disjoint reduction groups. The per-parameter-class mesh selection is in `setup_model` in `pithtrain/modules/training.py`.
 
-Gradients. The two classes reduce over groups of different size, yet either *sum* is already the true global gradient. The attn group is the whole stage. The expert replica group covers all the data too, because every member already receives the tokens of a whole EP group through the all-to-all. So `apply_fsdp` puts every parameter on a plain-sum reduction (`set_gradient_divide_factor(1.0)`), and the training step applies the one and only normalization, dividing by the global token count. An average, which is the FSDP2 default, would instead leave expert gradients `ep_size` times too large.
+Gradients. The two classes reduce over groups of different size, yet either *sum* is already the true global gradient. The attn group is the whole stage. The expert replica group covers all the data too, because every member already receives the tokens of a whole EP group through the all-to-all. So `shard_pipeline` puts every parameter on a plain-sum reduction (`set_gradient_divide_factor(1.0)`), and the training step applies the one and only normalization, dividing by the global token count. An average, which is the FSDP2 default, would instead leave expert gradients `ep_size` times too large.
 
 ## 5. FP8 training
 
@@ -145,6 +145,25 @@ A few of the most important, roughly in order:
 4. `token_scatter.py`: groups tokens per expert ahead of the grouped GEMM.
 
 The rest are smaller fused activation, loss, and attention-wrapper kernels.
+
+For causal BF16 GLM head exchange with 256-wide Q, K and V, SM90 can run packed QKV attention
+with the optional `hopper-fa3` extra. Its `flash-attn-3` package comes from the pinned upstream
+`hopper/` source. The kernel reads the three QKV planes as views and writes their gradients into
+one packed buffer. The operator uses FA4 when the provider or layout is unsupported.
+
+To build and install the wheel in the PithTrain environment, set `CUDA_HOME` to CUDA 13.2, then run:
+
+```bash
+uv sync
+uv pip install wheel ninja
+PYTHON=.venv/bin/python bash tools/build_hopper_fa3.sh dist
+uv pip install dist/flash_attn_3-3.0.0+cu132torch2.15.sm90a-*.whl
+PITHTRAIN_REQUIRE_PACKED_ATTENTION=1 .venv/bin/pytest tests/kernels/test_flash_attn_memoize.py -k packed_attention_unaligned_backward
+```
+
+The wheel targets SM90a and includes BF16 D256 forward and backward. Run the final command on
+Hopper to verify the native backend, including the compiled path with a misaligned upstream
+gradient.
 
 ## 8. Configs and contexts
 
