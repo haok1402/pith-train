@@ -33,7 +33,11 @@ def test_bf16_expert_combine(case, weight_dtype):
     repeated = bf16_expert_combine_fwd(outputs, inverse, weights, residual)
     torch.testing.assert_close(actual, repeated, rtol=0, atol=0)
     products = (outputs[inverse].float() * weights.float().unsqueeze(-1)).bfloat16()
-    expected = residual + products.float().sum(dim=1).bfloat16()
+    # Match the kernel's slot order because a parallel sum can round differently.
+    total = torch.zeros_like(residual, dtype=torch.float32)
+    for product in products.unbind(dim=1):
+        total += product
+    expected = residual + total.bfloat16()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     expert_grad, weight_grad = bf16_expert_combine_bwd(outputs, slots, weights, grad)
