@@ -39,7 +39,7 @@ from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_expert
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.ring_attention import mla_ring_attention_func
+from pithtrain.operators.ring_attention import mla_ring_attention_func, ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -284,6 +284,9 @@ class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
         self.fp8_attention = training.fp8_attention
+        self.cp_backend = getattr(
+            config, "mla_cp_backend", "head_exchange" if self.fp8_attention else "latent_ring"
+        )
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -348,8 +351,8 @@ class Glm4MoeLiteAttention(nn.Module):
         normed_kv = self.kv_a_layernorm(compressed_kv)
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
         cp_size = distributed.cp_size
-        exchange_heads = cp_size > 1 and self.fp8_attention and self.num_heads % cp_size == 0
-        if cp_size > 1 and not exchange_heads:
+        exchange_heads = cp_size > 1 and self.cp_backend == "head_exchange"
+        if cp_size > 1 and self.cp_backend == "latent_ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             attn_output = mla_ring_attention_func(q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight, sm_scale=self.softmax_scale, qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, cp_group=distributed.cp_group, kv_b_quant=kv_b_quant)  # fmt: skip
         else:
@@ -357,7 +360,15 @@ class Glm4MoeLiteAttention(nn.Module):
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             q = torch.cat([q_nope, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
-            if cu_seqlens is not None:
+            if cp_size > 1 and self.cp_backend == "expanded_ring":
+                attn_output = ring_attention_func(
+                    q,
+                    k,
+                    value_states.contiguous(),
+                    sm_scale=self.softmax_scale,
+                    cp_group=distributed.cp_group,
+                )
+            elif cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
                 if exchange_heads:

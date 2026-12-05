@@ -218,7 +218,13 @@ class TrainingCfg(SlottedDefault):
     fp8: bool = False
     fp8_attention: bool = False
     """
-    Use Delta-Matching for causal full attention in Qwen3.5 at CP=1.
+    Use Delta-Matching for causal full attention in GLM-4.7-Flash or Qwen3.5.
+    """
+
+    mla_cp_backend: Literal["latent_ring", "expanded_ring", "head_exchange"] | None = None
+    """
+    GLM-4.7-Flash context-parallel attention. By default use head exchange with
+    Delta-Matching and latent ring otherwise.
     """
 
     fp8_shard_cache_bytes: int = 0
@@ -350,11 +356,21 @@ def setup_model(cfg: TrainingCfg) -> None:
         )
     module_config.max_position_embeddings = cfg.sequence_length
 
-    if cfg.fp8_attention:
-        if model_type == "glm4_moe_lite":
-            if module_config.num_attention_heads % cp_size:
-                raise ValueError("GLM Delta-Matching attention requires CP to divide the heads")
-        elif model_type not in ("qwen3_5_text", "qwen3_5_moe_text") or cp_size != 1:
+    if model_type == "glm4_moe_lite":
+        backend = cfg.mla_cp_backend or ("head_exchange" if cfg.fp8_attention else "latent_ring")
+        if backend not in ("latent_ring", "expanded_ring", "head_exchange"):
+            raise ValueError(f"Unknown GLM MLA context parallel backend: {backend!r}")
+        if backend == "head_exchange" and module_config.num_attention_heads % cp_size:
+            raise ValueError("GLM head exchange requires CP to divide the attention heads")
+        if cfg.fp8_attention and cp_size > 1 and backend != "head_exchange":
+            raise ValueError("Context-parallel GLM Delta-Matching requires head exchange")
+        module_config.mla_cp_backend = backend
+    else:
+        if cfg.mla_cp_backend is not None:
+            raise ValueError("mla_cp_backend is only supported by GLM-4.7-Flash")
+        if cfg.fp8_attention and (
+            model_type not in ("qwen3_5_text", "qwen3_5_moe_text") or cp_size != 1
+        ):
             raise ValueError(
                 "FP8 Delta-Matching attention requires GLM-4.7-Flash or Qwen3.5 at CP=1"
             )
