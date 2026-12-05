@@ -651,8 +651,20 @@ def mla_decompress(
     else:
         kv = F.linear(normed_kv, kv_b_weight).view(batch, seq_len, num_heads, qk_nope_head_dim + v_head_dim)  # fmt: skip
     k_nope, value = torch.split(kv, [qk_nope_head_dim, v_head_dim], dim=-1)
-    # Only value needs to be contiguous: FA4 reads it directly, while k_nope goes through a cat.
-    return k_nope, value.contiguous()
+    # FA4 accepts a strided head layout when each head is itself contiguous.
+    return k_nope, value
+
+
+@torch.compile(fullgraph=True, dynamic=False)
+def mla_pack_key(k_nope: torch.Tensor, k_pe: torch.Tensor, key: torch.Tensor) -> None:
+    key[..., : k_nope.shape[-1]].copy_(k_nope)
+    key[..., k_nope.shape[-1] :].copy_(k_pe)
+
+
+@torch.compile(fullgraph=True, dynamic=False)
+def mla_pack_kv_grad(dk_nope: torch.Tensor, dv: torch.Tensor, dkv: torch.Tensor) -> None:
+    dkv[..., : dk_nope.shape[-1]].copy_(dk_nope)
+    dkv[..., dk_nope.shape[-1] :].copy_(dv)
 
 
 def mla_zigzag_forward(
@@ -678,6 +690,7 @@ def mla_zigzag_forward(
     fp8_kwargs = dict(use_fp8=use_fp8, weight_fp8=weight_fp8, scale_weight=scale_weight)
 
     q = torch.cat([q_nope, q_pe], dim=-1)
+    key_buffer = torch.empty_like(q)
     # A strided view is fine for FA4's forward; the backward makes its copy contiguous.
     q_back = q[:, block:]
 
@@ -694,7 +707,8 @@ def mla_zigzag_forward(
             k_nope, value = mla_decompress(
                 normed_kv, kv_b_weight, num_heads, qk_nope_head_dim, v_head_dim, **fp8_kwargs
             )
-            key = torch.cat([k_nope, k_pe.expand(-1, -1, num_heads, -1)], dim=-1)
+            key = key_buffer
+            mla_pack_key(k_nope, k_pe, key)
             partial_out, partial_lse, *_ = _flash_attn_fwd(
                 q, key, value, softmax_scale=sm_scale, causal=True, return_lse=True
             )
@@ -708,7 +722,8 @@ def mla_zigzag_forward(
                 v_head_dim,
                 **fp8_kwargs,
             )
-            key = torch.cat([k_nope, k_pe[:, :block].expand(-1, -1, num_heads, -1)], dim=-1)
+            key = key_buffer[:, :block]
+            mla_pack_key(k_nope, k_pe[:, :block], key)
             partial_out, partial_lse, *_ = _flash_attn_fwd(
                 q, key, value, softmax_scale=sm_scale, causal=False, return_lse=True
             )
@@ -717,7 +732,8 @@ def mla_zigzag_forward(
             k_nope, value = mla_decompress(
                 normed_kv, kv_b_weight, num_heads, qk_nope_head_dim, v_head_dim, **fp8_kwargs
             )
-            key = torch.cat([k_nope, k_pe.expand(-1, -1, num_heads, -1)], dim=-1)
+            key = key_buffer
+            mla_pack_key(k_nope, k_pe, key)
             partial_out, partial_lse, *_ = _flash_attn_fwd(
                 q_back, key, value, softmax_scale=sm_scale, causal=False, return_lse=True
             )
@@ -760,10 +776,10 @@ def mla_zigzag_backward(
     rope_dim = k_pe.shape[-1]
     lora_rank = normed_kv.shape[-1]
     out_features = kv_b_weight.shape[0]
-    weight_fp32 = None if use_fp8 else kv_b_weight.to(torch.float32)
     fp8_kwargs = dict(use_fp8=use_fp8, weight_fp8=weight_fp8, scale_weight=scale_weight)
 
     q = torch.cat([q_nope, q_pe], dim=-1)
+    key_buffer = torch.empty_like(q)
     dout = dout.contiguous()
     q_back = q[:, block:].contiguous()
     dout_back = dout[:, block:].contiguous()
@@ -772,6 +788,7 @@ def mla_zigzag_backward(
 
     dq: Optional[torch.Tensor] = None
     dW = torch.zeros((out_features, lora_rank), device=kv_b_weight.device, dtype=torch.float32)
+    dkv_buffer = q.new_empty((batch, q.shape[1], num_heads, qk_nope_head_dim + v_head_dim))
     d_normed_kv: Optional[torch.Tensor] = None
     d_k_pe: Optional[torch.Tensor] = None
     next_kv: Optional[torch.Tensor] = None
@@ -783,36 +800,43 @@ def mla_zigzag_backward(
     grad_recv_slot_k_pe: Optional[torch.Tensor] = None
     grad_work: Optional[List[Work]] = None
 
+    # Strided FA4 V-gradient stores are safe when every head starts at a 16-byte boundary.
+    direct_dv = qk_nope_head_dim % 8 == 0 and v_head_dim % 8 == 0
     for step in range(cp_size):
         if step + 1 < cp_size:
             next_kv, next_pe, kv_work = post_ring_kv(normed_kv, k_pe, cp_group, dst, src)
 
+        front = 0 < step <= cp_rank
+        kv_len = block if front else normed_kv.shape[1]
+        dkv = dkv_buffer[:, :kv_len]
+        value_grad = dkv[..., qk_nope_head_dim:] if direct_dv else None
         if step == 0:
             normed_kv_block = normed_kv
             k_nope, value = mla_decompress(
                 normed_kv, kv_b_weight, num_heads, qk_nope_head_dim, v_head_dim, **fp8_kwargs
             )
-            key = torch.cat([k_nope, k_pe.expand(-1, -1, num_heads, -1)], dim=-1)
+            key = key_buffer
+            mla_pack_key(k_nope, k_pe, key)
             dq_step, dkey_step, dvalue_step = _flash_attn_bwd(
-                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=True
+                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=True, dv=value_grad
             )
-            front = False
         elif step <= cp_rank:
             normed_kv_block = normed_kv[:, :block]
             k_nope, value = mla_decompress(
                 normed_kv_block, kv_b_weight, num_heads, qk_nope_head_dim, v_head_dim, **fp8_kwargs
             )
-            key = torch.cat([k_nope, k_pe[:, :block].expand(-1, -1, num_heads, -1)], dim=-1)
+            key = key_buffer[:, :block]
+            mla_pack_key(k_nope, k_pe[:, :block], key)
             dq_step, dkey_step, dvalue_step = _flash_attn_bwd(
-                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=False
+                q, key, value, out, dout, lse, softmax_scale=sm_scale, causal=False, dv=value_grad
             )
-            front = True
         else:
             normed_kv_block = normed_kv
             k_nope, value = mla_decompress(
                 normed_kv, kv_b_weight, num_heads, qk_nope_head_dim, v_head_dim, **fp8_kwargs
             )
-            key = torch.cat([k_nope, k_pe.expand(-1, -1, num_heads, -1)], dim=-1)
+            key = key_buffer
+            mla_pack_key(k_nope, k_pe, key)
             dq_step, dkey_step, dvalue_step = _flash_attn_bwd(
                 q_back,
                 key,
@@ -822,34 +846,32 @@ def mla_zigzag_backward(
                 lse_back,
                 softmax_scale=sm_scale,
                 causal=False,
+                dv=value_grad,
             )
-            front = False
 
         dk_nope, dk_pe = torch.split(dkey_step, [qk_nope_head_dim, rope_dim], dim=-1)
-        kv_len = dk_nope.shape[1]
+        if direct_dv:
+            dkv[..., :qk_nope_head_dim].copy_(dk_nope)
+        else:
+            mla_pack_kv_grad(dk_nope, dvalue_step, dkv)
+        dy = dkv.reshape(batch * kv_len, out_features)
         if use_fp8:
             # The wgrad's transposed FP8 latent block is quantized again rather than saved.
-            dy_2d = (
-                torch.cat([dk_nope, dvalue_step], dim=-1)
-                .reshape(batch * kv_len, out_features)
-                .to(normed_kv.dtype)
-            )
             _, _, x_t_fp8, scale_x_t = fp8_quant_act(
                 normed_kv_block.reshape(batch * kv_len, lora_rank)
             )
             d_normed_kv_2d, dW_block = fp8_gemm_bwd(
-                dy_2d, weight_t_fp8, scale_weight_t, x_t_fp8, scale_x_t, lora_rank
+                dy, weight_t_fp8, scale_weight_t, x_t_fp8, scale_x_t, lora_rank
             )
             d_normed_kv_block = d_normed_kv_2d.view(batch, kv_len, lora_rank).to(torch.float32)
             dW += dW_block.to(torch.float32)
         else:
-            d_kv = (
-                torch.cat([dk_nope, dvalue_step], dim=-1)
-                .reshape(batch * kv_len, out_features)
-                .to(torch.float32)
-            )
-            d_normed_kv_block = (d_kv @ weight_fp32).view(batch, kv_len, lora_rank)
-            dW += d_kv.t() @ normed_kv_block.reshape(batch * kv_len, lora_rank).to(torch.float32)
+            # FA4 already returns BF16 gradients. Keep the GEMM operands in that dtype and
+            # accumulate their results in FP32 across ring steps.
+            x = normed_kv_block.reshape(batch * kv_len, lora_rank)
+            dx = torch.mm(dy, kv_b_weight, out_dtype=torch.float32)
+            d_normed_kv_block = dx.view(batch, kv_len, lora_rank)
+            torch.addmm(dW, dy.T, x, out_dtype=torch.float32, out=dW)
         d_k_pe_block = dk_pe.sum(dim=2, keepdim=True).to(torch.float32).contiguous()
 
         if step == 0:
