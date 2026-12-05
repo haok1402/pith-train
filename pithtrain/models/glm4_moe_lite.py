@@ -33,6 +33,7 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.cp_sequence import (
     exchange_zigzag_head_input,
+    exchange_zigzag_head_output,
     exchange_zigzag_head_payload,
     exchange_zigzag_heads,
     zigzag_spans,
@@ -486,7 +487,9 @@ class Glm4MoeLiteAttention(nn.Module):
                         )
                 else:
                     attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
-                if exchange_heads:
+                if use_peer_layout:
+                    attn_output = exchange_zigzag_head_output(attn_output, distributed.cp_group)
+                elif exchange_heads:
                     attn_output = exchange_zigzag_heads(
                         attn_output, distributed.cp_group, to_heads=False
                     )

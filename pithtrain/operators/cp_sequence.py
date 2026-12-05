@@ -33,6 +33,7 @@ __all__ = [
     "contiguous_to_zigzag",
     "exchange_zigzag_heads",
     "exchange_zigzag_head_input",
+    "exchange_zigzag_head_output",
     "exchange_zigzag_head_payload",
     "reorder_zigzag_head_receive",
     "prepend_conv_state",
@@ -229,6 +230,14 @@ def _restore_zigzag_sequence(recv: torch.Tensor) -> torch.Tensor:
     return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, 2 * block, cp_size * heads, width)
 
 
+def _pack_zigzag_head_output(x: torch.Tensor, cp_size: int) -> torch.Tensor:
+    batch, seq, heads, width = x.shape
+    blocks = x.reshape(batch, 2, cp_size, seq // (2 * cp_size), heads, width)
+    front = blocks[:, 0].transpose(0, 1)
+    back = blocks[:, 1].flip(1).transpose(0, 1)
+    return torch.stack((front, back), dim=2)
+
+
 @torch.library.custom_op("pithtrain::exchange_zigzag_heads", mutates_args=())
 def _exchange_zigzag_heads(
     x: torch.Tensor, cp_size: int, group_name: str, to_heads: bool
@@ -355,6 +364,14 @@ def exchange_zigzag_head_payload(send: torch.Tensor, cp_group: ProcessGroup) -> 
     Exchange an already packed peer-first head payload, with a peer-first adjoint.
     """
     return _exchange_zigzag_head_payload(send, cp_group.group_name)
+
+
+def exchange_zigzag_head_output(x: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+    """
+    Return head-sharded attention output to local zigzag sequence order.
+    """
+    send = _pack_zigzag_head_output(x, cp_group.size())
+    return _restore_zigzag_sequence(exchange_zigzag_head_payload(send, cp_group))
 
 
 def exchange_zigzag_heads(
