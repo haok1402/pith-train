@@ -9,9 +9,14 @@ from typing import Optional, Tuple
 import torch
 from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
 
-from pithtrain.kernels import memoized_launch
+from pithtrain.kernels import (
+    memoized_launch,
+    packed_attention_bwd,
+    packed_attention_fwd,
+    packed_attention_supported,
+)
 
-__all__ = ["flash_attn_func", "flash_attn_varlen_func"]
+__all__ = ["flash_attn_func", "flash_attn_qkvpacked_func", "flash_attn_varlen_func"]
 
 
 # FA4's backward returns the sink gradient when given learnable_sink. A custom_op cannot return
@@ -78,6 +83,62 @@ def flash_attn_func(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_s
     window_size is (left, right), None for unbounded; learnable_sink holds one logit per head.
     """
     o, _ = mha_fwd(q, k, v, softmax_scale, causal, window_size[0], window_size[1], learnable_sink)
+    return o
+
+
+@torch.library.custom_op("pithtrain::packed_mha_fwd", mutates_args=())
+def packed_mha_fwd(qkv: torch.Tensor, softmax_scale: float) -> Tuple[torch.Tensor, torch.Tensor]:
+    if packed_attention_supported(qkv):
+        return packed_attention_fwd(qkv, softmax_scale)
+    q, k, v = qkv.chunk(3, dim=-1)
+    return mha_fwd(q, k, v.contiguous(), softmax_scale, True, None, None, None)
+
+
+@packed_mha_fwd.register_fake
+def _(qkv: torch.Tensor, softmax_scale: float):
+    b, s, h, width = qkv.shape
+    return qkv.new_empty((b, s, h, width // 3)), qkv.new_empty((b, h, s), dtype=torch.float32)
+
+
+@torch.library.custom_op("pithtrain::packed_mha_bwd", mutates_args=())
+def packed_mha_bwd(
+    qkv: torch.Tensor, o: torch.Tensor, lse: torch.Tensor, do: torch.Tensor, softmax_scale: float
+) -> torch.Tensor:
+    if packed_attention_supported(qkv):
+        return packed_attention_bwd(qkv, o, lse, do, softmax_scale)
+    q, k, v = qkv.chunk(3, dim=-1)
+    dq, dk, dv, _ = mha_bwd(q, k, v.contiguous(), o, lse, do, softmax_scale, True, None, None, None)
+    return torch.cat((dq, dk, dv), dim=-1)
+
+
+@packed_mha_bwd.register_fake
+def _(
+    qkv: torch.Tensor, o: torch.Tensor, lse: torch.Tensor, do: torch.Tensor, softmax_scale: float
+):
+    return qkv.new_empty(qkv.shape)
+
+
+def packed_mha_setup_context(ctx, inputs, output):
+    qkv, softmax_scale = inputs
+    o, lse = output
+    ctx.save_for_backward(qkv, o, lse)
+    ctx.softmax_scale = softmax_scale
+    ctx.mark_non_differentiable(lse)
+
+
+def packed_mha_backward(ctx, grad_o, grad_lse):
+    qkv, o, lse = ctx.saved_tensors
+    return packed_mha_bwd(qkv, o, lse, grad_o, ctx.softmax_scale), None
+
+
+packed_mha_fwd.register_autograd(packed_mha_backward, setup_context=packed_mha_setup_context)
+
+
+def flash_attn_qkvpacked_func(qkv: torch.Tensor, softmax_scale: float) -> torch.Tensor:
+    """
+    Causal MHA on BSHD QKV concatenated along the last dimension, with equal Q, K and V widths.
+    """
+    o, _ = packed_mha_fwd(qkv, softmax_scale)
     return o
 
 

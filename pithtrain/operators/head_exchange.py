@@ -6,10 +6,19 @@ import torch
 from torch.distributed import ProcessGroup, all_to_all_single, get_rank, get_world_size
 from torch.distributed.distributed_c10d import _resolve_process_group
 
-from pithtrain.operators.cp_sequence import zigzag_spans, zigzag_varlen_index
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.cp_sequence import zigzag_varlen_index
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 
-__all__ = ["head_exchange_attention", "validate_head_exchange_heads"]
+__all__ = [
+    "head_exchange_attention",
+    "head_exchange_qkvpacked_attention",
+    "pack_head_exchange_qkv",
+    "validate_head_exchange_heads",
+]
 
 
 def validate_head_exchange_heads(num_heads: int, num_kv_heads: int, cp_size: int) -> None:
@@ -56,6 +65,52 @@ def _pack_heads(x: torch.Tensor, cp_size: int) -> torch.Tensor:
     return x.unflatten(2, (cp_size, -1)).permute(2, 0, 1, 3, 4).flatten(3)
 
 
+def pack_head_exchange_qkv(parts: tuple[torch.Tensor, ...], cp_size: int) -> torch.Tensor:
+    """Pack dense BSHD parts with the same head count into peer-first zigzag send order."""
+    batch, seq, heads, _ = parts[0].shape
+    return torch.cat(
+        tuple(
+            part.reshape(batch, 2, seq // 2, cp_size, heads // cp_size, part.size(-1)).permute(
+                3, 0, 1, 2, 4, 5
+            )
+            for part in parts
+        ),
+        dim=-1,
+    )
+
+
+def _dense_sequence_from_peers(recv: torch.Tensor) -> torch.Tensor:
+    cp_size, batch, _, block, *features = recv.shape
+    front = recv[:, :, 0].transpose(0, 1)
+    back = recv[:, :, 1].flip(0).transpose(0, 1)
+    return torch.cat((front, back), dim=1).reshape(batch, 2 * cp_size * block, *features)
+
+
+def _dense_sequence_to_peers(out: torch.Tensor, cp_size: int) -> torch.Tensor:
+    batch, seq, *features = out.shape
+    blocks = out.reshape(batch, 2, cp_size, seq // (2 * cp_size), *features)
+    return torch.stack((blocks[:, 0].transpose(0, 1), blocks[:, 1].flip(1).transpose(0, 1)), dim=2)
+
+
+def head_exchange_qkvpacked_attention(
+    send: torch.Tensor, *, cp_group: ProcessGroup, softmax_scale: float
+) -> torch.Tensor:
+    """
+    Run dense causal attention on peer-first packed QKV with equal Q, K and V widths.
+
+    The send order is (CP, B, 2, local S / 2, local H, 3 * D). The result is BSHD
+    with local zigzag sequence blocks and all heads.
+    """
+    cp_size, batch, _, block, local_heads, width = send.shape
+    group_name = cp_group.group_name
+    qkv = _dense_sequence_from_peers(_head_all_to_all(send.contiguous(), group_name))
+    out = flash_attn_qkvpacked_func(qkv, softmax_scale)
+    recv = _head_all_to_all(_dense_sequence_to_peers(out, cp_size).contiguous(), group_name)
+    return recv.permute(1, 2, 3, 0, 4, 5).reshape(
+        batch, 2 * block, cp_size * local_heads, width // 3
+    )
+
+
 def head_exchange_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -84,16 +139,6 @@ def head_exchange_attention(
     if cu_seqlens is None:
         if local_seq % 2:
             raise ValueError("head_exchange requires two equal zigzag blocks per CP rank")
-        # A dense sample only needs to permute its 2 * CP blocks, not individual tokens.
-        blocks = [
-            span.start
-            for rank in range(cp_size)
-            for span in zigzag_spans(rank, cp_size, 2 * cp_size)
-        ]
-        to_rank_order = torch.tensor(blocks, device=q.device)
-        to_sequence_order = torch.tensor(
-            sorted(range(len(blocks)), key=blocks.__getitem__), device=q.device
-        )
     else:
         if batch != 1:
             raise ValueError("packed head_exchange requires micro_batch_size=1")
@@ -105,9 +150,12 @@ def head_exchange_attention(
     send = torch.cat(
         (_pack_heads(q, cp_size), _pack_heads(k, cp_size), _pack_heads(v, cp_size)), dim=-1
     )
-    recv = _head_all_to_all(send, cp_group.group_name).transpose(0, 1)
-    ordered = recv.reshape(batch, to_rank_order.numel(), -1, send.shape[-1])
-    ordered = ordered.index_select(1, to_sequence_order).flatten(1, 2)
+    recv = _head_all_to_all(send, cp_group.group_name)
+    if cu_seqlens is None:
+        ordered = _dense_sequence_from_peers(recv.unflatten(2, (2, local_seq // 2)))
+    else:
+        ordered = recv.transpose(0, 1).reshape(batch, to_rank_order.numel(), -1, send.shape[-1])
+        ordered = ordered.index_select(1, to_sequence_order).flatten(1, 2)
     q, k, v = ordered.split(
         (local_heads * qk_dim, local_kv_heads * qk_dim, local_kv_heads * v_dim), dim=-1
     )
@@ -126,6 +174,10 @@ def head_exchange_attention(
     )
     if cu_seqlens is None:
         out = flash_attn_func(q, k, v, **kwargs)
+        recv = _head_all_to_all(
+            _dense_sequence_to_peers(out, cp_size).contiguous(), cp_group.group_name
+        )
+        return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, local_seq, num_heads, v_dim)
     else:
         out = flash_attn_varlen_func(
             q.squeeze(0), k.squeeze(0), v.squeeze(0), cu_seqlens, full_seq, **kwargs

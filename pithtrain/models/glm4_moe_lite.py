@@ -19,6 +19,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
+    packed_attention_available,
     stage_compile_options,
 )
 from pithtrain.models.interface import RoutingInfo
@@ -29,11 +30,19 @@ from pithtrain.modules.load_balance import (
 )
 from pithtrain.operators.cp_sequence import zigzag_position_ids, zigzag_spans
 from pithtrain.operators.ep_dispatch import prepare_dispatch
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
-from pithtrain.operators.head_exchange import head_exchange_attention
+from pithtrain.operators.head_exchange import (
+    head_exchange_attention,
+    head_exchange_qkvpacked_attention,
+    pack_head_exchange_qkv,
+)
 from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.ring_attention import mla_ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
@@ -278,6 +287,7 @@ class Glm4MoeLiteMoE(nn.Module):
 class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
+        self.packed_attention = not training.fp8 and packed_attention_available()
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -347,14 +357,25 @@ class Glm4MoeLiteAttention(nn.Module):
         else:
             kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            q = torch.cat([q_nope, q_pe], dim=-1)
-            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.num_heads, -1)], dim=-1)
-            if distributed.cp_size > 1:
-                attn_output = head_exchange_attention(q, k, value_states, cp_group=distributed.cp_group, softmax_scale=self.softmax_scale, cu_seqlens=cu_seqlens)  # fmt: skip
-            elif cu_seqlens is not None:
-                attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
+            parts = q_nope, q_pe, k_nope, k_pe.expand(-1, -1, self.num_heads, -1), value_states
+            if self.packed_attention and cu_seqlens is None and self.q_head_dim == self.v_head_dim:
+                if distributed.cp_size > 1:
+                    send = pack_head_exchange_qkv(parts, distributed.cp_size)
+                    attn_output = head_exchange_qkvpacked_attention(
+                        send, cp_group=distributed.cp_group, softmax_scale=self.softmax_scale
+                    )
+                else:
+                    attn_output = flash_attn_qkvpacked_func(
+                        torch.cat(parts, dim=-1), self.softmax_scale
+                    )
             else:
-                attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
+                q, k = torch.cat(parts[:2], dim=-1), torch.cat(parts[2:4], dim=-1)
+                if distributed.cp_size > 1:
+                    attn_output = head_exchange_attention(q, k, value_states, cp_group=distributed.cp_group, softmax_scale=self.softmax_scale, cu_seqlens=cu_seqlens)  # fmt: skip
+                elif cu_seqlens is not None:
+                    attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
+                else:
+                    attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
         attn_output = attn_output.reshape(B, S, self.num_heads * self.v_head_dim)
         attn_output = self.o_proj(attn_output)
         return attn_output

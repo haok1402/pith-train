@@ -23,7 +23,12 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.head_exchange import head_exchange_attention, validate_head_exchange_heads
+from pithtrain.operators.head_exchange import (
+    head_exchange_attention,
+    head_exchange_qkvpacked_attention,
+    pack_head_exchange_qkv,
+    validate_head_exchange_heads,
+)
 from pithtrain.operators.ring_attention import ring_attention_func, ring_attention_varlen_func
 from tests.operators.test_ring_attention import BOUNDS
 from tests.utilities import launch
@@ -195,12 +200,14 @@ def test_packed_positions(cp_size: int, monkeypatch: pytest.MonkeyPatch) -> None
         assert positions.view(-1).tolist() == expected
 
 
-def verify_head_exchange(packed: bool, sinks: bool) -> None:
+def verify_head_exchange(packed: bool, sinks: bool, qkv_packed: bool) -> None:
     group = distributed.cp_group
     rank, cp_size = group.rank(), group.size()
     device = distributed.device
     batch, seq = (1 if packed else 2), 512
     heads, kv_heads, dim = 2 * cp_size, cp_size, 64
+    if qkv_packed:
+        kv_heads = heads
     scale = dim**-0.5
     # Unequal documents with an empty one and a document spanning only two tokens per rank.
     cu = (
@@ -224,15 +231,19 @@ def verify_head_exchange(packed: bool, sinks: bool) -> None:
 
     q_local, k_local, v_local = (shard(t).requires_grad_() for t in (q, k, v))
     sink_local = sink.clone().requires_grad_() if sinks else None
-    out = head_exchange_attention(
-        q_local,
-        k_local,
-        v_local,
-        cp_group=group,
-        cu_seqlens=cu,
-        learnable_sink=sink_local,
-        **kwargs,
-    )
+    if qkv_packed:
+        send = pack_head_exchange_qkv((q_local, k_local, v_local), cp_size)
+        out = head_exchange_qkvpacked_attention(send, cp_group=group, softmax_scale=scale)
+    else:
+        out = head_exchange_attention(
+            q_local,
+            k_local,
+            v_local,
+            cp_group=group,
+            cu_seqlens=cu,
+            learnable_sink=sink_local,
+            **kwargs,
+        )
     out.backward(shard(dout))
 
     if sinks:
@@ -278,12 +289,19 @@ def verify_head_exchange(packed: bool, sinks: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    "cp_size,packed,sinks", [(2, False, False), (4, True, False), (2, True, True), (2, False, True)]
+    "cp_size,packed,sinks,qkv_packed",
+    [
+        (2, False, False, False),
+        (4, True, False, False),
+        (2, True, True, False),
+        (2, False, True, False),
+        (4, False, False, True),
+    ],
 )
-def test_head_exchange(cp_size: int, packed: bool, sinks: bool) -> None:
+def test_head_exchange(cp_size: int, packed: bool, sinks: bool, qkv_packed: bool) -> None:
     cfg = DistributedCfg()
     cfg.context_parallel_size = cp_size
-    launch(cfg, verify_head_exchange, packed, sinks)
+    launch(cfg, verify_head_exchange, packed, sinks, qkv_packed)
 
 
 @pytest.mark.parametrize("heads,kv_heads", [(6, 4), (8, 2), (24, 16)])
