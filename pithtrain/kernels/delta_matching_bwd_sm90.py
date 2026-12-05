@@ -316,10 +316,10 @@ def peer_gradient_view(mGrad, head_idx, tile_idx, tile_rows: cutlass.Constexpr):
 def write_key_value_gradients(mGradKey, mGradValue, mKeyScale, accumulators, mma_thread, key_block_idx, query_head_idx, key_head_idx, channel_block, GROUP_KEYS: cutlass.Constexpr, TILE_KEYS: cutlass.Constexpr, CHANNEL_STRIDE: cutlass.Constexpr = 1):
     grad_key, grad_value, _ = accumulators
     if cutlass.const_expr(len(mGradKey.shape) == 6):
-        _, _, _, local_rows, heads, dim = mGradKey.shape
+        _, _, _, local_rows, _, dim = mGradKey.shape
         key_view, local_tile = peer_gradient_view(mGradKey, query_head_idx, key_block_idx, TILE_KEYS)
         value_view, _ = peer_gradient_view(mGradValue, query_head_idx, key_block_idx, TILE_KEYS)
-        layout = cute.make_layout((dim, local_rows), stride=(1, 3 * heads * dim))
+        layout = cute.make_layout((dim, local_rows), stride=(1, mGradKey.stride[3]))
         key_matrix = cute.make_tensor(key_view.iterator, layout)
         value_matrix = cute.make_tensor(value_view.iterator, layout)
     else:
@@ -1455,16 +1455,20 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, quer
     B, N, H, D = grad_out.shape
     num_key_heads, flat_heads = key.shape[0] // B, B * H
     direct_kv = D == 256 and H == num_key_heads
+    peer_head_slicing = cp_peers == 4 and (B, N, H, D) == (1, 32768, 5, 256)
     heads_per_pass = flat_heads
     if direct_kv and N >= 4096 and flat_heads >= 16:
         # The dK/dV kernel schedules four-head sections. Split on that boundary.
         heads_per_pass = 4 * ((flat_heads + 7) // 8)
-    elif direct_kv and N >= 32768 and flat_heads > 1 and cp_peers is None and query_rotary is None:
+    elif (
+        direct_kv and N >= 32768 and flat_heads > 1 and query_rotary is None
+        and (cp_peers is None or peer_head_slicing)
+    ):
         # Reuse the long-sequence arena across two local head slices.
         heads_per_pass = (flat_heads + 1) // 2
     if cp_peers is not None and (
         cp_peers < 2 or N % (2 * cp_peers * BLOCK_QUERY) or not direct_kv
-        or heads_per_pass != flat_heads or query_rotary is not None
+        or (heads_per_pass != flat_heads and not peer_head_slicing) or query_rotary is not None
     ):
         raise ValueError("Peer-order gradients require directly written Q/K/V and aligned CP tiles")
     if query_rotary is not None and (B, N, H, D, num_key_heads, heads_per_pass) != (2, 4096, 20, 256, 20, 20):
@@ -1499,13 +1503,22 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, quer
             heads = slice(start, stop)
             codes, scales = score_grad[:(stop - start) * tiles_per_head], score_scale[:(stop - start) * query_blocks]
             head_operands = tuple(operand[heads] for operand in kv_operands)
-            launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (*head_operands, codes, scales, grad_key[heads], grad_value[heads]))
+            if cp_peers is None:
+                kv_outputs = (grad_key[heads], grad_value[heads])
+            else:
+                kv_outputs = (grad_key[..., heads, :], grad_value[..., heads, :])
+            launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients,
+                                         (*head_operands, codes, scales, *kv_outputs))
             if query_rotary is None:
-                launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, (key_t[heads], codes, scales, grad_query[heads]), (softmax_scale,))
+                query_output = grad_query[heads] if cp_peers is None else grad_query[..., heads, :]
+                launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients,
+                                             (key_t[heads], codes, scales, query_output), (softmax_scale,))
             else:
                 batch_idx = start // H
                 cos, sin = (tensor[0 if tensor.shape[0] == 1 else batch_idx] for tensor in query_rotary)
                 launch_delta_matching_kernel("delta_matching_mla_query_gradients", launch_mla_query_gradients, (key_t[heads], codes, scales, query_out[batch_idx], cos, sin), (softmax_scale,))
+        if cp_peers is not None:
+            return packed_grad
         return query_out, grad_key.reshape(B, H, N, D).transpose(1, 2), grad_value.reshape(B, H, N, D).transpose(1, 2)
 
     launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (*kv_operands, score_grad, score_scale, grad_key, grad_value))
