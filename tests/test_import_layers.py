@@ -47,6 +47,7 @@ KERNELS = PKG / "kernels"
 
 # SM90 kernels with no SM100 kernel to pair with: SM100 runs a non-kernel path.
 SM90_ONLY = {
+    "bf16_expert_combine_sm90",
     "group_indices_sm90",
     "mla_qkv_pack_sm90",
     "packed_attention_sm90",
