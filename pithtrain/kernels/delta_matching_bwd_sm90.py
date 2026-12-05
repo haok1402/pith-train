@@ -679,7 +679,7 @@ class PipelinedKeyValueGradients:
     Overlap score reconstruction with dK/dV using independent TMA stream producers.
     """
 
-    def __init__(self):
+    def __init__(self, value_register_values=16):
         self.head_dim = 256
         self.group_keys, self.tile_keys = 32, 64
         self.query_stages, self.grad_stages = 2, 2
@@ -694,7 +694,7 @@ class PipelinedKeyValueGradients:
         self.score_participants = self.num_threads - 128
         self.store_stages = 2
         self.load_registers, self.score_registers, self.gradient_registers = 24, 104, 192
-        self.value_register_values = 16
+        self.value_register_values = value_register_values
 
     @cute.jit
     def __call__(self, mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream):
@@ -1047,7 +1047,15 @@ class PipelinedKeyValueGradients:
 @cute.jit
 def launch_key_value_gradients(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream):
     if cutlass.const_expr(mQuery.shape[2] == 256):
-        mainloop = PipelinedKeyValueGradients()
+        value_register_values = 16
+        if cutlass.const_expr(len(mGradValue.shape) == 6):
+            peers, batch, _, block, heads, dim = mGradValue.shape
+            if cutlass.const_expr(
+                (peers, batch, block, dim) == (4, 1, 4096, 256)
+                and heads in (2, 3) and mGradValue.stride[3] == 3 * 5 * dim
+            ):
+                value_register_values = 20
+        mainloop = PipelinedKeyValueGradients(value_register_values)
     else:
         mainloop = KeyValueGradients(mQuery.shape[2])
     mainloop(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream)
