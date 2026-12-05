@@ -396,6 +396,7 @@ FAMILIES = {
     'gated_delta_rule_pinned': dict(shapes=['gated_delta_rule'], kernels=['chunk_gdr_fwd_pinned', 'chunk_gdr_bwd_pinned']),
     'group_bias_add': dict(shapes=['moe_experts'], kernels=['group_bias_add']),
     'log_prob': dict(shapes=['cross_entropy'], kernels=['log_prob_fwd', 'log_prob_bwd']),
+    'mla_qkv_pack': dict(shapes=['mla_qkv_pack'], kernels=['mla_qkv_pack_fwd']),
     'ring_attention': dict(shapes=['ring_attention'], kernels=[]),
     'segment_sum': dict(shapes=['moe_experts'], kernels=['segment_sum']),
     'silu_mul': dict(shapes=['swiglu_dense'], kernels=['silu_mul_fwd', 'silu_mul_bwd']),
@@ -672,6 +673,14 @@ def ring_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
     return collect.cases
 
 
+def mla_qkv_pack_cases(model: Model, meshes: list[Mesh]) -> OrderedDict:
+    return OrderedDict(
+        (label, case)
+        for label, case in attention_cases(model, meshes).items()
+        if case["axes"]["kind"] == "dense"
+    )
+
+
 def gdn_cases(model: Model, meshes: list[Mesh]) -> tuple[OrderedDict, OrderedDict]:
     gdn = model.linear_attention
     rule, conv = Collector(), Collector()
@@ -727,6 +736,7 @@ def shapes_of(model: Model) -> list[str]:
     shapes = ["dense_gemm", "weight_quant"]
     shapes += ["moe_experts"] if model.experts is not None else []
     shapes += ["attention"] + (["ring_attention"] if model.attention.supports_cp else [])
+    shapes += ["mla_qkv_pack"] if model.name == "glm-4.7-flash" else []
     shapes += ["gated_delta_rule", "causal_conv1d"] if model.linear_attention is not None else []
     shapes += ["cross_entropy"] + (["swiglu_dense"] if model.swiglu_widths else [])
     return shapes + ["pointwise_layers"]
@@ -763,6 +773,7 @@ GENERATORS = dict(
     dense_gemm=dense_gemm_cases,
     weight_quant=weight_quant_cases,
     attention=attention_cases,
+    mla_qkv_pack=mla_qkv_pack_cases,
     ring_attention=ring_cases,
     cross_entropy=cross_entropy_cases,
     swiglu_dense=swiglu_cases,
