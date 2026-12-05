@@ -397,7 +397,7 @@ FAMILIES = {
     'gated_delta_rule_pinned': dict(shapes=['gated_delta_rule'], kernels=['chunk_gdr_fwd_pinned', 'chunk_gdr_bwd_pinned']),
     'group_bias_add': dict(shapes=['moe_experts'], kernels=['group_bias_add']),
     'log_prob': dict(shapes=['cross_entropy'], kernels=['log_prob_fwd', 'log_prob_bwd']),
-    'mla_qkv_pack': dict(shapes=['mla_qkv_pack'], kernels=['mla_qkv_pack_fwd']),
+    'mla_qkv_pack': dict(shapes=['mla_qkv_pack'], kernels=['mla_qkv_pack_fwd', 'mla_qkv_pack_supported']),
     'ring_attention': dict(shapes=['ring_attention'], kernels=[]),
     'segment_sum': dict(shapes=['moe_experts'], kernels=['segment_sum']),
     'silu_mul': dict(shapes=['swiglu_dense'], kernels=['silu_mul_fwd', 'silu_mul_bwd']),

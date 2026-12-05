@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from pithtrain.kernels import mla_qkv_pack_fwd
+from pithtrain.kernels import mla_qkv_pack_fwd, mla_qkv_pack_supported
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import randn
 
@@ -18,6 +18,7 @@ def test_mla_qkv_pack(case):
     key_tail = randn(gen, batch, seq, 1, 2 * rope)[..., rope:]
     angles = randn(gen, 1, seq, rope).float()
     cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
+    assert mla_qkv_pack_supported(query, key_tail, dim, cos, sin)
 
     def rotate(tail):
         tail = tail.float()
