@@ -306,6 +306,46 @@ def flash_attn_memoize_flops(axes: dict) -> int:
     return 2 * axes["Hq"] * pairs * (axes["D"] + axes["Dv"])
 
 
+def mla_qkv_pack_ops(axes: dict, gen: torch.Generator) -> dict:
+    batch, seq, heads, dim, rope = (axes[key] for key in ("B", "Sq", "Hq", "D", "rope"))
+    peers = axes.get("cp", 1)
+    query = randn(batch, seq, heads, dim, gen=gen)
+    key_value = randn(batch, seq, heads, 2 * dim - rope, gen=gen)
+    key_tail = randn(batch, seq, 1, 2 * rope, gen=gen)[..., rope:]
+    angle = randn(1, seq, rope, gen=gen).float()
+    cos, sin = angle.cos().bfloat16(), angle.sin().bfloat16()
+
+    try:
+        from pithtrain.kernels import mla_qkv_pack_fwd
+    except ImportError:
+        # Before the packed projection kernel, Inductor fused rotary and the QKV cats.
+        @torch.compile(fullgraph=True, options={"cpp_wrapper": True})
+        def mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin, peers):
+            def rotate(tail):
+                batch, seq, heads, rope = tail.shape
+                tail = (
+                    tail.view(batch, seq, heads, rope // 2, 2).transpose(3, 4).reshape(tail.shape)
+                )
+                first, second = tail.chunk(2, dim=-1)
+                rotated = torch.cat((-second, first), dim=-1)
+                return tail * cos.unsqueeze(2) + rotated * sin.unsqueeze(2)
+
+            q_plain, q_tail = query.split((dim - rope, rope), dim=-1)
+            k_plain, value = key_value.split((dim - rope, dim), dim=-1)
+            parts = q_plain, rotate(q_tail), k_plain, rotate(key_tail).expand_as(q_tail), value
+            if peers > 1:
+                shape = batch, seq, peers, heads // peers
+                views = (part.reshape(*shape, part.size(-1)) for part in parts)
+                packed_parts = tuple(part.permute(2, 0, 1, 3, 4) for part in views)
+                return torch.cat(packed_parts, dim=-1)
+            q = torch.cat(parts[:2], dim=-1)
+            k = torch.cat(parts[2:4], dim=-1)
+            return torch.cat((q, k, value), dim=-1)
+
+    inputs = query, key_value, key_tail, cos, sin
+    return {"mla_qkv_pack_fwd": mem(lambda: mla_qkv_pack_fwd(*inputs, peers), *inputs)}
+
+
 def gated_delta_rule_pinned_ops(axes: dict, gen: torch.Generator) -> dict:
     from pithtrain.kernels import (
         chunk_gdr_bwd_pinned,
@@ -379,6 +419,7 @@ OPS = dict(
     gated_delta_rule_pinned=gated_delta_rule_pinned_ops,
     causal_conv1d=causal_conv1d_ops,
     log_prob=log_prob_ops,
+    mla_qkv_pack=mla_qkv_pack_ops,
 )
 
 

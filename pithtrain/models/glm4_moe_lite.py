@@ -14,6 +14,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
+    mla_qkv_pack_supported,
     packed_attention_available,
     stage_compile_options,
 )
@@ -36,6 +37,7 @@ from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_expert
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
 from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.mla_qkv_pack import pack_local_mla_qkv, pack_peer_mla_qkv
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -352,9 +354,20 @@ class Glm4MoeLiteAttention(nn.Module):
         compressed_kv, k_pe = compressed_kv.split((self.kv_lora_rank, rope), dim=-1)
         k_pe = k_pe.view(B, S, 1, rope)
         normed_kv = self.kv_a_layernorm(compressed_kv)
+        size, group = distributed.cp_size, distributed.cp_group
+        scale = self.softmax_scale
+        packed = self.packed_attention and cu_seqlens is None and self.q_head_dim == vdim
+        fused = packed and torch.compiler.is_compiling()
+        fused = fused and mla_qkv_pack_supported(q, k_pe, vdim, *rotary_posemb)
+        if fused and size == 1:
+            kv = self.kv_b_proj(normed_kv).view(B, S, heads, nope + vdim)
+            qkv = pack_local_mla_qkv(q, kv, k_pe, *rotary_posemb)
+            out = flash_attn_qkvpacked_func(qkv, scale)
+            return self.o_proj(out.reshape(B, S, heads * vdim))
+
+        key_tail = k_pe
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
-        scale, group = self.softmax_scale, distributed.cp_group
-        mode = training.cp_mode if distributed.cp_size > 1 else None
+        mode = training.cp_mode if size > 1 else None
         match mode:
             case "ring":
                 quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
@@ -365,10 +378,11 @@ class Glm4MoeLiteAttention(nn.Module):
                 k_nope, v = kv.split((nope, vdim), dim=-1)
                 k_pe = k_pe.expand(-1, -1, heads, -1)
                 parts = q_nope, q_pe, k_nope, k_pe, v
-                packed = self.packed_attention and cu_seqlens is None and self.q_head_dim == vdim
                 if packed:
                     if mode == "head":
-                        send = pack_cp_head_qkv(parts, distributed.cp_size)
+                        send = pack_cp_head_qkv(parts, size)
+                        if fused:
+                            send = pack_peer_mla_qkv(q, kv, key_tail, rotary_posemb, send)
                         attn_output = cp_head_packed_qkv(send, scale, group)
                     else:
                         qkv = torch.cat(parts, dim=-1)
