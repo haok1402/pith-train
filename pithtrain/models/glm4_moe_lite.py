@@ -36,8 +36,8 @@ from pithtrain.modules.load_balance import (
 from pithtrain.operators.bf16_expert_combine import combine_bf16_experts
 from pithtrain.operators.cp_sequence import (
     exchange_packed_zigzag_heads,
-    exchange_zigzag_head_send,
     exchange_zigzag_head_payload,
+    exchange_zigzag_head_send,
     exchange_zigzag_heads,
     pack_zigzag_head_send,
     zigzag_spans,
@@ -446,7 +446,11 @@ class Glm4MoeLiteAttention(nn.Module):
             if exchange_heads:
                 if fused_pack:
                     parts = (
-                        q_nope, q_pe, k_nope, k_pe.expand(-1, -1, self.num_heads, -1), value_states
+                        q_nope,
+                        q_pe,
+                        k_nope,
+                        k_pe.expand(-1, -1, self.num_heads, -1),
+                        value_states,
                     )
                     reference = pack_zigzag_head_send(parts, cp_size)
                     send = pack_peer_mla_qkv(q, kv, key_tail, rotary_posemb, reference)
