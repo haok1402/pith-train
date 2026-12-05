@@ -14,8 +14,12 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def prepare(model):
     """
-    Shard up to 8 decoder layers per group and retain activations.
+    Shard up to 8 decoder layers per group and retain token-mixer activations.
     """
+    for layer in model.layers:
+        mixer = layer.linear_attn if layer.is_linear else layer.self_attn
+        mixer.forward = mixer.block
+
     bf16, fp32 = torch.bfloat16, torch.float32
     mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False)
     for layers in batched(model.layers, 8):

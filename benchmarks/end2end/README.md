@@ -64,5 +64,7 @@ directory use synthetic tokens by default.
 | Qwen3.5-9B | 4 | 4 | 0 MiB |
 | Qwen3.5-27B | 8 | 2 | 1024 MiB |
 
-The 27B FP8 recipe checkpoints the first 60 token mixers and replays the MLP gate and up
-projections. The dense FP8 path selectively replays mixer projections and DeltaNet convolutions.
+The 0.8B, 2B and 4B FP8 recipes retain token-mixer activations. The 4B recipe also keeps
+decoder layer groups unsharded across both microbatches. The 9B and 27B recipes selectively
+replay mixer projections and DeltaNet convolutions. The 27B recipe checkpoints the first
+60 token mixers and replays the MLP gate and up projections.
