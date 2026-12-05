@@ -331,6 +331,22 @@ class Glm4MoeLiteAttention(nn.Module):
         k_embed = (k * cos) + (Glm4MoeLiteAttention.rotate_half(k) * sin)
         return q_embed, k_embed
 
+    @staticmethod
+    def apply_rotary_pairs(
+        q: torch.Tensor, k: torch.Tensor, rotary_posemb: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cos, sin = rotary_posemb
+        cos_first, cos_second = cos.unsqueeze(2).chunk(2, dim=-1)
+        sin_first, sin_second = sin.unsqueeze(2).chunk(2, dim=-1)
+
+        def rotate(states):
+            even, odd = states[..., ::2], states[..., 1::2]
+            first = even * cos_first + (-odd) * sin_first
+            second = odd * cos_second + even * sin_second
+            return torch.cat((first, second), dim=-1)
+
+        return rotate(q), rotate(k)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -349,9 +365,12 @@ class Glm4MoeLiteAttention(nn.Module):
         compressed_kv, k_pe = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)  # fmt: skip
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
-        q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
         cp_size = distributed.cp_size
         exchange_heads = cp_size > 1 and self.cp_backend == "head_exchange"
+        if self.fp8_attention and cu_seqlens is None and (cp_size == 1 or exchange_heads):
+            q_pe, k_pe = self.apply_rotary_pairs(q_pe, k_pe, rotary_posemb)
+        else:
+            q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
         if cp_size > 1 and self.cp_backend == "latent_ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             attn_output = mla_ring_attention_func(q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight, sm_scale=self.softmax_scale, qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, cp_group=distributed.cp_group, kv_b_quant=kv_b_quant)  # fmt: skip
