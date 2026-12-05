@@ -32,6 +32,8 @@ __all__ = [
     "zigzag_to_contiguous",
     "contiguous_to_zigzag",
     "exchange_zigzag_heads",
+    "exchange_zigzag_head_input",
+    "reorder_zigzag_head_receive",
     "prepend_conv_state",
 ]
 
@@ -201,17 +203,38 @@ def contiguous_to_zigzag(x: torch.Tensor, cp_group: ProcessGroup) -> torch.Tenso
     return _c2z(x, cp_group.group_name)
 
 
+def _zigzag_head_send(x: torch.Tensor, cp_size: int) -> torch.Tensor:
+    batch, seq, heads, width = x.shape
+    return x.reshape(batch, 2, seq // 2, cp_size, heads // cp_size, width).permute(
+        3, 0, 1, 2, 4, 5
+    ).contiguous()
+
+
+def reorder_zigzag_head_receive(recv: torch.Tensor) -> torch.Tensor:
+    """
+    Place the peer-first receive payload in ascending global sequence order.
+    """
+    cp_size, batch, _, block, heads, width = recv.shape
+    # Front blocks arrive in ascending rank order and back blocks in descending rank order.
+    front = recv[:, :, 0].transpose(0, 1)
+    back = recv[:, :, 1].flip(0).transpose(0, 1)
+    return torch.cat((front, back), dim=1).reshape(batch, 2 * cp_size * block, heads, width)
+
+
+def _restore_zigzag_sequence(recv: torch.Tensor) -> torch.Tensor:
+    cp_size, batch, _, block, heads, width = recv.shape
+    return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, 2 * block, cp_size * heads, width)
+
+
 @torch.library.custom_op("pithtrain::exchange_zigzag_heads", mutates_args=())
 def _exchange_zigzag_heads(
     x: torch.Tensor, cp_size: int, group_name: str, to_heads: bool
 ) -> torch.Tensor:
     group = _resolve_process_group(group_name)
-    batch, seq, heads, width = x.shape
     if to_heads:
-        local_heads, block = heads // cp_size, seq // 2
-        send = x.reshape(batch, 2, block, cp_size, local_heads, width)
-        send = send.permute(3, 0, 1, 2, 4, 5).contiguous()
+        send = _zigzag_head_send(x, cp_size)
     else:
+        batch, seq, heads, width = x.shape
         block = seq // (2 * cp_size)
         blocks = x.reshape(batch, 2, cp_size, block, heads, width)
         send = torch.stack((blocks[:, 0], blocks[:, 1].flip(1)), dim=2)
@@ -219,11 +242,27 @@ def _exchange_zigzag_heads(
     recv = torch.empty_like(send)
     all_to_all_single(recv, send, group=group)
     if to_heads:
-        # The zigzag front blocks arrive in ascending rank order, the back blocks in descending.
-        front = recv[:, :, 0].transpose(0, 1)
-        back = recv[:, :, 1].flip(0).transpose(0, 1)
-        return torch.cat((front, back), dim=1).reshape(batch, seq * cp_size, local_heads, width)
-    return recv.permute(1, 2, 3, 0, 4, 5).reshape(batch, seq // cp_size, heads * cp_size, width)
+        return reorder_zigzag_head_receive(recv)
+    return _restore_zigzag_sequence(recv)
+
+
+@torch.library.custom_op("pithtrain::exchange_zigzag_head_peers", mutates_args=())
+def _exchange_zigzag_head_peers(
+    x: torch.Tensor, cp_size: int, group_name: str, to_heads: bool
+) -> torch.Tensor:
+    # The forward result remains in peer order and the adjoint consumes that order.
+    send = _zigzag_head_send(x, cp_size) if to_heads else x.contiguous()
+    recv = torch.empty_like(send)
+    all_to_all_single(recv, send, group=_resolve_process_group(group_name))
+    return recv if to_heads else _restore_zigzag_sequence(recv)
+
+
+@_exchange_zigzag_head_peers.register_fake
+def _fake_exchange_zigzag_head_peers(x, cp_size, group_name, to_heads):
+    if to_heads:
+        batch, seq, heads, width = x.shape
+        return x.new_empty((cp_size, batch, 2, seq // 2, heads // cp_size, width))
+    return _restore_zigzag_sequence(x.new_empty(x.shape))
 
 
 @_exchange_zigzag_heads.register_fake
@@ -250,6 +289,28 @@ def _head_exchange_backward(ctx, grad):
 _exchange_zigzag_heads.register_autograd(
     _head_exchange_backward, setup_context=_setup_head_exchange
 )
+
+
+def _head_peer_exchange_backward(ctx, grad):
+    return (
+        _exchange_zigzag_head_peers(grad, ctx.cp_size, ctx.group_name, not ctx.to_heads),
+        None,
+        None,
+        None,
+    )
+
+
+_exchange_zigzag_head_peers.register_autograd(
+    _head_peer_exchange_backward, setup_context=_setup_head_exchange
+)
+
+
+def exchange_zigzag_head_input(x: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+    """
+    Exchange local input heads and expose the receive reorder to the compiler.
+    """
+    recv = _exchange_zigzag_head_peers(x, cp_group.size(), cp_group.group_name, True)
+    return reorder_zigzag_head_receive(recv)
 
 
 def exchange_zigzag_heads(

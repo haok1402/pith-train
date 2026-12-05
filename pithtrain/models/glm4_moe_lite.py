@@ -31,7 +31,11 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
-from pithtrain.operators.cp_sequence import exchange_zigzag_heads, zigzag_spans
+from pithtrain.operators.cp_sequence import (
+    exchange_zigzag_head_input,
+    exchange_zigzag_heads,
+    zigzag_spans,
+)
 from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
@@ -392,7 +396,10 @@ class Glm4MoeLiteAttention(nn.Module):
             else:
                 if exchange_heads:
                     qkv = torch.cat((q, k, value_states), dim=-1)
-                    qkv = exchange_zigzag_heads(qkv, distributed.cp_group, to_heads=True)
+                    if self.fp8_attention:
+                        qkv = exchange_zigzag_head_input(qkv, distributed.cp_group)
+                    else:
+                        qkv = exchange_zigzag_heads(qkv, distributed.cp_group, to_heads=True)
                     q, k, value_states = qkv.split(
                         (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
                     )
