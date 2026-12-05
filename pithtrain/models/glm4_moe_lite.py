@@ -383,7 +383,9 @@ class Glm4MoeLiteAttention(nn.Module):
                     )
                 if self.fp8_attention and delta_matching_supported(q, k, value_states):
                     attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
-                elif exchange_heads and self.q_head_dim == self.v_head_dim:
+                elif self.q_head_dim == self.v_head_dim and (exchange_heads or not training.fp8):
+                    if not exchange_heads:
+                        qkv = torch.cat((q, k, value_states), dim=-1)
                     attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
                 else:
                     attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
