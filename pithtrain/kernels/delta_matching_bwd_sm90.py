@@ -319,7 +319,12 @@ def write_key_value_gradients(mGradKey, mGradValue, mKeyScale, accumulators, mma
         keys, values = grad_key[None, None, None, slice_idx], grad_value[None, None, None, slice_idx]
         for elem_idx in cutlass.range_constexpr(cute.size(keys)):
             scale = mKeyScale[key_head_idx, key_block_idx * 2 + coords[elem_idx][1] // GROUP_KEYS]
-            key_out[elem_idx], value_out[elem_idx] = keys[elem_idx] * cute.arch.rcp_approx(scale), values[elem_idx]
+            key_gradient, value_gradient = keys[elem_idx] * cute.arch.rcp_approx(scale), values[elem_idx]
+            if cutlass.const_expr(mGradKey.element_type == BFloat16):
+                # Match the singleton FP32 reduction's positive-zero identity.
+                key_out[elem_idx], value_out[elem_idx] = (key_gradient + 0.0).to(BFloat16), (value_gradient + 0.0).to(BFloat16)
+            else:
+                key_out[elem_idx], value_out[elem_idx] = key_gradient, value_gradient
 
 
 class KeyValueGradients:
@@ -875,7 +880,7 @@ class PipelinedKeyValueGradients:
             # dQ reads the separate row-major copy on its next launch.
             stage_score_output(s_output, positions, packed_grad)
             if tidx == 0:
-                score_tile_idx = score_head_idx * NUM_QUERIES + key_block_idx
+                score_tile_idx = causal_score_tile_idx(query_head_idx, query_block_idx, key_block_idx, NUM_QUERIES)
                 store_pipelined_score_tile(score_store, s_output, score_tile_idx)
             max_weight = cute.arch.fmax(max_weight, key_weight)
         if tidx == 0:
@@ -972,6 +977,12 @@ def launch_key_value_gradients(mQuery, mQueryScale, mKey, mKeyScale, mValue, mVa
     else:
         mainloop = KeyValueGradients(mQuery.shape[2])
     mainloop(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream)
+
+
+@cute.jit
+def causal_score_tile_idx(head_idx, query_block_idx, key_block_idx, NUM_QUERIES: cutlass.Constexpr):
+    tiles_per_head = NUM_QUERIES * (NUM_QUERIES + 1) // 2
+    return head_idx * tiles_per_head + query_block_idx * (query_block_idx + 1) // 2 + key_block_idx
 
 
 @cute.jit
@@ -1127,12 +1138,13 @@ class PipelinedQueryGradients:
         s_score_grad, s_key_t = buffers
         ready, released = barriers
         last_tile, score_head_idx, key_head_idx = coords
+        tile_base = causal_score_tile_idx(score_head_idx // NUM_QUERIES, last_tile, 0, NUM_QUERIES)
         for key_block_idx in range(last_tile + 1):
             stage_idx, phase = key_block_idx % self.stages, (key_block_idx // self.stages) % 2
             if key_block_idx >= self.stages:
                 cute.arch.mbarrier_wait(released + stage_idx, phase ^ 1)
             barrier = ready + stage_idx
-            score_tile_idx = score_head_idx * NUM_QUERIES + key_block_idx
+            score_tile_idx = tile_base + key_block_idx
             cute.arch.mbarrier_arrive_and_expect_tx(barrier, (BLOCK_QUERY + self.head_dim) * self.tile_keys)
             copy_tma_operand(score_copy, s_score_grad[None, None, stage_idx], 0, 0, score_tile_idx, barrier)
             copy_tma_operand(key_copy, s_key_t[None, None, stage_idx], 0, key_block_idx, key_head_idx, barrier)
@@ -1342,28 +1354,46 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale):
     lse, query, query_scale, query_t, key, key_scale, key_t, value, value_scale = state
     grad, grad_scale, grad_t, delta = backward_state
     B, N, H, D = grad_out.shape
-    num_key_heads = key.shape[0] // B
+    num_key_heads, flat_heads = key.shape[0] // B, B * H
+    direct_kv = D == 256 and H == num_key_heads
+    # The dK/dV kernel schedules four-head sections. Split on that boundary.
+    heads_per_pass = 4 * ((flat_heads + 7) // 8) if direct_kv and N >= 4096 and flat_heads >= 16 else flat_heads
     query_blocks = N // BLOCK_QUERY
     key_tile_rows = 16384 // D
     num_key_tiles = N // key_tile_rows
     if D == 256:
-        # Each bulk dS store and its matching dQ load see a contiguous FP8 tile.
-        score_shape = (B * H * query_blocks * num_key_tiles, BLOCK_QUERY, key_tile_rows)
+        # Store only the contiguous FP8 tiles on and below the causal diagonal.
+        tiles_per_head = query_blocks * (query_blocks + 1) // 2
+        score_shape = (heads_per_pass * tiles_per_head, BLOCK_QUERY, key_tile_rows)
     else:
-        score_shape = (B * H * query_blocks, BLOCK_QUERY, N)
+        score_shape = (flat_heads * query_blocks, BLOCK_QUERY, N)
     score_grad = torch.empty(score_shape, dtype=query.dtype, device=query.device)
-    score_scale = torch.empty((B * H * query_blocks, num_key_tiles), dtype=torch.float32, device=query.device)
+    score_scale = torch.empty((heads_per_pass * query_blocks, num_key_tiles), dtype=torch.float32, device=query.device)
     grad_query = torch.empty_like(grad, dtype=torch.bfloat16)
-    grad_key, grad_value = (torch.empty_like(grad, dtype=torch.float32) for _ in range(2))
-
-    launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (query, query_scale, key, key_scale, value, value_scale, query_t, grad, grad_scale, grad_t, lse, delta, score_grad, score_scale, grad_key, grad_value))
-    query_operands = (key_t, score_grad, score_scale, grad_query)
+    kv_dtype = torch.bfloat16 if direct_kv else torch.float32
+    grad_key, grad_value = (torch.empty_like(grad, dtype=kv_dtype) for _ in range(2))
     query_out = grad_query.reshape(B, H, N, D).transpose(1, 2)
+    kv_operands = (query, query_scale, key, key_scale, value, value_scale, query_t, grad, grad_scale, grad_t, lse, delta)
+
+    if heads_per_pass < flat_heads:
+        for start in range(0, flat_heads, heads_per_pass):
+            stop = min(start + heads_per_pass, flat_heads)
+            heads = slice(start, stop)
+            codes, scales = score_grad[:(stop - start) * tiles_per_head], score_scale[:(stop - start) * query_blocks]
+            head_operands = tuple(operand[heads] for operand in kv_operands)
+            launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (*head_operands, codes, scales, grad_key[heads], grad_value[heads]))
+            launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, (key_t[heads], codes, scales, grad_query[heads]), (softmax_scale,))
+        return query_out, grad_key.reshape(B, H, N, D).transpose(1, 2), grad_value.reshape(B, H, N, D).transpose(1, 2)
+
+    launch_delta_matching_kernel("delta_matching_kv_gradients", launch_key_value_gradients, (*kv_operands, score_grad, score_scale, grad_key, grad_value))
+    query_operands = (key_t, score_grad, score_scale, grad_query)
     if D == 256 and H == 6 * num_key_heads:
         folded_shape = (B * num_key_heads, N * D)
         key_out, value_out = (torch.empty(folded_shape, dtype=torch.bfloat16, device=query.device) for _ in range(2))
         launch_query_and_fold(query_operands, (grad_key.flatten(1), grad_value.flatten(1), key_out, value_out), softmax_scale)
         return query_out, key_out.reshape(B, num_key_heads, N, D).transpose(1, 2), value_out.reshape(B, num_key_heads, N, D).transpose(1, 2)
     launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, query_operands, (softmax_scale,))
+    if direct_kv:
+        return query_out, grad_key.reshape(B, H, N, D).transpose(1, 2), grad_value.reshape(B, H, N, D).transpose(1, 2)
     grad_key, grad_value = (tensor.reshape(B, num_key_heads, H // num_key_heads, N, D).sum(dim=2).to(torch.bfloat16).transpose(1, 2) for tensor in (grad_key, grad_value))
     return query_out, grad_key, grad_value
