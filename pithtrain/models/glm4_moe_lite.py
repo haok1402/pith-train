@@ -20,6 +20,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
+    mla_qkv_pack_supported,
     packed_attention_available,
     stage_compile_options,
 )
@@ -46,7 +47,7 @@ from pithtrain.operators.head_exchange import (
     pack_head_exchange_qkv,
 )
 from pithtrain.operators.linear import BF16Linear
-from pithtrain.operators.mla_qkv_pack import pack_local_mla_qkv
+from pithtrain.operators.mla_qkv_pack import pack_local_mla_qkv, pack_peer_mla_qkv
 from pithtrain.operators.ring_attention import mla_ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -353,32 +354,34 @@ class Glm4MoeLiteAttention(nn.Module):
         compressed_kv, k_pe = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)  # fmt: skip
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
-        if (
+        cp_size = distributed.cp_size
+        fused_pack = (
             self.packed_attention
-            and distributed.cp_size == 1
             and cu_seqlens is None
-            and self.q_head_dim == self.v_head_dim == 256
-            and self.qk_rope_head_dim == 64
-            and q.dtype == k_pe.dtype == torch.bfloat16
             and torch.compiler.is_compiling()
-            and all(coeff.dtype == q.dtype and not coeff.requires_grad for coeff in rotary_posemb)
-        ):
-            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, 448)
+            and mla_qkv_pack_supported(q, k_pe, self.v_head_dim, *rotary_posemb)
+        )
+        kv_width = self.qk_nope_head_dim + self.v_head_dim
+        if fused_pack and cp_size == 1:
+            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, kv_width)
             qkv = pack_local_mla_qkv(q, kv, k_pe, *rotary_posemb)
             attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
             return self.o_proj(attn_output.reshape(B, S, self.num_heads * self.v_head_dim))
 
+        key_tail = k_pe
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
-        if distributed.cp_size > 1 and training.cp_mode == "ring":
+        if cp_size > 1 and training.cp_mode == "ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
             attn_output = mla_ring_attention_func(q_nope, q_pe, normed_kv.contiguous(), k_pe.contiguous(), self.kv_b_proj.weight, sm_scale=self.softmax_scale, qk_nope_head_dim=self.qk_nope_head_dim, v_head_dim=self.v_head_dim, cp_group=distributed.cp_group, kv_b_quant=kv_b_quant)  # fmt: skip
         else:
-            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, self.qk_nope_head_dim + self.v_head_dim)  # fmt: skip
+            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, kv_width)
             k_nope, value_states = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             parts = q_nope, q_pe, k_nope, k_pe.expand(-1, -1, self.num_heads, -1), value_states
             if self.packed_attention and cu_seqlens is None and self.q_head_dim == self.v_head_dim:
-                if distributed.cp_size > 1:
-                    send = pack_head_exchange_qkv(parts, distributed.cp_size)
+                if cp_size > 1:
+                    send = pack_head_exchange_qkv(parts, cp_size)
+                    if fused_pack:
+                        send = pack_peer_mla_qkv(q, kv, key_tail, rotary_posemb, send)
                     attn_output = head_exchange_qkvpacked_attention(
                         send, cp_group=distributed.cp_group, softmax_scale=self.softmax_scale
                     )
@@ -388,7 +391,7 @@ class Glm4MoeLiteAttention(nn.Module):
                     )
             else:
                 q, k = torch.cat(parts[:2], dim=-1), torch.cat(parts[2:4], dim=-1)
-                if distributed.cp_size > 1:
+                if cp_size > 1:
                     attn_output = head_exchange_attention(q, k, value_states, cp_group=distributed.cp_group, softmax_scale=self.softmax_scale, cu_seqlens=cu_seqlens)  # fmt: skip
                 elif cu_seqlens is not None:
                     attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip

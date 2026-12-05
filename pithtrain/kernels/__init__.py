@@ -23,7 +23,7 @@ from pithtrain.kernels.gated_delta_rule_cp import chunk_gdr_cp_bwd_post, chunk_g
 from pithtrain.kernels.gated_delta_rule_pinned import chunk_gdr_bwd_pinned, chunk_gdr_fwd_pinned, gated_delta_rule_pinned_supported
 from pithtrain.kernels.group_bias_add import group_bias_add
 from pithtrain.kernels.log_prob import log_prob_bwd, log_prob_fwd
-from pithtrain.kernels.mla_qkv_pack import mla_qkv_pack_fwd
+from pithtrain.kernels.mla_qkv_pack import mla_qkv_pack_fwd, mla_qkv_pack_supported
 from pithtrain.kernels.segment_sum import segment_sum
 from pithtrain.kernels.silu_mul import silu_mul_bwd, silu_mul_fwd
 from pithtrain.kernels.compile_options import stage_compile_options
@@ -94,6 +94,7 @@ __all__.append("memoized_launch")
 
 # MLA rotary embedding and packed QKV
 __all__.append("mla_qkv_pack_fwd")
+__all__.append("mla_qkv_pack_supported")
 
 # BF16 fused experts (CuTe on SM90, TIRx on SM100)
 __all__.append("bf16_expert_combine_bwd")
