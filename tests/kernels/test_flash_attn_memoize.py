@@ -281,7 +281,9 @@ def test_packed_attention_singleton_stride(monkeypatch, operand, compile_op):
     (expected_grad,) = torch.autograd.grad(expected_out, (qkv,), dout)
 
     operand_tensor = qkv if operand == "qkv" else dout
-    odd = operand_tensor.detach().as_strided(operand_tensor.shape, (1, *operand_tensor.stride()[1:]))
+    odd = operand_tensor.detach().as_strided(
+        operand_tensor.shape, (1, *operand_tensor.stride()[1:])
+    )
     assert odd.is_contiguous() and odd.stride(0) == 1 and odd.data_ptr() % 16 == 0
     actual_qkv = odd.requires_grad_() if operand == "qkv" else qkv
     actual_dout = odd if operand == "dout" else dout
