@@ -221,6 +221,11 @@ class TrainingCfg(SlottedDefault):
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
 
+    fp8_attention: bool = False
+    """
+    Use Delta-Matching for causal full attention in Qwen3.5 at CP=1.
+    """
+
     fp8_shard_cache_bytes: int = 0
     """
     Rank-local byte budget for caching FP8 parameter shards in direct FSDP2.
@@ -384,7 +389,12 @@ def setup_model(cfg: TrainingCfg) -> None:
             raise ValueError("mla_cp_backend is only supported by GLM-4.7-Flash")
         if cfg.mla_pipeline_layers is not None:
             raise ValueError("mla_pipeline_layers is only supported by GLM-4.7-Flash")
+    if cfg.fp8_attention and (
+        model_type not in ("qwen3_5_text", "qwen3_5_moe_text") or cp_size != 1
+    ):
+        raise ValueError("FP8 Delta-Matching attention requires Qwen3.5 and CP=1")
     training.fp8 = cfg.fp8
+    training.fp8_attention = cfg.fp8_attention
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 

@@ -49,6 +49,9 @@ KERNELS = PKG / "kernels"
 SM90_ONLY = {
     "bf16_expert_combine_sm90",
     "fp8_cross_entropy_sm90",
+    "delta_matching_bwd_sm90",
+    "delta_matching_fwd_sm90",
+    "delta_matching_sm90",
     "group_indices_sm90",
     "mla_qkv_pack_sm90",
     "packed_attention_sm90",

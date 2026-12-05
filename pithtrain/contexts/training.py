@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PARAM_DTYPE",
     "fp8",
+    "fp8_attention",
     "Linear",
     "GroupedLinear",
     "model",
@@ -40,6 +41,8 @@ This and the two class bindings below are read by models and operators that hold
 object, so they live here rather than being passed down.
 """
 
+
+fp8_attention: bool = False
 
 Linear: type[linear.BF16Linear | linear.FP8Linear]
 
