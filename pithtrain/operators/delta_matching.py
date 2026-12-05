@@ -6,7 +6,7 @@ import torch
 
 from pithtrain.kernels import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd
 
-__all__ = ["delta_matching_attn_func"]
+__all__ = ["delta_matching_attn_func", "delta_matching_attn_with_query_projection_grad"]
 
 
 @torch.library.custom_op("pithtrain::delta_matching_attn_fwd", mutates_args=(), device_types="cuda")
@@ -74,6 +74,57 @@ def backward(ctx, gradients):
 
 
 attention_fwd.register_autograd(backward, setup_context=setup_context)
+
+
+@torch.library.custom_op("pithtrain::delta_matching_query_projection_bwd", mutates_args=(), device_types="cuda")
+def query_projection_bwd(
+    grad_out: torch.Tensor, state: list[torch.Tensor], softmax_scale: float,
+    cos: torch.Tensor, sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    state_tuple = tuple(state)
+    backward_state = delta_matching_bwd_prepare(grad_out, state_tuple)
+    return delta_matching_bwd(
+        grad_out, state_tuple, backward_state, softmax_scale, query_rotary=(cos, sin)
+    )
+
+
+@query_projection_bwd.register_fake
+def fake_query_projection_bwd(grad_out, state, softmax_scale, cos, sin):
+    _, grad_key, grad_value = fake_attention_bwd(grad_out, state, softmax_scale)
+    return grad_out.new_empty(grad_out.shape), grad_key, grad_value
+
+
+class _MLAQueryProjectionAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, query, key, value, projected_query, cos, sin, softmax_scale):
+        output, *state = attention_fwd(query, key, value, softmax_scale)
+        ctx.softmax_scale = softmax_scale
+        ctx.save_for_backward(cos, sin, *state)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        cos, sin, *state = ctx.saved_tensors
+        grad_query, grad_key, grad_value = query_projection_bwd(
+            grad_out, state, ctx.softmax_scale, cos, sin
+        )
+        return None, grad_key, grad_value, grad_query, None, None, None
+
+
+def delta_matching_attn_with_query_projection_grad(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    projected_query: torch.Tensor,
+    rotary_posemb: tuple[torch.Tensor, torch.Tensor],
+    softmax_scale: float,
+) -> torch.Tensor:
+    """
+    Use the ordinary forward and return dQ directly to GLM's pre-RoPE projection.
+    """
+    return _MLAQueryProjectionAttention.apply(
+        query.detach(), key, value, projected_query, *rotary_posemb, softmax_scale
+    )
 
 
 def delta_matching_attn_func(

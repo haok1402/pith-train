@@ -70,16 +70,22 @@ def delta_matching_bwd_prepare(grad_out: torch.Tensor, state: tuple[torch.Tensor
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x" if ARCH_MAJOR != 10 else "Delta-Matching requires SM90")
 
 
-def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...], backward_state: tuple[torch.Tensor, ...], softmax_scale: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...], backward_state: tuple[torch.Tensor, ...], softmax_scale: float, *, query_rotary: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Apply the Delta-Matching backward on SM90. Takes the BF16 BSHD output gradient, the saved
     state from delta_matching_fwd, delta_matching_bwd_prepare's result and the forward softmax
     scale. Returns fresh BF16 BSHD gradients matching the original query, key and value shapes.
     Key and value gradients are summed within each GQA group in FP32 before the BF16 cast.
+    With query_rotary, return dQ in GLM's original interleaved projection layout for B2/S4096/H20.
     """
     match ARCH_MAJOR:
         case 9:
+            if query_rotary is not None:
+                B, N, _, _ = grad_out.shape
+                cos, sin = query_rotary
+                if cos.shape != sin.shape or cos.shape not in ((1, N, 64), (B, N, 64)) or not all(tensor.dtype == grad_out.dtype and tensor.device == grad_out.device and tensor.is_contiguous() for tensor in query_rotary):
+                    raise ValueError("Direct MLA query gradients require matching contiguous BF16 coefficients [1 or B, N, 64]")
             from pithtrain.kernels.delta_matching_bwd_sm90 import delta_matching_bwd_sm90
-            return delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale)
+            return delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, query_rotary)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x" if ARCH_MAJOR != 10 else "Delta-Matching requires SM90")

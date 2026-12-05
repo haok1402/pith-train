@@ -36,7 +36,10 @@ from pithtrain.operators.cp_sequence import (
     exchange_zigzag_heads,
     zigzag_spans,
 )
-from pithtrain.operators.delta_matching import delta_matching_attn_func
+from pithtrain.operators.delta_matching import (
+    delta_matching_attn_func,
+    delta_matching_attn_with_query_projection_grad,
+)
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
@@ -356,6 +359,8 @@ class Glm4MoeLiteAttention(nn.Module):
         hidden_states: torch.Tensor,
         rotary_posemb: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor | None = None,
+        *,
+        fuse_query_backward: bool = False,
     ) -> torch.Tensor:
         B, S, _ = hidden_states.size()
         q_in_proj = self.q_proj if self.q_lora_rank is None else self.q_a_proj
@@ -365,6 +370,7 @@ class Glm4MoeLiteAttention(nn.Module):
         if self.q_lora_rank is not None:
             q = self.q_b_proj(self.q_a_layernorm(q))
         q = q.view(B, S, self.num_heads, self.q_head_dim)
+        projected_query = q
         q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)  # fmt: skip
         compressed_kv, k_pe = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)  # fmt: skip
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
@@ -404,7 +410,28 @@ class Glm4MoeLiteAttention(nn.Module):
                         (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
                     )
                 if self.fp8_attention and delta_matching_supported(q, k, value_states):
-                    attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
+                    use_projection_grad = (
+                        fuse_query_backward
+                        and torch.compiler.is_compiling()
+                        and cp_size == 1
+                        and (B, S, self.num_heads) == (2, 4096, 20)
+                        and (self.qk_nope_head_dim, self.qk_rope_head_dim) == (192, 64)
+                        and rotary_posemb[0].shape == rotary_posemb[1].shape
+                        and all(
+                            coeff.shape in ((1, S, 64), (B, S, 64))
+                            and coeff.dtype == q.dtype
+                            and coeff.device == q.device
+                            and coeff.is_contiguous()
+                            and not coeff.requires_grad
+                            for coeff in rotary_posemb
+                        )
+                    )
+                    if use_projection_grad:
+                        attn_output = delta_matching_attn_with_query_projection_grad(
+                            q, k, value_states, projected_query, rotary_posemb, self.softmax_scale
+                        )
+                    else:
+                        attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
                 else:
                     attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
                 if exchange_heads:
@@ -436,7 +463,9 @@ class Glm4MoeLiteDecoderLayer(nn.Module):
     ):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, rotary_posemb, cu_seqlens)
+        hidden_states = self.self_attn(
+            hidden_states, rotary_posemb, cu_seqlens, fuse_query_backward=True
+        )
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
