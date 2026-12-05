@@ -14,12 +14,12 @@ from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 def prepare(model):
     """
-    Shard up to 16 decoder layers per group and retain activations.
+    Shard up to 16 decoder layers per group and retain weights across both microbatches.
     """
     bf16, fp32 = torch.bfloat16, torch.float32
     mp = MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32, cast_forward_inputs=False)
     for layers in batched(model.layers, 16):
-        fully_shard(list(layers), mp_policy=mp, reshard_after_forward=True)
+        fully_shard(list(layers), mp_policy=mp, reshard_after_forward=False)
     fully_shard(model, mp_policy=mp, reshard_after_forward=False)
 
 
