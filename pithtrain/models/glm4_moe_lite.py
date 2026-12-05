@@ -44,6 +44,7 @@ from pithtrain.operators.head_exchange import (
     pack_head_exchange_qkv,
 )
 from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.mla_qkv_pack import pack_local_mla_qkv
 from pithtrain.operators.ring_attention import mla_ring_attention_func
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
@@ -350,6 +351,21 @@ class Glm4MoeLiteAttention(nn.Module):
         compressed_kv, k_pe = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)  # fmt: skip
         k_pe = k_pe.view(B, S, 1, self.qk_rope_head_dim)
         normed_kv = self.kv_a_layernorm(compressed_kv)
+        if (
+            self.packed_attention
+            and distributed.cp_size == 1
+            and cu_seqlens is None
+            and self.q_head_dim == self.v_head_dim == 256
+            and self.qk_rope_head_dim == 64
+            and q.dtype == k_pe.dtype == torch.bfloat16
+            and torch.compiler.is_compiling()
+            and all(coeff.dtype == q.dtype and not coeff.requires_grad for coeff in rotary_posemb)
+        ):
+            kv = self.kv_b_proj(normed_kv).view(B, S, self.num_heads, 448)
+            qkv = pack_local_mla_qkv(q, kv, k_pe, *rotary_posemb)
+            attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
+            return self.o_proj(attn_output.reshape(B, S, self.num_heads * self.v_head_dim))
+
         q_pe, k_pe = self.apply_rotary_posemb(q_pe, k_pe, rotary_posemb)
         if distributed.cp_size > 1 and training.cp_mode == "ring":
             kv_b_quant = self.kv_b_proj.get_quantized_weight() if training.fp8 else None
