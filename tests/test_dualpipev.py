@@ -229,6 +229,7 @@ def main(model_name: str):
     # The fused classes act as nn.Linear in the single-device reference; fused accumulation is
     # installed on the DualPipeV copy only, as setup_model does.
     training.fp8 = False
+    training.fp8_attention = os.environ.get("FP8_ATTENTION", "0") == "1"
     training.Linear = BF16Linear
     training.GroupedLinear = GroupedLinear
     if os.environ.get("FP8", "0") == "1":

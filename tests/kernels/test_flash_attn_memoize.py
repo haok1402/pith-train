@@ -509,3 +509,38 @@ def test_packed_attention_singleton_stride(monkeypatch, operand, compile_op):
     torch.testing.assert_close(actual_out, expected_out, rtol=0, atol=0)
     for got, want in zip(actual_grad.chunk(3, dim=-1), expected_grad.chunk(3, dim=-1), strict=True):
         assert rel_l2(got, want) <= 5e-5
+
+
+def glm_delta_cases():
+    model = "glm-4.7-flash"
+    dense = [
+        entry
+        for entry in params("flash_attn_memoize")
+        if model in entry.id and entry.values[0]["axes"]["kind"] == "dense"
+    ]
+    head_exchange = [
+        entry
+        for entry in params("ring_attention")
+        if model in entry.id and entry.values[0]["axes"]["Hq"] % entry.values[0]["axes"]["cp"] == 0
+    ]
+    return dense + head_exchange
+
+
+@pytest.mark.parametrize("case", glm_delta_cases())
+def test_glm_delta_matching_training_shape(case):
+    axes = case["axes"]
+    cp = axes.get("cp", 1)
+    seq = axes["seq"] if cp > 1 else axes["Sq"]
+    heads = axes["Hq"] // cp
+    dim = axes["D"]
+    q, k, v, dout = attention_inputs(dim, heads, heads, seq, batch=axes["B"])
+    require_delta_matching(q, k, v)
+    actual = run_attention(q, k, v, dout)
+    for b in range(axes["B"]):
+        expected = flash_attn_memoize_reference(
+            q[b], k[b], v[b], dim**-0.5, causal=True, dout=dout[b]
+        )
+        for name, result, bound in zip(("out", "dq", "dk", "dv"), actual, FP32_BOUNDS, strict=True):
+            assert (error := relative_error(result[b], expected[name])) < bound, (
+                f"{name}: {error:.5f}"
+            )

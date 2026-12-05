@@ -20,6 +20,7 @@ from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4Mo
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    delta_matching_supported,
     fp8_fused_experts_supported,
     fp8_quant_grouped,
     packed_attention_available,
@@ -36,6 +37,7 @@ from pithtrain.operators.cp_sequence import (
     exchange_zigzag_heads,
     zigzag_spans,
 )
+from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import (
     flash_attn_func,
@@ -290,7 +292,9 @@ class Glm4MoeLiteMoE(nn.Module):
 class Glm4MoeLiteAttention(nn.Module):
     def __init__(self, config: Glm4MoeLiteConfig):
         super().__init__()
-        self.cp_backend = getattr(config, "mla_cp_backend", "latent_ring")
+        self.fp8_attention = training.fp8_attention
+        default_backend = "head_exchange" if self.fp8_attention else "latent_ring"
+        self.cp_backend = getattr(config, "mla_cp_backend", default_backend)
         hidden_size = config.hidden_size
         self.num_heads = config.num_attention_heads
         self.qk_rope_head_dim = config.qk_rope_head_dim
@@ -377,7 +381,9 @@ class Glm4MoeLiteAttention(nn.Module):
             if cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
-                if self.q_head_dim == self.v_head_dim and (exchange_heads or self.packed_attention):
+                if self.fp8_attention and delta_matching_supported(q, k, value_states):
+                    attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
+                elif self.q_head_dim == self.v_head_dim and (exchange_heads or self.packed_attention):
                     if not exchange_heads:
                         qkv = torch.cat((q, k, value_states), dim=-1)
                     attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
