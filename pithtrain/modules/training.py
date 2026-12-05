@@ -373,7 +373,8 @@ def setup_model(cfg: TrainingCfg) -> None:
             raise ValueError("head_exchange does not support sliding-window Qwen3 MoE")
         if not hybrid or "full_attention" in layer_types:
             heads = module_config.num_attention_heads
-            kv_heads = heads if model_type == "deepseek_v2" else module_config.num_key_value_heads
+            # MLA expands the shared latent to one key and value per query head before exchange.
+            kv_heads = heads if model_type == "glm4_moe_lite" else module_config.num_key_value_heads
             validate_head_exchange_heads(heads, kv_heads, cp_size)
     if cfg.sequence_length % (2 * cp_size):
         raise ValueError(

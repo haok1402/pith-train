@@ -1,6 +1,6 @@
 #!/bin/bash
 # Test DualPipeV against a single-device reference.
-# Custom layout: bash tests/test_dualpipev.sh examples/pretrain_lm/deepseek-v2-lite/config.json --pp-layout 1 2 3 2
+# Custom layout: bash tests/test_dualpipev.sh examples/pretrain_lm/glm-4.7-flash/config.json --pp-layout 11 12 13 11
 
 set -euo pipefail
 
