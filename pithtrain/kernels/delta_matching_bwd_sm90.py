@@ -679,11 +679,11 @@ class PipelinedKeyValueGradients:
     Overlap score reconstruction with dK/dV using independent TMA stream producers.
     """
 
-    def __init__(self, value_register_values=16):
+    def __init__(self, value_register_values=16, query_t_stages=1, grad_t_stages=2):
         self.head_dim = 256
         self.group_keys, self.tile_keys = 32, 64
         self.query_stages, self.grad_stages = 2, 2
-        self.query_t_stages, self.grad_t_stages = 1, 2
+        self.query_t_stages, self.grad_t_stages = query_t_stages, grad_t_stages
         self.grad_slot = self.query_stages
         self.query_t_slot = self.grad_slot + self.grad_stages
         self.grad_t_slot = self.query_t_slot + self.query_t_stages
@@ -1047,15 +1047,17 @@ class PipelinedKeyValueGradients:
 @cute.jit
 def launch_key_value_gradients(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream):
     if cutlass.const_expr(mQuery.shape[2] == 256):
-        value_register_values = 16
+        sliced_cp4_peer = False
         if cutlass.const_expr(len(mGradValue.shape) == 6):
             peers, batch, _, block, heads, dim = mGradValue.shape
-            if cutlass.const_expr(
+            sliced_cp4_peer = (
                 (peers, batch, block, dim) == (4, 1, 4096, 256)
                 and heads in (2, 3) and mGradValue.stride[3] == 3 * 5 * dim
-            ):
-                value_register_values = 20
-        mainloop = PipelinedKeyValueGradients(value_register_values)
+            )
+        if cutlass.const_expr(sliced_cp4_peer):
+            mainloop = PipelinedKeyValueGradients(value_register_values=20, query_t_stages=2, grad_t_stages=1)
+        else:
+            mainloop = PipelinedKeyValueGradients()
     else:
         mainloop = KeyValueGradients(mQuery.shape[2])
     mainloop(mQuery, mQueryScale, mKey, mKeyScale, mValue, mValueScale, mQueryT, mGrad, mGradScale, mGradT, mLse, mDelta, mScoreGrad, mScoreScale, mGradKey, mGradValue, stream)
