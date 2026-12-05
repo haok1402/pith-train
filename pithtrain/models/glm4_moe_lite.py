@@ -233,7 +233,7 @@ class Glm4MoeLiteTopkRouter(nn.Module):
         logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32), None)  # fmt: skip
         scores = logits.sigmoid()
         if replay_idx is not None:
-            topk_idx = replay_idx
+            topk_idx = replay_idx.to(torch.int64)
         else:
             # The bias only steers the choice; the two best experts of each group rank the groups.
             scores_for_choice = scores + self.e_score_correction_bias.type(torch.float32)
