@@ -300,17 +300,18 @@ def accumulate_value_tile(acc_output, cached_output, mma, mma_thread, s_values, 
 
 @cute.jit
 def accumulate_wide_peer_value_tile(acc_output, cached_output, mma, mma_thread, s_values, weights, ratios,
-                                    operands, rescale, stage, GROUPS: cutlass.Constexpr,
+                                    operands, rescale, stage, GROUP_KEYS: cutlass.Constexpr, GROUPS: cutlass.Constexpr,
                                     VALUE_COLUMNS: cutlass.Constexpr):
     shape = mma_thread.partition_shape_C((BLOCK_QUERY, 2 * VALUE_COLUMNS))
     acc_tile = cute.make_rmem_tensor(shape, Float32)
     current_ratio, last_weights = (cute.make_rmem_tensor(2, Float32) for _ in range(2))
     lane_weights = weights[None, GROUPS - 1]
     quad_mask = (28 << 8) | 31
+    value_tile = s_values[None, None, stage]
     for group in cutlass.range_constexpr(GROUPS):
         if cutlass.const_expr(group > 0):
             rebase_value_accumulator(acc_tile, current_ratio)
-        values = s_values[None, None, stage * GROUPS + group]
+        values = cute.local_tile(value_tile, (2 * VALUE_COLUMNS, GROUP_KEYS), (0, group))
         probabilities = operands[None, None, None, group]
         issue_multiply_tile(mma, mma_thread, acc_tile, probabilities, values, group > 0)
         if cutlass.const_expr(group < GROUPS - 1):
@@ -433,6 +434,7 @@ class CausalAttention:
         self.group_query_heads = group_query_heads
         self.quad_value_scales = quad_value_scales
         self.wide_peer_value = wide_peer_value
+        self.full_value_tile = group_query_heads or wide_peer_value
         self.stages = 1 if group_query_heads else 2
         self.consumer_groups = 3 if group_query_heads else 2
         self.load_group = 0
@@ -447,7 +449,7 @@ class CausalAttention:
     def __call__(self, mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream):
         H, N, D = mQuery.shape
         query_copy, key_copy = make_operand_tma(mQuery, BLOCK_QUERY, D), make_operand_tma(mKey, self.tile_keys, D)
-        value_keys = self.tile_keys if self.group_query_heads else self.group_keys
+        value_keys = self.tile_keys if self.full_value_tile else self.group_keys
         value_copy = make_operand_tma(mValueT, D, value_keys)
         inputs = (mQueryScale, mKeyScale, mValueScale, mOut, mLse)
         query_groups = N // (BLOCK_QUERY * self.query_blocks_per_task)
@@ -468,8 +470,8 @@ class CausalAttention:
         allocator = SmemAllocator()
         s_query = allocate_staged_operand(allocator, BLOCK_QUERY, self.head_dim, self.consumer_groups)
         s_keys = allocate_staged_operand(allocator, self.tile_keys, self.head_dim, self.stages)
-        value_keys = self.tile_keys if self.group_query_heads else self.group_keys
-        value_stages = self.stages if self.group_query_heads else self.stages * self.groups
+        value_keys = self.tile_keys if self.full_value_tile else self.group_keys
+        value_stages = self.stages if self.full_value_tile else self.stages * self.groups
         s_values = allocate_staged_operand(allocator, self.head_dim, value_keys, value_stages)
         s_output_cache = None
         if cutlass.const_expr(self.head_dim == 256):
@@ -575,7 +577,7 @@ class CausalAttention:
                 cute.arch.mbarrier_wait(value_empty + stage, phase ^ 1)
             v_ready = value_ready + stage
             cute.arch.mbarrier_arrive_and_expect_tx(v_ready, self.tile_keys * self.head_dim)
-            if cutlass.const_expr(self.group_query_heads):
+            if cutlass.const_expr(self.full_value_tile):
                 copy_tma_operand(value_copy, s_values[None, None, stage], 0, tile_idx, key_head, v_ready)
             else:
                 for group_idx in cutlass.range_constexpr(self.groups):
@@ -609,7 +611,8 @@ class CausalAttention:
                         probabilities, rescale, stage, SLABS: cutlass.Constexpr):
         if cutlass.const_expr(self.wide_peer_value):
             accumulate_wide_peer_value_tile(acc_output, cached_output, mma, thread, values, weights, ratios,
-                                            probabilities, rescale, stage, self.groups, self.value_columns)
+                                            probabilities, rescale, stage, self.group_keys, self.groups,
+                                            self.value_columns)
         else:
             accumulate_value_tile(acc_output, cached_output, mma, thread, values, weights, ratios, probabilities,
                                   rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS,
