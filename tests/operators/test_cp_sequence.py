@@ -16,6 +16,7 @@ from pithtrain.kernels import gated_delta_rule_cp_supported
 from pithtrain.modules.distributed import DistributedCfg
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
+    exchange_packed_zigzag_heads,
     exchange_zigzag_heads,
     prepend_conv_state,
     zigzag_spans,
@@ -124,6 +125,18 @@ def verify_head_exchange(req: Request) -> None:
     torch.testing.assert_close(restored, zigzag, rtol=0, atol=0)
     restored.backward(zigzag_shard(grad, rank, size))
     torch.testing.assert_close(heads.grad, grad.chunk(size, dim=2)[rank], rtol=0, atol=0)
+
+    split = req.D // 2
+    local = zigzag.detach()
+    part = local[..., :split].requires_grad_(True)
+    shared = local[..., :1, split:].requires_grad_(True)
+    packed = exchange_packed_zigzag_heads((part, shared.expand_as(part)), group)
+    expected = torch.cat((values[..., :split], values[..., :1, split:].expand_as(values[..., :split])), -1)
+    torch.testing.assert_close(packed, expected.chunk(size, dim=2)[rank], rtol=0, atol=0)
+    packed.backward(grad.chunk(size, dim=2)[rank])
+    local_grad = zigzag_shard(grad, rank, size)
+    torch.testing.assert_close(part.grad, local_grad[..., :split], rtol=0, atol=0)
+    torch.testing.assert_close(shared.grad, local_grad[..., split:].sum(dim=2, keepdim=True), rtol=0, atol=0)
 
 
 REQUESTS = [
