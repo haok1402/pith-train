@@ -6,7 +6,7 @@ import torch
 
 from pithtrain.kernels import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd
 
-__all__ = ["delta_matching_attn_func", "delta_matching_attn_with_query_projection_grad"]
+__all__ = ["delta_matching_attn_func", "delta_matching_attn_from_mla_projections", "delta_matching_attn_with_query_projection_grad"]
 
 
 @torch.library.custom_op("pithtrain::delta_matching_attn_fwd", mutates_args=(), device_types="cuda")
@@ -92,6 +92,53 @@ def query_projection_bwd(
 def fake_query_projection_bwd(grad_out, state, softmax_scale, cos, sin):
     _, grad_key, grad_value = fake_attention_bwd(grad_out, state, softmax_scale)
     return grad_out.new_empty(grad_out.shape), grad_key, grad_value
+
+
+@torch.library.custom_op("pithtrain::delta_matching_mla_split_fwd", mutates_args=(), device_types="cuda")
+def mla_split_fwd(
+    query: torch.Tensor, kv: torch.Tensor, query_tail: torch.Tensor, key_tail: torch.Tensor,
+    softmax_scale: float,
+) -> list[torch.Tensor]:
+    key_prefix, value = kv.split((192, 256), dim=-1)
+    return list(delta_matching_fwd(
+        query, key_prefix, value, softmax_scale, mla_tails=(query_tail, key_tail.squeeze(2)),
+    ))
+
+
+@mla_split_fwd.register_fake
+def fake_mla_split_fwd(query, kv, query_tail, key_tail, softmax_scale):
+    return fake_attention_fwd(query, query, query, softmax_scale)
+
+
+class _MLASplitProjectionAttention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, query, kv, query_tail, key_tail, cos, sin, softmax_scale):
+        output, *state = mla_split_fwd(query, kv, query_tail, key_tail, softmax_scale)
+        ctx.softmax_scale = softmax_scale
+        ctx.save_for_backward(cos, sin, *state)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        cos, sin, *state = ctx.saved_tensors
+        grad_query, grad_key, grad_value = query_projection_bwd(
+            grad_out, state, ctx.softmax_scale, cos, sin,
+        )
+        grad_kv = torch.cat((grad_key[..., :192], grad_value), dim=-1)
+        grad_key_tail = grad_key[..., 192:].sum(dim=2, keepdim=True)
+        return grad_query, grad_kv, None, grad_key_tail, None, None, None
+
+
+def delta_matching_attn_from_mla_projections(
+    query: torch.Tensor, kv: torch.Tensor, query_tail: torch.Tensor, key_tail: torch.Tensor,
+    rotary_posemb: tuple[torch.Tensor, torch.Tensor], softmax_scale: float,
+) -> torch.Tensor:
+    """
+    Consume 4K CP1 MLA projections and rotated tails without assembling BF16 Q or K.
+    """
+    return _MLASplitProjectionAttention.apply(
+        query, kv, query_tail.detach(), key_tail, *rotary_posemb, softmax_scale,
+    )
 
 
 class _MLAQueryProjectionAttention(torch.autograd.Function):

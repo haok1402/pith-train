@@ -25,7 +25,7 @@ def delta_matching_supported(query: torch.Tensor, key: torch.Tensor, value: torc
     return D in (128, 256) and B > 0 and N > 0 and N % (32768 // D) == 0 and 0 < B * num_heads <= 65535 and num_key_heads > 0 and num_heads % num_key_heads == 0 and key.shape == value.shape == (B, N, num_key_heads, D)
 
 
-def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float) -> tuple[torch.Tensor, ...]:
+def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, softmax_scale: float, *, mla_tails: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, ...]:
     """
     Causal grouped-query attention on SM90 with BF16 BSHD inputs and a positive softmax scale.
     Returns a fresh BF16 BSHD output followed by the backward state: FP32 logsumexp of shape
@@ -35,15 +35,29 @@ def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tens
     heads, sequence blocks). Blocks cover 16384 / D query rows and 8192 / D key or value rows.
     The query scale includes the softmax scale. Keys are centered per sequence and KV head before
     quantization. Returns newly allocated tensors. See delta_matching_supported for geometry.
+    With mla_tails, accept GLM B2/S4096/H20 raw query, 192-channel key prefix, and
+    independent 64-channel rotated query and shared key tails instead of assembled operands.
     """
     match ARCH_MAJOR:
         case 9:
-            if not delta_matching_supported(query, key, value):
-                raise ValueError("Delta-Matching requires BF16 CUDA BSHD self-attention with divisible GQA heads, D in {128, 256}, and positive sequence length divisible by 32768 / D")
+            if mla_tails is None:
+                if not delta_matching_supported(query, key, value):
+                    raise ValueError("Delta-Matching requires BF16 CUDA BSHD self-attention with divisible GQA heads, D in {128, 256}, and positive sequence length divisible by 32768 / D")
+            else:
+                query_tail, key_tail = mla_tails
+                operands = (query, key, value, query_tail, key_tail)
+                shapes = ((2, 4096, 20, 256), (2, 4096, 20, 192), (2, 4096, 20, 256), (2, 4096, 20, 64), (2, 4096, 64))
+                if not query.is_cuda or not all(
+                    tensor.shape == shape and tensor.dtype == torch.bfloat16 and tensor.device == query.device
+                    and tensor.stride(-1) == 1 and tensor.data_ptr() % 16 == 0
+                    and all(stride % 8 == 0 for stride in tensor.stride()[:-1])
+                    for tensor, shape in zip(operands, shapes, strict=True)
+                ):
+                    raise ValueError("Split MLA Delta-Matching requires aligned BF16 CUDA GLM B2/S4096/H20 projections and tails")
             if not math.isfinite(softmax_scale) or softmax_scale <= 0:
                 raise ValueError("Delta-Matching requires a positive, finite softmax scale")
             from pithtrain.kernels.delta_matching_fwd_sm90 import delta_matching_fwd_sm90
-            return delta_matching_fwd_sm90(query, key, value, softmax_scale)
+            return delta_matching_fwd_sm90(query, key, value, softmax_scale, mla_tails)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x" if ARCH_MAJOR != 10 else "Delta-Matching requires SM90")
 

@@ -19,7 +19,7 @@ from pithtrain.kernels.cute_ptx_sm90 import asm, to_ir
 __all__ = [
     "BLOCK_QUERY", "LOG2_E", "allocate_operand", "allocate_quantized_twins", "allocate_staged_operand", "copy_tma_operand",
     "initialize_attention_barriers", "issue_multiply_tile", "launch_delta_matching_kernel", "make_mma",
-    "make_operand_layout", "make_operand_tma", "multiply_tile", "quantize_centered_kv", "quantize_delta_matching", "quantizer_input", "reduce_mma_row",
+    "make_operand_layout", "make_operand_tma", "multiply_tile", "quantize_centered_kv", "quantize_delta_matching", "quantize_mla_split", "quantizer_input", "reduce_mma_row",
 ]
 
 BLOCK_QUERY = 64
@@ -135,8 +135,25 @@ def reduce_mma_row(fragment, row_idx: cutlass.Constexpr, initial, op: cutlass.Co
     return warp_reduce(reduction, op, threads_in_group=4)
 
 
+@cute.jit
+def load_mla_split_channels(mPrefix, mTail, batch, token, head, group, width: cutlass.Constexpr,
+                            shared_tail: cutlass.Constexpr):
+    values = cute.make_rmem_tensor(width, Float32)
+    if group < 192 // width:
+        source = cute.local_tile(mPrefix[batch, token, head, None], (width,), (group,))
+        values.store(source.load().to(Float32))
+    else:
+        if const_expr(shared_tail):
+            tail = mTail[batch, token, None]
+        else:
+            tail = mTail[batch, token, head, None]
+        source = cute.local_tile(tail, (width,), (group - 192 // width,))
+        values.store(source.load().to(Float32))
+    return values.load()
+
+
 @cute.kernel
-def sum_key_channels(mKey, mPartial, H: cutlass.Constexpr, N: cutlass.Constexpr, WIDTH: cutlass.Constexpr):
+def sum_key_channels(mKey, mPartial, H: cutlass.Constexpr, N: cutlass.Constexpr, WIDTH: cutlass.Constexpr, mTail=None):
     tidx, _, _ = cute.arch.thread_idx()
     bx, by, bz = cute.arch.block_idx()
     batch_idx, head_idx = bz // H, bz % H
@@ -145,8 +162,12 @@ def sum_key_channels(mKey, mPartial, H: cutlass.Constexpr, N: cutlass.Constexpr,
     acc_sum.fill(0.0)
     for row_offset in cutlass.range_constexpr(16):
         token = by * 128 + row_idx + row_offset * 8
-        part = cute.local_tile(mKey[batch_idx, token, head_idx, None], (WIDTH,), (col_group,))
-        acc_sum.store(acc_sum.load() + part.load().to(Float32))
+        if const_expr(mTail is None):
+            part = cute.local_tile(mKey[batch_idx, token, head_idx, None], (WIDTH,), (col_group,))
+            values = part.load().to(Float32)
+        else:
+            values = load_mla_split_channels(mKey, mTail, batch_idx, token, head_idx, col_group, WIDTH, True)
+        acc_sum.store(acc_sum.load() + values)
     allocator = SmemAllocator()
     layout = cute.make_layout((8, 32 * WIDTH), stride=(32 * WIDTH, 1))
     s_partial = allocator.allocate_tensor(Float32, layout, 16)
@@ -168,6 +189,14 @@ def launch_key_sum(mKey, mPartial, stream):
     WIDTH = 4
     sum_key_channels(mKey, mPartial, H, N, WIDTH).launch(
         grid=(D // (32 * WIDTH), N // 128, B * H), block=(256, 1, 1), stream=stream,
+    )
+
+
+@cute.jit
+def launch_mla_key_sum(mPrefix, mTail, mPartial, stream):
+    batch, length, heads, _ = mPrefix.shape
+    sum_key_channels(mPrefix, mPartial, heads, length, 4, mTail).launch(
+        grid=(2, length // 128, batch * heads), block=(256, 1, 1), stream=stream,
     )
 
 
@@ -297,7 +326,7 @@ def store_quant_tile(descriptor, source, row, column, head):
 @cute.jit
 def quantize_tma_twins_block(mInput, mCenter, mScale, code_store, twin_store, tidx, bx, by,
                              BLOCK: cutlass.Constexpr, center_key: cutlass.Constexpr,
-                             input_scale: cutlass.Constexpr, is_gradient: cutlass.Constexpr):
+                             input_scale: cutlass.Constexpr, is_gradient: cutlass.Constexpr, mTail=None):
     heads = cute.size(mInput, mode=[2])
     DIM, ROWS = 256, 16
     COLUMNS = 4 if const_expr(BLOCK == 64) else 2
@@ -314,9 +343,14 @@ def quantize_tma_twins_block(mInput, mCenter, mScale, code_store, twin_store, ti
             center[column] = Float32(0.0) + mCenter[by, 0, col_start + column]
     for row in cutlass.range_constexpr(ROWS):
         token = bx * BLOCK + row_start + row
-        input_row = mInput[by // heads, token, by % heads, None]
-        source = cute.local_tile(input_row, (COLUMNS,), (col_start // COLUMNS,))
-        raw = source.load().to(Float32)
+        if const_expr(mTail is None):
+            input_row = mInput[by // heads, token, by % heads, None]
+            source = cute.local_tile(input_row, (COLUMNS,), (col_start // COLUMNS,))
+            raw = source.load().to(Float32)
+        else:
+            raw = load_mla_split_channels(
+                mInput, mTail, by // heads, token, by % heads, col_start // COLUMNS, COLUMNS, center_key,
+            )
         if const_expr(center_key):
             raw = raw - center.load()
         if const_expr(input_scale != 1.0):
@@ -341,11 +375,12 @@ def quantize_tma_twins_block(mInput, mCenter, mScale, code_store, twin_store, ti
 
 @cute.kernel
 def quantize_tma_twins(mInput, mCenter, mScale, code_store, twin_store, BLOCK: cutlass.Constexpr,
-                        center_key: cutlass.Constexpr, input_scale: cutlass.Constexpr, is_gradient: cutlass.Constexpr):
+                        center_key: cutlass.Constexpr, input_scale: cutlass.Constexpr, is_gradient: cutlass.Constexpr,
+                        mTail=None):
     tidx, _, _ = cute.arch.thread_idx()
     bx, by, _ = cute.arch.block_idx()
     quantize_tma_twins_block(mInput, mCenter, mScale, code_store, twin_store,
-                             tidx, bx, by, BLOCK, center_key, input_scale, is_gradient)
+                             tidx, bx, by, BLOCK, center_key, input_scale, is_gradient, mTail)
 
 
 @cute.kernel
@@ -386,6 +421,16 @@ def launch_quant_block(mInput, mCenter, mCodes, mScale, mTwin, BLOCK: cutlass.Co
         quantize_tma_twins(mInput, mCenter, mScale, code_store, twin_store, BLOCK, center_key, input_scale, is_gradient).launch(grid=(N // BLOCK, B * H, 1), block=(FORWARD_THREADS, 1, 1), stream=stream)
     else:
         quantize_register_twins(mInput, mCenter, mCodes, mScale, mTwin, BLOCK, center_key, input_scale, is_gradient).launch(grid=(N // BLOCK, B * H, 1), block=(FORWARD_THREADS, 1, 1), stream=stream)
+
+
+@cute.jit
+def launch_mla_split_quant(mPrefix, mTail, mCenter, mCodes, mScale, mTwin, BLOCK: cutlass.Constexpr,
+                           input_scale: cutlass.Constexpr, center_key: cutlass.Constexpr, stream):
+    batch, length, heads, _ = mPrefix.shape
+    codes, twin = make_quant_store(mCodes, BLOCK, 256), make_quant_store(mTwin, 256, BLOCK)
+    quantize_tma_twins(
+        mPrefix, mCenter, mScale, codes, twin, BLOCK, center_key, input_scale, False, mTail,
+    ).launch(grid=(length // BLOCK, batch * heads, 1), block=(FORWARD_THREADS, 1, 1), stream=stream)
 
 
 @cute.kernel
@@ -441,6 +486,32 @@ def quantize_centered_kv(key, value, ticket):
         (32, True, 1.0, False),
     )
     return (key_codes, key_scales, key_twin), (value_codes, value_scales, value_twin)
+
+
+def quantize_mla_split(query, key_prefix, value, query_tail, key_tail, softmax_scale, ticket):
+    """
+    Quantize CP1 MLA projection views and rotated tails in the ordinary FP8 layout.
+    """
+    batch, length, heads, channels = query.shape
+    partial = query.new_empty((batch * heads, length // 128, channels), dtype=torch.float32)
+    center = query.new_empty((batch * heads, 1, channels), dtype=torch.float32)
+    query_state = allocate_quantized_twins(query, 64)
+    key_state, value_state = allocate_quantized_twins(query, 32), allocate_quantized_twins(value, 32)
+    launch_delta_matching_kernel(
+        "delta_matching_mla_split_quant", launch_mla_split_quant,
+        (query[..., :192], query_tail, center, *query_state), (64, softmax_scale, False),
+    )
+    launch_delta_matching_kernel("delta_matching_mla_key_sum", launch_mla_key_sum, (key_prefix, key_tail, partial))
+    value_codes, value_scales, value_twin = value_state
+    launch_delta_matching_kernel(
+        "delta_matching_value_and_key_mean", launch_value_and_fold_key,
+        (value, value_scales, value_codes, value_twin, partial, center, ticket),
+    )
+    launch_delta_matching_kernel(
+        "delta_matching_mla_split_quant", launch_mla_split_quant,
+        (key_prefix, key_tail, center, *key_state), (32, 1.0, True),
+    )
+    return query_state, key_state, value_state
 
 
 def quantize_delta_matching(x, block_rows, *, input_scale=1.0, is_gradient=False, key_mean_ticket=None):

@@ -37,6 +37,7 @@ from pithtrain.operators.cp_sequence import (
     zigzag_spans,
 )
 from pithtrain.operators.delta_matching import (
+    delta_matching_attn_from_mla_projections,
     delta_matching_attn_func,
     delta_matching_attn_with_query_projection_grad,
 )
@@ -426,7 +427,11 @@ class Glm4MoeLiteAttention(nn.Module):
                             for coeff in rotary_posemb
                         )
                     )
-                    if use_projection_grad:
+                    if use_projection_grad and all(tensor.is_contiguous() for tensor in (projected_query, kv, q_pe, k_pe)):
+                        attn_output = delta_matching_attn_from_mla_projections(
+                            projected_query, kv, q_pe, k_pe, rotary_posemb, self.softmax_scale,
+                        )
+                    elif use_projection_grad:
                         attn_output = delta_matching_attn_with_query_projection_grad(
                             q, k, value_states, projected_query, rotary_posemb, self.softmax_scale
                         )
