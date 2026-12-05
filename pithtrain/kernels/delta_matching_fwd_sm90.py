@@ -134,7 +134,8 @@ def dense_group_max(rows, row: cutlass.Constexpr, begin: cutlass.Constexpr):
 @cute.jit
 def update_probability_tile(scores, weights, ratios, operands, key_scales, value_scales, row_max, row_sum,
                             rescale, tidx, GROUP_KEYS: cutlass.Constexpr, GROUPS: cutlass.Constexpr,
-                            GROUP_QUERY_HEADS: cutlass.Constexpr, DELAY_SCALE: cutlass.Constexpr):
+                            GROUP_QUERY_HEADS: cutlass.Constexpr, DELAY_SCALE: cutlass.Constexpr,
+                            QUAD_VALUE_SCALES: cutlass.Constexpr):
     rows = reshape_acc_to_mn(scores)
     GROUP_COLUMNS = GROUP_KEYS // 4
     maxima = cute.make_rmem_tensor((2, GROUPS), Float32)
@@ -158,7 +159,7 @@ def update_probability_tile(scores, weights, ratios, operands, key_scales, value
         rescale[row] = cute.math.exp2(row_max[row] - next_max, fastmath=True)
         row_max[row] = next_max
 
-    if cutlass.const_expr(GROUP_QUERY_HEADS):
+    if cutlass.const_expr(QUAD_VALUE_SCALES):
         prepare_value_scales(maxima, value_scales, row_max, weights[None, GROUPS - 1], ratios, tidx, GROUPS)
     for group in cutlass.range_constexpr(GROUPS):
         basis = cute.make_rmem_tensor(2, Float32)
@@ -170,10 +171,10 @@ def update_probability_tile(scores, weights, ratios, operands, key_scales, value
                     value = apply_key_scale(value, key_scales[group])
                     rows[row, index] = value
                 tile_sums[row] += cute.math.exp2(value - row_max[row], fastmath=True)
-            if cutlass.const_expr(GROUP_QUERY_HEADS):
+            if cutlass.const_expr(QUAD_VALUE_SCALES):
                 basis[row] = cute.arch.fmax(maxima[row, group], row_max[row] - 12.0)
         fragment = operands[None, None, None, group]
-        if cutlass.const_expr(GROUP_QUERY_HEADS):
+        if cutlass.const_expr(QUAD_VALUE_SCALES):
             pack_probability_operand(rows, basis, fragment, group, GROUP_KEYS, tidx)
         else:
             encode_probability_group(scores, fragment, row_max, maxima, weights[None, group],
@@ -240,8 +241,9 @@ def output_slab(acc_output, cached_output, slab: cutlass.Constexpr, SLABS: cutla
 @cute.jit
 def accumulate_value_tile(acc_output, cached_output, mma, mma_thread, s_values, weights, ratios, operands,
                           rescale, stage_idx, GROUP_KEYS: cutlass.Constexpr, GROUPS: cutlass.Constexpr,
-                          VALUE_COLUMNS: cutlass.Constexpr, SLABS: cutlass.Constexpr, GROUP_QUERY_HEADS: cutlass.Constexpr):
-    if cutlass.const_expr(GROUP_QUERY_HEADS):
+                          VALUE_COLUMNS: cutlass.Constexpr, SLABS: cutlass.Constexpr, GROUP_QUERY_HEADS: cutlass.Constexpr,
+                          QUAD_VALUE_SCALES: cutlass.Constexpr):
+    if cutlass.const_expr(QUAD_VALUE_SCALES):
         quad_mask = (28 << 8) | 31
         lane_weights = weights[None, GROUPS - 1]
         current_ratio = cute.make_rmem_tensor(2, Float32)
@@ -253,7 +255,7 @@ def accumulate_value_tile(acc_output, cached_output, mma, mma_thread, s_values, 
         acc_tile = cute.make_rmem_tensor(mma_thread.partition_shape_C((BLOCK_QUERY, VALUE_COLUMNS)), Float32)
         for group in cutlass.range_constexpr(GROUPS):
             if cutlass.const_expr(group > 0):
-                if cutlass.const_expr(GROUP_QUERY_HEADS):
+                if cutlass.const_expr(QUAD_VALUE_SCALES):
                     rebase_value_accumulator(acc_tile, current_ratio)
                 else:
                     rebase_value_accumulator(acc_tile, tile_ratios[None, group - 1])
@@ -264,7 +266,7 @@ def accumulate_value_tile(acc_output, cached_output, mma, mma_thread, s_values, 
                 source = s_values[None, None, stage_idx * GROUPS + group]
                 value_tile = cute.local_tile(source, (VALUE_COLUMNS, GROUP_KEYS), (slab, 0))
             probability = operands[None, None, None, group]
-            if cutlass.const_expr(GROUP_QUERY_HEADS):
+            if cutlass.const_expr(QUAD_VALUE_SCALES):
                 issue_multiply_tile(mma, mma_thread, acc_tile, probability, value_tile, group > 0)
                 if cutlass.const_expr(group < GROUPS - 1):
                     # Read the next FP32 ratio while the current PV group executes.
@@ -387,12 +389,13 @@ class CausalAttention:
     """
     Persistent causal work with a PV-first consumer schedule.
     """
-    def __init__(self, head_dim, group_query_heads):
+    def __init__(self, head_dim, group_query_heads, quad_value_scales):
         self.head_dim = head_dim
         self.group_keys, self.tile_keys = 8192 // head_dim, 32768 // head_dim
         self.groups = self.tile_keys // self.group_keys
         self.value_columns = min(head_dim, 128)
         self.group_query_heads = group_query_heads
+        self.quad_value_scales = quad_value_scales
         self.stages = 1 if group_query_heads else 2
         self.consumer_groups = 3 if group_query_heads else 2
         self.load_group = 0
@@ -570,7 +573,8 @@ class CausalAttention:
         if cutlass.const_expr(not DELAY_SCALE):
             scale_causal_scores(scores, coords, key_scales, query_start, tile_idx * self.tile_keys, MASKED, self.group_keys)
         update_probability_tile(scores, weights, ratios, probabilities, key_scales, value_scales, row_max, row_sum,
-                                rescale, tidx, self.group_keys, self.groups, self.group_query_heads, DELAY_SCALE)
+                                rescale, tidx, self.group_keys, self.groups, self.group_query_heads, DELAY_SCALE,
+                                self.quad_value_scales)
 
     @cute.jit
     def compute_loop(self, inputs, output_copy, buffers, s_output_cache, barriers, query_block, head_idx, key_head, last_tile,
@@ -599,7 +603,7 @@ class CausalAttention:
         prob_shape = value_thread.partition_shape_A((BLOCK_QUERY, self.group_keys))
         probabilities = cute.make_rmem_tensor((*prob_shape, self.groups), Float8E4M3FN)
         weights = cute.make_rmem_tensor((2, self.groups), Float32)
-        ratios = cute.make_rmem_tensor(2, Float32) if cutlass.const_expr(self.group_query_heads) else None
+        ratios = cute.make_rmem_tensor(2, Float32) if cutlass.const_expr(self.quad_value_scales) else None
         query_start = query_block * BLOCK_QUERY
         scale = mQueryScale[head_idx, query_start // (2 * self.group_keys)]
         own_barrier, peer_barrier = 1 + consumer_group, 2 - consumer_group
@@ -628,7 +632,8 @@ class CausalAttention:
             if cutlass.const_expr(not self.group_query_heads):
                 cute.arch.barrier(barrier_id=own_barrier, number_of_threads=256)
             accumulate_value_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios, probabilities,
-                                  rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS, self.group_query_heads)
+                                  rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS,
+                                  self.group_query_heads, self.quad_value_scales)
             if tidx == 0:
                 cute.arch.mbarrier_arrive(value_empty + stage)
             next_offset = stream_offset + 1
@@ -649,7 +654,8 @@ class CausalAttention:
         stage, phase = tail_offset % self.stages, (tail_offset // self.stages) % 2
         cute.arch.mbarrier_wait(value_ready + stage, phase)
         accumulate_value_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios, probabilities,
-                              rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS, self.group_query_heads)
+                              rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS,
+                              self.group_query_heads, self.quad_value_scales)
         if tidx == 0:
             cute.arch.mbarrier_arrive(value_empty + stage)
         if cutlass.const_expr(self.group_query_heads):
@@ -668,7 +674,8 @@ def launch_forward_attention(mQuery, mQueryScale, mKey, mKeyScale, mValueT, mVal
     head_dim = mQuery.shape[2]
     heads_per_kv = mQuery.shape[0] // mKey.shape[0]
     group_query_heads = head_dim == 256 and heads_per_kv % 3 == 0
-    CausalAttention(head_dim, group_query_heads)(
+    quad_value_scales = group_query_heads or (head_dim == 256 and heads_per_kv == 1)
+    CausalAttention(head_dim, group_query_heads, quad_value_scales)(
         mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream,
     )
 
