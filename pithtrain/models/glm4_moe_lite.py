@@ -34,7 +34,11 @@ from pithtrain.modules.load_balance import (
 from pithtrain.operators.cp_sequence import exchange_zigzag_heads, zigzag_spans
 from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
-from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
+from pithtrain.operators.flash_attn_v4 import (
+    flash_attn_func,
+    flash_attn_qkvpacked_func,
+    flash_attn_varlen_func,
+)
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_experts
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
 from pithtrain.operators.fp8_swiglu_mlp import fusable as fp8_mlp_fusable
@@ -379,6 +383,8 @@ class Glm4MoeLiteAttention(nn.Module):
                     )
                 if self.fp8_attention and delta_matching_supported(q, k, value_states):
                     attn_output = delta_matching_attn_func(q, k, value_states, self.softmax_scale)
+                elif exchange_heads and self.q_head_dim == self.v_head_dim:
+                    attn_output = flash_attn_qkvpacked_func(qkv, self.softmax_scale)
                 else:
                     attn_output = flash_attn_func(q, k, value_states.contiguous(), softmax_scale=self.softmax_scale, causal=True)  # fmt: skip
                 if exchange_heads:
