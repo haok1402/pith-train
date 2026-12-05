@@ -305,12 +305,14 @@ _exchange_zigzag_head_peers.register_autograd(
 )
 
 
-def exchange_zigzag_head_input(x: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+def exchange_zigzag_head_input(
+    x: torch.Tensor, cp_group: ProcessGroup, *, reorder: bool = True,
+) -> torch.Tensor:
     """
-    Exchange local input heads and expose the receive reorder to the compiler.
+    Exchange local input heads, with optional global-sequence reorder.
     """
     recv = _exchange_zigzag_head_peers(x, cp_group.size(), cp_group.group_name, True)
-    return reorder_zigzag_head_receive(recv)
+    return reorder_zigzag_head_receive(recv) if reorder else recv
 
 
 def exchange_zigzag_heads(

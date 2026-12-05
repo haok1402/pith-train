@@ -13,9 +13,14 @@ from pithtrain.kernels import (
     delta_matching_bwd,
     delta_matching_bwd_prepare,
     delta_matching_fwd,
+    delta_matching_peer_fwd,
     delta_matching_supported,
 )
-from pithtrain.operators.delta_matching import delta_matching_attn_func
+from pithtrain.operators.cp_sequence import reorder_zigzag_head_receive
+from pithtrain.operators.delta_matching import (
+    delta_matching_attn_from_peers,
+    delta_matching_attn_func,
+)
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
@@ -367,6 +372,30 @@ def test_delta_matching_operator_validates_causal_and_scale():
         delta_matching_attn_func(query, key, key, causal=False)
     with pytest.raises(ValueError, match="positive, finite"):
         delta_matching_attn_func(query, key, key, softmax_scale=0.0)
+
+
+@pytest.mark.parametrize(("peers", "batch"), [(3, 2), (4, 1)])
+def test_delta_matching_peer_layout(peers, batch):
+    generator = torch.Generator(device="cuda").manual_seed(304)
+    recv = torch.randn((peers, batch, 2, 128, 2, 768), device="cuda", dtype=torch.bfloat16, generator=generator)
+    query, key, value = reorder_zigzag_head_receive(recv).split(256, dim=-1)
+    require_delta_matching(query, key, value)
+    scale = 0.0625
+    expected_state = delta_matching_fwd(query, key, value, scale)
+    actual_state = delta_matching_peer_fwd(recv, scale)
+    for expected, actual in zip(expected_state, actual_state, strict=True):
+        assert torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
+
+    recv.requires_grad_()
+    operands = reorder_zigzag_head_receive(recv).split(256, dim=-1)
+    expected_out = delta_matching_attn_func(*operands, scale)
+    compiled = torch.compile(delta_matching_attn_from_peers, backend="aot_eager", fullgraph=True)
+    actual_out = compiled(recv, scale)
+    grad_out = torch.randn_like(expected_out)
+    expected_grad, = torch.autograd.grad(expected_out, recv, grad_out)
+    actual_grad, = torch.autograd.grad(actual_out, recv, grad_out)
+    assert torch.equal(expected_out.view(torch.int16), actual_out.view(torch.int16))
+    assert torch.equal(expected_grad.view(torch.int16), actual_grad.view(torch.int16))
 
 
 def test_delta_matching_strided_projections():

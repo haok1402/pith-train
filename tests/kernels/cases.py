@@ -386,7 +386,7 @@ FAMILIES = {
     'causal_conv1d': dict(shapes=['causal_conv1d'], kernels=['causal_conv1d_fwd', 'causal_conv1d_bwd', 'causal_conv1d_empty']),
     'clamped_swiglu': dict(shapes=['moe_experts'], kernels=['clamped_swiglu_fwd', 'clamped_swiglu_bwd']),
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
-    'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch', 'delta_matching_fwd', 'delta_matching_bwd', 'delta_matching_bwd_prepare']),
+    'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch', 'delta_matching_fwd', 'delta_matching_peer_fwd', 'delta_matching_bwd', 'delta_matching_bwd_prepare']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
     'fp8_gemm': dict(shapes=['dense_gemm', 'moe_experts', 'swiglu_dense'], kernels=['fp8_gemm_fwd', 'fp8_gemm_bwd', 'fp8_wgrad', 'fp8_quant_swiglu', 'fp8_quant_delta_gate', 'fp8_quant_delta_grad', 'fp8_gemm_nt', 'fp8_channels_as_rows', 'fp8_grouped_gemm', 'k_grouped_fp8_gemm', 'fp8_grouped_wgrad_empty', 'fp8_quant_grouped', 'fp8_quant_act', 'fp8_quant_grad', 'act_scale_like']),
     'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices']),

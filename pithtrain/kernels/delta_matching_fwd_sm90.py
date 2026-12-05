@@ -17,9 +17,9 @@ from quack.reduce import warp_reduce
 
 from pithtrain.kernels.arch import SM_COUNT
 from pithtrain.kernels.cute_ptx_sm90 import asm, to_ir
-from pithtrain.kernels.delta_matching_sm90 import BLOCK_QUERY, LOG2_E, allocate_staged_operand, copy_tma_operand, issue_multiply_tile, launch_delta_matching_kernel, make_mma, make_operand_tma, multiply_tile, quantize_centered_kv, quantize_delta_matching, quantize_mla_split
+from pithtrain.kernels.delta_matching_sm90 import BLOCK_QUERY, LOG2_E, allocate_staged_operand, copy_tma_operand, issue_multiply_tile, launch_delta_matching_kernel, make_mma, make_operand_tma, multiply_tile, quantize_centered_kv, quantize_delta_matching, quantize_mla_split, quantize_peer_qkv
 
-__all__ = ["delta_matching_fwd_sm90"]
+__all__ = ["delta_matching_fwd_sm90", "delta_matching_peer_fwd_sm90"]
 
 
 @cute.jit
@@ -684,24 +684,38 @@ def delta_matching_fwd_sm90(query, key, value, softmax_scale, mla_tails=None):
     """
     Quantize inputs and compute causal FP8 attention and its backward state on SM90.
     """
-    B, N, H, D = query.shape
+    dim = query.shape[-1]
+    ticket = torch.empty(1, dtype=torch.int32, device=query.device)
     if mla_tails is not None:
-        ticket = torch.empty(1, dtype=torch.int32, device=query.device)
         query_state, key_state, value_state = quantize_mla_split(query, key, value, *mla_tails, softmax_scale, ticket)
-        query_codes, query_scales, query_t = query_state
-        key_codes, key_scales, key_t = key_state
-        value_codes, value_scales, value_t = value_state
     else:
-        group_keys = 8192 // D
-        query_codes, query_scales, query_t = quantize_delta_matching(query, group_keys * 2, input_scale=softmax_scale)
-        ticket = torch.empty(1, dtype=torch.int32, device=query.device)
-        if D == 256:
-            (key_codes, key_scales, key_t), (value_codes, value_scales, value_t) = quantize_centered_kv(key, value, ticket)
+        group_keys = 8192 // dim
+        query_state = quantize_delta_matching(query, group_keys * 2, input_scale=softmax_scale)
+        if dim == 256:
+            key_state, value_state = quantize_centered_kv(key, value, ticket)
         else:
-            key_codes, key_scales, key_t = quantize_delta_matching(key, group_keys, key_mean_ticket=ticket)
-            value_codes, value_scales, value_t = quantize_delta_matching(value, group_keys)
-    out = torch.empty((B, N, H, D), dtype=query.dtype, device=query.device)
-    lse = torch.empty((B * H, N), dtype=torch.float32, device=query.device)
+            key_state = quantize_delta_matching(key, group_keys, key_mean_ticket=ticket)
+            value_state = quantize_delta_matching(value, group_keys)
+    return attention_from_quantized(query_state, key_state, value_state, ticket, query.shape, query)
+
+
+def delta_matching_peer_fwd_sm90(recv, softmax_scale):
+    """
+    Quantize peer-order MLA operands and launch ordinary causal attention.
+    """
+    peers, batch, _, local_block, heads, _ = recv.shape
+    ticket = recv.new_empty(1, dtype=torch.int32)
+    query, key, value = quantize_peer_qkv(recv, softmax_scale, ticket)
+    return attention_from_quantized(query, key, value, ticket, (batch, 2 * peers * local_block, heads, 256), recv)
+
+
+def attention_from_quantized(query, key, value, ticket, shape, like):
+    batch, length, heads, _ = shape
+    query_codes, query_scales, query_t = query
+    key_codes, key_scales, key_t = key
+    value_codes, value_scales, value_t = value
+    out = like.new_empty(shape)
+    lse = like.new_empty((batch * heads, length), dtype=torch.float32)
     launch_delta_matching_kernel("delta_matching_forward", launch_forward_attention,
                                  (query_codes, query_scales, key_codes, key_scales, value_t, value_scales, out, lse, ticket))
     return (out, lse, query_codes, query_scales, query_t, key_codes, key_scales, key_t, value_codes, value_scales)

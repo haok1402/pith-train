@@ -38,6 +38,7 @@ from pithtrain.operators.cp_sequence import (
 )
 from pithtrain.operators.delta_matching import (
     delta_matching_attn_from_mla_projections,
+    delta_matching_attn_from_peers,
     delta_matching_attn_func,
     delta_matching_attn_with_query_projection_grad,
 )
@@ -401,16 +402,27 @@ class Glm4MoeLiteAttention(nn.Module):
             elif cu_seqlens is not None:
                 attn_output = flash_attn_varlen_func(q.squeeze(0), k.squeeze(0), value_states.squeeze(0).contiguous(), cu_seqlens, S, softmax_scale=self.softmax_scale, causal=True).unsqueeze(0)  # fmt: skip
             else:
+                use_peer_layout = (
+                    exchange_heads and self.fp8_attention and torch.compiler.is_compiling()
+                    and (cp_size, B, S, self.num_heads, self.q_head_dim, self.v_head_dim)
+                    == (4, 1, 8192, 20, 256, 256)
+                    and delta_matching_supported(q, k, value_states)
+                )
                 if exchange_heads:
                     qkv = torch.cat((q, k, value_states), dim=-1)
                     if self.fp8_attention:
-                        qkv = exchange_zigzag_head_input(qkv, distributed.cp_group)
+                        qkv = exchange_zigzag_head_input(
+                            qkv, distributed.cp_group, reorder=not use_peer_layout,
+                        )
                     else:
                         qkv = exchange_zigzag_heads(qkv, distributed.cp_group, to_heads=True)
-                    q, k, value_states = qkv.split(
-                        (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
-                    )
-                if self.fp8_attention and delta_matching_supported(q, k, value_states):
+                    if not use_peer_layout:
+                        q, k, value_states = qkv.split(
+                            (self.q_head_dim, self.q_head_dim, self.v_head_dim), dim=-1
+                        )
+                if use_peer_layout:
+                    attn_output = delta_matching_attn_from_peers(qkv, self.softmax_scale)
+                elif self.fp8_attention and delta_matching_supported(q, k, value_states):
                     use_projection_grad = (
                         fuse_query_backward
                         and torch.compiler.is_compiling()

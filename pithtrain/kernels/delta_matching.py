@@ -8,7 +8,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["delta_matching_supported", "delta_matching_fwd", "delta_matching_bwd_prepare", "delta_matching_bwd"]
+__all__ = ["delta_matching_supported", "delta_matching_fwd", "delta_matching_peer_fwd", "delta_matching_bwd_prepare", "delta_matching_bwd"]
 
 
 def delta_matching_supported(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> bool:
@@ -62,6 +62,25 @@ def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tens
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x" if ARCH_MAJOR != 10 else "Delta-Matching requires SM90")
 
 
+def delta_matching_peer_fwd(recv: torch.Tensor, softmax_scale: float) -> tuple[torch.Tensor, ...]:
+    """
+    SM90 causal attention from a contiguous BF16 [peer, batch, 2, block, heads, 768]
+    zigzag receive payload. The local block is a positive multiple of 128 and each
+    slot stores Q, K, V in that order. Returns the output and the usual FP8 state.
+    """
+    if ARCH_MAJOR != 9:
+        raise NotImplementedError("Peer-order Delta-Matching requires SM90")
+    if recv.ndim != 6 or not recv.is_cuda or recv.dtype != torch.bfloat16 or not recv.is_contiguous():
+        raise ValueError("Peer-order Delta-Matching requires a contiguous BF16 CUDA receive payload")
+    peers, batch, halves, block, heads, width = recv.shape
+    if peers < 2 or batch < 1 or heads < 1 or batch * heads > 65535 or halves != 2 or block < 128 or block % 128 or width != 768 or recv.data_ptr() % 16:
+        raise ValueError("Peer-order Delta-Matching requires aligned zigzag QKV and blocks divisible by 128")
+    if not math.isfinite(softmax_scale) or softmax_scale <= 0:
+        raise ValueError("Delta-Matching requires a positive, finite softmax scale")
+    from pithtrain.kernels.delta_matching_fwd_sm90 import delta_matching_peer_fwd_sm90
+    return delta_matching_peer_fwd_sm90(recv, softmax_scale)
+
+
 def delta_matching_bwd_prepare(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
     """
     Quantize a BF16 BSHD output gradient and form the matched FP32 correction from the backward
@@ -84,13 +103,15 @@ def delta_matching_bwd_prepare(grad_out: torch.Tensor, state: tuple[torch.Tensor
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x" if ARCH_MAJOR != 10 else "Delta-Matching requires SM90")
 
 
-def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...], backward_state: tuple[torch.Tensor, ...], softmax_scale: float, *, query_rotary: tuple[torch.Tensor, torch.Tensor] | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...], backward_state: tuple[torch.Tensor, ...], softmax_scale: float, *, query_rotary: tuple[torch.Tensor, torch.Tensor] | None = None, cp_peers: int | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | torch.Tensor:
     """
     Apply the Delta-Matching backward on SM90. Takes the BF16 BSHD output gradient, the saved
     state from delta_matching_fwd, delta_matching_bwd_prepare's result and the forward softmax
     scale. Returns fresh BF16 BSHD gradients matching the original query, key and value shapes.
     Key and value gradients are summed within each GQA group in FP32 before the BF16 cast.
     With query_rotary, return dQ in GLM's original interleaved projection layout for B2/S4096/H20.
+    With cp_peers, return a single peer-order dQKV payload. This requires aligned
+    64-token CP tiles, equal Q/K/V head counts, D256, and one gradient head pass.
     """
     match ARCH_MAJOR:
         case 9:
@@ -100,6 +121,6 @@ def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...], 
                 if cos.shape != sin.shape or cos.shape not in ((1, N, 64), (B, N, 64)) or not all(tensor.dtype == grad_out.dtype and tensor.device == grad_out.device and tensor.is_contiguous() for tensor in query_rotary):
                     raise ValueError("Direct MLA query gradients require matching contiguous BF16 coefficients [1 or B, N, 64]")
             from pithtrain.kernels.delta_matching_bwd_sm90 import delta_matching_bwd_sm90
-            return delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, query_rotary)
+            return delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, query_rotary, cp_peers)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x" if ARCH_MAJOR != 10 else "Delta-Matching requires SM90")

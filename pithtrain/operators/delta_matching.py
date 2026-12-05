@@ -4,9 +4,14 @@ Causal Delta-Matching FP8 attention as a torch.compile-compatible training opera
 
 import torch
 
-from pithtrain.kernels import delta_matching_bwd, delta_matching_bwd_prepare, delta_matching_fwd
+from pithtrain.kernels import (
+    delta_matching_bwd,
+    delta_matching_bwd_prepare,
+    delta_matching_fwd,
+    delta_matching_peer_fwd,
+)
 
-__all__ = ["delta_matching_attn_func", "delta_matching_attn_from_mla_projections", "delta_matching_attn_with_query_projection_grad"]
+__all__ = ["delta_matching_attn_func", "delta_matching_attn_from_mla_projections", "delta_matching_attn_with_query_projection_grad", "delta_matching_attn_from_peers"]
 
 
 @torch.library.custom_op("pithtrain::delta_matching_attn_fwd", mutates_args=(), device_types="cuda")
@@ -74,6 +79,54 @@ def backward(ctx, gradients):
 
 
 attention_fwd.register_autograd(backward, setup_context=setup_context)
+
+
+@torch.library.custom_op("pithtrain::delta_matching_peer_attn_bwd", mutates_args=(), device_types="cuda")
+def peer_attention_bwd(
+    grad_out: torch.Tensor, state: list[torch.Tensor], softmax_scale: float, peers: int,
+) -> torch.Tensor:
+    state_tuple = tuple(state)
+    backward_state = delta_matching_bwd_prepare(grad_out, state_tuple)
+    return delta_matching_bwd(grad_out, state_tuple, backward_state, softmax_scale, cp_peers=peers)
+
+
+@peer_attention_bwd.register_fake
+def fake_peer_attention_bwd(grad_out, state, softmax_scale, peers):
+    batch, length, heads, dim = grad_out.shape
+    return grad_out.new_empty((peers, batch, 2, length // (2 * peers), heads, 3 * dim))
+
+
+@torch.library.custom_op("pithtrain::delta_matching_peer_attn_fwd", mutates_args=(), device_types="cuda")
+def peer_attention_fwd(recv: torch.Tensor, softmax_scale: float) -> list[torch.Tensor]:
+    return list(delta_matching_peer_fwd(recv, softmax_scale))
+
+
+@peer_attention_fwd.register_fake
+def fake_peer_attention_fwd(recv, softmax_scale):
+    peers, batch, _, block, heads, _ = recv.shape
+    query = recv.new_empty((batch, 2 * peers * block, heads, 256))
+    return fake_attention_fwd(query, query, query, softmax_scale)
+
+
+def setup_peer_context(ctx, inputs, output):
+    recv, ctx.softmax_scale = inputs
+    ctx.peers = recv.shape[0]
+    ctx.mark_non_differentiable(*output[1:])
+    ctx.save_for_backward(*output[1:])
+
+
+def peer_backward(ctx, gradients):
+    return peer_attention_bwd(gradients[0], list(ctx.saved_tensors), ctx.softmax_scale, ctx.peers), None
+
+
+peer_attention_fwd.register_autograd(peer_backward, setup_context=setup_peer_context)
+
+
+def delta_matching_attn_from_peers(recv: torch.Tensor, softmax_scale: float) -> torch.Tensor:
+    """
+    Apply causal attention to a zigzag peer-first receive payload and return dQKV in peer order.
+    """
+    return peer_attention_fwd(recv, softmax_scale)[0]
 
 
 @torch.library.custom_op("pithtrain::delta_matching_query_projection_bwd", mutates_args=(), device_types="cuda")

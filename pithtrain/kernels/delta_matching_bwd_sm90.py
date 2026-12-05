@@ -16,7 +16,7 @@ from quack.layout_utils import reshape_acc_to_mn
 from quack.reduce import warp_reduce
 
 from pithtrain.kernels.cute_ptx_sm90 import asm, to_ir
-from pithtrain.kernels.delta_matching_sm90 import BLOCK_QUERY, LOG2_E, allocate_operand, allocate_quantized_twins, allocate_staged_operand, copy_tma_operand, initialize_attention_barriers, issue_multiply_tile, launch_delta_matching_kernel, make_mma, make_operand_layout, make_operand_tma, multiply_tile, quantize_delta_matching, quantizer_input
+from pithtrain.kernels.delta_matching_sm90 import BLOCK_QUERY, LOG2_E, allocate_operand, allocate_quantized_twins, allocate_staged_operand, copy_tma_operand, initialize_attention_barriers, issue_multiply_tile, launch_delta_matching_kernel, make_mma, make_operand_layout, make_operand_tma, mla_peer_tile, multiply_tile, quantize_delta_matching, quantizer_input
 
 __all__ = ["delta_matching_bwd_prepare_sm90", "delta_matching_bwd_sm90"]
 
@@ -306,16 +306,33 @@ def update_key_value_gradients(mma, mma_thread, inputs, operands, accumulators, 
 
 
 @cute.jit
+def peer_gradient_view(mGrad, head_idx, tile_idx, tile_rows: cutlass.Constexpr):
+    peers, _, _, block, heads, _ = mGrad.shape
+    peer, half, local_tile = mla_peer_tile(tile_idx, peers, block // tile_rows)
+    return mGrad[peer, head_idx // heads, half, None, head_idx % heads, None], local_tile
+
+
+@cute.jit
 def write_key_value_gradients(mGradKey, mGradValue, mKeyScale, accumulators, mma_thread, key_block_idx, query_head_idx, key_head_idx, channel_block, GROUP_KEYS: cutlass.Constexpr, TILE_KEYS: cutlass.Constexpr, CHANNEL_STRIDE: cutlass.Constexpr = 1):
     grad_key, grad_value, _ = accumulators
-    N, D = cute.size(mGradKey, mode=[1]), cute.size(mGradKey, mode=[2])
-    key_matrix = cute.make_tensor(mGradKey[query_head_idx, None, None].iterator, cute.make_layout((D, N), stride=(1, D)))  # (channel, key)
-    value_matrix = cute.make_tensor(mGradValue[query_head_idx, None, None].iterator, cute.make_layout((D, N), stride=(1, D)))  # (channel, key)
+    if cutlass.const_expr(len(mGradKey.shape) == 6):
+        _, _, _, local_rows, heads, dim = mGradKey.shape
+        key_view, local_tile = peer_gradient_view(mGradKey, query_head_idx, key_block_idx, TILE_KEYS)
+        value_view, _ = peer_gradient_view(mGradValue, query_head_idx, key_block_idx, TILE_KEYS)
+        layout = cute.make_layout((dim, local_rows), stride=(1, 3 * heads * dim))
+        key_matrix = cute.make_tensor(key_view.iterator, layout)
+        value_matrix = cute.make_tensor(value_view.iterator, layout)
+    else:
+        N, D = cute.size(mGradKey, mode=[1]), cute.size(mGradKey, mode=[2])
+        layout = cute.make_layout((D, N), stride=(1, D))
+        key_matrix = cute.make_tensor(mGradKey[query_head_idx, None, None].iterator, layout)
+        value_matrix = cute.make_tensor(mGradValue[query_head_idx, None, None].iterator, layout)
+        local_tile = key_block_idx
     coords = mma_thread.partition_C(cute.make_identity_tensor((64, TILE_KEYS)))  # (MMA, MMA_M, MMA_N)
     for slice_idx in cutlass.range_constexpr(cute.size(grad_key, mode=[3])):
         channel_tile_idx = channel_block + slice_idx * CHANNEL_STRIDE
-        key_tile = cute.local_tile(key_matrix, (64, TILE_KEYS), (channel_tile_idx, key_block_idx))  # (channel, key)
-        value_tile = cute.local_tile(value_matrix, (64, TILE_KEYS), (channel_tile_idx, key_block_idx))  # (channel, key)
+        key_tile = cute.local_tile(key_matrix, (64, TILE_KEYS), (channel_tile_idx, local_tile))  # (channel, key)
+        value_tile = cute.local_tile(value_matrix, (64, TILE_KEYS), (channel_tile_idx, local_tile))  # (channel, key)
         key_out, value_out = mma_thread.partition_C(key_tile), mma_thread.partition_C(value_tile)  # (MMA, MMA_M, MMA_N)
         keys, values = grad_key[None, None, None, slice_idx], grad_value[None, None, None, slice_idx]
         for elem_idx in cutlass.range_constexpr(cute.size(keys)):
@@ -1132,7 +1149,10 @@ class PipelinedQueryGradients:
 
     @cute.jit
     def __call__(self, mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_scale: cutlass.Constexpr, stream, mCos=None, mSin=None):
-        if cutlass.const_expr(mCos is None):
+        if cutlass.const_expr(len(mGradQuery.shape) == 6):
+            peers, batch, _, block, heads, D = mGradQuery.shape
+            H, N = batch * heads, 2 * peers * block
+        elif cutlass.const_expr(mCos is None):
             H, N, D = mGradQuery.shape
         else:
             N, H, D = mGradQuery.shape
@@ -1170,7 +1190,11 @@ class PipelinedQueryGradients:
             s_query = cute.make_tensor(lane_acc.iterator, cute.composition(lane_acc.layout, cute.make_layout(fragment_shape)))
             s_query.fill(0.0)
             self.compute_loop(mScoreScale, buffers, barriers, s_query, (mma, mma_thread), coords, tidx)
-            if cutlass.const_expr(mCos is None):
+            if cutlass.const_expr(len(mGradQuery.shape) == 6):
+                peer, local_tile = peer_gradient_view(mGradQuery, query_head_idx, query_block_idx, BLOCK_QUERY)
+                output = cute.local_tile(peer, tile_shape, (local_tile, 0))
+                mma_thread.partition_C(output).store((s_query.load() * (softmax_scale * PROBABILITY_SCALE)).to(BFloat16))
+            elif cutlass.const_expr(mCos is None):
                 output = cute.local_tile(mGradQuery[query_head_idx, None, None], tile_shape, (query_block_idx, 0))
                 mma_thread.partition_C(output).store((s_query.load() * (softmax_scale * PROBABILITY_SCALE)).to(BFloat16))
             else:
@@ -1237,10 +1261,11 @@ class PipelinedQueryGradients:
 
 @cute.jit
 def launch_query_gradients(mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_scale: cutlass.Constexpr, stream):
-    if cutlass.const_expr(mGradQuery.shape[2] == 256):
+    head_dim = mGradQuery.shape[-1]
+    if cutlass.const_expr(head_dim == 256):
         mainloop = PipelinedQueryGradients()
     else:
-        mainloop = QueryGradients(mGradQuery.shape[2])
+        mainloop = QueryGradients(head_dim)
     mainloop(mKeyT, mScoreGrad, mScoreScale, mGradQuery, softmax_scale, stream)
 
 
@@ -1401,7 +1426,7 @@ def launch_query_and_fold(query_operands, fold_operands, softmax_scale):
     caller_stream.wait_stream(fold_stream)
 
 
-def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, query_rotary=None):
+def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, query_rotary=None, cp_peers=None):
     """
     Compute the three BF16 gradients with E4M3 operands and deterministic GQA reduction.
     """
@@ -1412,6 +1437,11 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, quer
     direct_kv = D == 256 and H == num_key_heads
     # The dK/dV kernel schedules four-head sections. Split on that boundary.
     heads_per_pass = 4 * ((flat_heads + 7) // 8) if direct_kv and N >= 4096 and flat_heads >= 16 else flat_heads
+    if cp_peers is not None and (
+        cp_peers < 2 or N % (2 * cp_peers * BLOCK_QUERY) or not direct_kv
+        or heads_per_pass != flat_heads or query_rotary is not None
+    ):
+        raise ValueError("Peer-order gradients require directly written Q/K/V and aligned CP tiles")
     if query_rotary is not None and (B, N, H, D, num_key_heads, heads_per_pass) != (2, 4096, 20, 256, 20, 20):
         raise ValueError("Direct MLA query gradients require the GLM B2/S4096/H20 geometry")
     query_blocks = N // BLOCK_QUERY
@@ -1425,13 +1455,17 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, quer
         score_shape = (flat_heads * query_blocks, BLOCK_QUERY, N)
     score_grad = torch.empty(score_shape, dtype=query.dtype, device=query.device)
     score_scale = torch.empty((heads_per_pass * query_blocks, num_key_tiles), dtype=torch.float32, device=query.device)
-    if query_rotary is None:
-        grad_query = torch.empty_like(grad, dtype=torch.bfloat16)
-        query_out = grad_query.reshape(B, H, N, D).transpose(1, 2)
+    if cp_peers is not None:
+        packed_grad = grad_out.new_empty((cp_peers, B, 2, N // (2 * cp_peers), H, 3 * D))
+        grad_query, grad_key, grad_value = packed_grad.split(D, dim=-1)
     else:
-        query_out = grad_out.new_empty((B, N, H, D))
-    kv_dtype = torch.bfloat16 if direct_kv else torch.float32
-    grad_key, grad_value = (torch.empty_like(grad, dtype=kv_dtype) for _ in range(2))
+        if query_rotary is None:
+            grad_query = torch.empty_like(grad, dtype=torch.bfloat16)
+            query_out = grad_query.reshape(B, H, N, D).transpose(1, 2)
+        else:
+            query_out = grad_out.new_empty((B, N, H, D))
+        kv_dtype = torch.bfloat16 if direct_kv else torch.float32
+        grad_key, grad_value = (torch.empty_like(grad, dtype=kv_dtype) for _ in range(2))
     kv_operands = (query, query_scale, key, key_scale, value, value_scale, query_t, grad, grad_scale, grad_t, lse, delta)
 
     if heads_per_pass < flat_heads:
@@ -1457,6 +1491,8 @@ def delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, quer
         launch_query_and_fold(query_operands, (grad_key.flatten(1), grad_value.flatten(1), key_out, value_out), softmax_scale)
         return query_out, key_out.reshape(B, num_key_heads, N, D).transpose(1, 2), value_out.reshape(B, num_key_heads, N, D).transpose(1, 2)
     launch_delta_matching_kernel("delta_matching_query_gradients", launch_query_gradients, query_operands, (softmax_scale,))
+    if cp_peers is not None:
+        return packed_grad
     if direct_kv:
         return query_out, grad_key.reshape(B, H, N, D).transpose(1, 2), grad_value.reshape(B, H, N, D).transpose(1, 2)
     grad_key, grad_value = (tensor.reshape(B, num_key_heads, H // num_key_heads, N, D).sum(dim=2).to(torch.bfloat16).transpose(1, 2) for tensor in (grad_key, grad_value))
