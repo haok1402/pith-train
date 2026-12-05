@@ -49,3 +49,28 @@ per token from Megatron's `num_floating_point_operations`.
 | qwen3.5-35b-a3b | 1 | `pp1-dp1-cp8-ep8` | 1 | 8,974 | 23.7% | 99.5 |
 | qwen3.5-35b-a3b | 2 | `pp2-dp2-cp4-ep4` | 1 | 10,224 | 27.0% | 100.2 |
 | qwen3.5-35b-a3b | 4 | `pp2-dp4-cp4-ep8` | 1 | 10,019 | 26.4% | 86.5 |
+
+## Qwen3.5 dense FP8 on one H200 node
+
+The FP8 recipes use eight H200s at sequence length 4096 and global batch 64. Run the
+FP8 arms with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`. The recipes in this
+directory use synthetic tokens by default.
+
+The historical run used released BF16 weights, WikiText-103 and stack commit `afa89c8`.
+Step windows were 7–12 for 0.8B through 9B and 3–10 for 27B. These measurements
+describe the original stack. The recipes here use upstream's direct FSDP2 setup and
+cross-entropy. [Historical run details](https://github.com/haok1402/pith-train/blob/6439d78/notes/qwen35-family-fp8-latest.md)
+
+| Model | FP8 microbatch | Decoder group | FP8 shard cache | BF16 / tuned FP8 tok/s/GPU | Tuned speedup | Tuned peak allocated / reserved GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen3.5-0.8B | 8 | 8 | 0 MiB | 73,247 / 84,932 | 1.138× | 72.52 / 73.58 |
+| Qwen3.5-2B | 8 | 12 | 256 MiB | 40,668 / 51,570 | 1.269× | 91.52 / 94.45 |
+| Qwen3.5-4B | 4 | 16 | 0 MiB | 17,627 / 23,102 | 1.317× | 91.79 / 96.00 |
+| Qwen3.5-9B | 4 | 4 | 0 MiB | 10,427 / 14,437 | 1.404× | 112.00 / 116.42 |
+| Qwen3.5-27B | 8 | 2 | 1024 MiB | 2,872 / 4,124 | 1.436× | 113.31 / 131.90 |
+
+The 27B FP8 recipe checkpoints the first 60 token mixers and replays the MLP gate and up
+projections. The other FP8 recipes retain activations. Historical matched and tuned results
+for 4B and 9B are recorded with their original FSDP groups.
+[4B recipe](https://github.com/haok1402/pith-train/commit/084d476)
+· [9B recipe](https://github.com/haok1402/pith-train/commit/534d12e)
