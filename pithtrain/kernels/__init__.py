@@ -12,6 +12,7 @@ from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
 from pithtrain.kernels.packed_attention import packed_attention_available, packed_attention_bwd, packed_attention_fwd, packed_attention_supported
 from pithtrain.kernels.fp8_clamped_swiglu_quant import fp8_clamped_swiglu_bwd, fp8_clamped_swiglu_kmajor, fp8_clamped_swiglu_rowwise
+from pithtrain.kernels.fp8_cross_entropy import fp8_cross_entropy_fwd_bwd, fp8_cross_entropy_supported
 from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_gemm_fwd, fp8_gemm_bwd, fp8_fused_experts_supported, fp8_gemm_nt, fp8_grouped_wgrad_empty, fp8_grouped_gemm, k_grouped_fp8_gemm, fp8_group_indices, fp8_quant_grouped
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_grad
@@ -78,6 +79,8 @@ __all__.append("causal_conv1d_fwd")
 __all__.append("causal_conv1d_empty")
 __all__.append("clamped_swiglu_bwd")
 __all__.append("clamped_swiglu_fwd")
+__all__.append("fp8_cross_entropy_fwd_bwd")
+__all__.append("fp8_cross_entropy_supported")
 __all__.append("group_bias_add")
 __all__.append("segment_sum")
 __all__.append("silu_mul_bwd")
