@@ -902,9 +902,10 @@ class PipelinedKeyValueGradients:
             stage_score_output(s_output, positions, packed_grad)
             if tidx == 0:
                 if cutlass.const_expr(PEER_OUTPUT):
-                    score_tile_idx = causal_score_tile_idx(query_head_idx, query_block_idx, key_block_idx, NUM_QUERIES)
-                store_pipelined_score_tile(score_store, s_output, score_tile_idx)
-                if cutlass.const_expr(not PEER_OUTPUT):
+                    peer_tile_idx = causal_score_tile_idx(query_head_idx, query_block_idx, key_block_idx, NUM_QUERIES)
+                    store_pipelined_score_tile(score_store, s_output, peer_tile_idx)
+                else:
+                    store_pipelined_score_tile(score_store, s_output, score_tile_idx)
                     # Consecutive triangular rows differ by the next row's index.
                     score_tile_idx += query_block_idx + 1
             max_weight = cute.arch.fmax(max_weight, key_weight)
