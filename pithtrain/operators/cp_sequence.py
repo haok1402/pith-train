@@ -35,6 +35,8 @@ __all__ = [
     "exchange_packed_zigzag_heads",
     "pack_zigzag_head_send",
     "exchange_zigzag_head_send",
+    "exchange_zigzag_head_payload",
+    "reorder_zigzag_head_receive",
     "prepend_conv_state",
 ]
 
@@ -232,23 +234,35 @@ def _sequence_to_head_send(x: torch.Tensor, cp_size: int) -> torch.Tensor:
     return x.reshape(batch, 2, seq // 2, cp_size, heads // cp_size, width).permute(3, 0, 1, 2, 4, 5)
 
 
-def _exchange_to_heads(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
-    cp_size, batch, _, block, heads, width = send.shape
-    recv = _head_all_to_all(send, cp_group.group_name)
+def reorder_zigzag_head_receive(recv: torch.Tensor) -> torch.Tensor:
+    """
+    Put a peer-first head-sharded receive payload in global sequence order.
+    """
+    cp_size, batch, _, block, heads, width = recv.shape
     # Front blocks arrive in ascending rank order, back blocks in descending rank order.
     front = recv[:, :, 0].transpose(0, 1)
     back = recv[:, :, 1].flip(0).transpose(0, 1)
     return torch.cat((front, back), dim=1).reshape(batch, 2 * cp_size * block, heads, width)
 
 
+def _exchange_to_heads(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+    return reorder_zigzag_head_receive(exchange_zigzag_head_payload(send, cp_group))
+
+
 def exchange_packed_zigzag_heads(
-    parts: tuple[torch.Tensor, ...], cp_group: ProcessGroup
+    parts: tuple[torch.Tensor, ...], cp_group: ProcessGroup, *, reorder: bool = True
 ) -> torch.Tensor:
     """
     Pack the supplied BSHD parts into all-to-all send order and return contiguous, full-sequence
-    packed heads. All parts share the local zigzag sequence and head axes.
+    packed heads. With reorder=False, return the peer-first receive payload instead. All parts
+    share the local zigzag sequence and head axes.
     """
-    return _exchange_to_heads(pack_zigzag_head_send(parts, cp_group.size()), cp_group)
+    send = pack_zigzag_head_send(parts, cp_group.size())
+    return (
+        _exchange_to_heads(send, cp_group)
+        if reorder
+        else exchange_zigzag_head_payload(send, cp_group)
+    )
 
 
 def pack_zigzag_head_send(parts: tuple[torch.Tensor, ...], cp_size: int) -> torch.Tensor:
@@ -259,6 +273,13 @@ def pack_zigzag_head_send(parts: tuple[torch.Tensor, ...], cp_size: int) -> torc
 def exchange_zigzag_head_send(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
     """Exchange packed zigzag sequence blocks for full sequences of local heads."""
     return _exchange_to_heads(send.contiguous(), cp_group)
+
+
+def exchange_zigzag_head_payload(send: torch.Tensor, cp_group: ProcessGroup) -> torch.Tensor:
+    """
+    Exchange a peer-first payload and keep the same layout for its adjoint.
+    """
+    return _head_all_to_all(send.contiguous(), cp_group.group_name)
 
 
 def exchange_zigzag_heads(
