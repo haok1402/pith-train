@@ -1123,17 +1123,25 @@ def store_mla_query_gradient(mGradQuery, mCos, mSin, s_query, s_rotary, mma_thre
         else:
             s_rotary[row_idx, column_idx - 192] = gradient[elem_idx]
     cute.arch.barrier(barrier_id=1, number_of_threads=math_threads)
-    for iteration in cutlass.range_constexpr(BLOCK_QUERY * 32 // math_threads):
-        pair_idx = tidx + iteration * math_threads
-        row_idx, column_idx = pair_idx // 32, pair_idx % 32
+    pairs_per_lane = 4
+    groups_per_row = 32 // pairs_per_lane
+    for iteration in cutlass.range_constexpr(BLOCK_QUERY * groups_per_row // math_threads):
+        group_idx = tidx + iteration * math_threads
+        row_idx, group = group_idx // groups_per_row, group_idx % groups_per_row
         token = query_start + row_idx
-        first, second = Float32(s_rotary[row_idx, column_idx]), Float32(s_rotary[row_idx, 32 + column_idx])
-        cos_first, cos_second = Float32(mCos[token, column_idx]), Float32(mCos[token, 32 + column_idx])
-        sin_first, sin_second = Float32(mSin[token, column_idx]), Float32(mSin[token, 32 + column_idx])
-        even = combine_mla_query_gradient(first, cos_first, second, sin_second)
-        odd = combine_mla_query_gradient(second, cos_second, -first, sin_first)
-        mGradQuery[token, query_head_idx, 192 + 2 * column_idx] = (even + 0.0).to(BFloat16)
-        mGradQuery[token, query_head_idx, 193 + 2 * column_idx] = (odd + 0.0).to(BFloat16)
+        first = cute.local_tile(s_rotary[row_idx, None], (pairs_per_lane,), (group,)).load().to(Float32)
+        second = cute.local_tile(s_rotary[row_idx, None], (pairs_per_lane,), (groups_per_row + group,)).load().to(Float32)
+        cos_first = cute.local_tile(mCos[token, None], (pairs_per_lane,), (group,)).load().to(Float32)
+        cos_second = cute.local_tile(mCos[token, None], (pairs_per_lane,), (groups_per_row + group,)).load().to(Float32)
+        sin_first = cute.local_tile(mSin[token, None], (pairs_per_lane,), (group,)).load().to(Float32)
+        sin_second = cute.local_tile(mSin[token, None], (pairs_per_lane,), (groups_per_row + group,)).load().to(Float32)
+        adjacent = cute.make_rmem_tensor(2 * pairs_per_lane, Float32)
+        for pair in cutlass.range_constexpr(pairs_per_lane):
+            even = combine_mla_query_gradient(first[pair], cos_first[pair], second[pair], sin_second[pair])
+            odd = combine_mla_query_gradient(second[pair], cos_second[pair], -first[pair], sin_first[pair])
+            adjacent[2 * pair], adjacent[2 * pair + 1] = even + 0.0, odd + 0.0
+        destination = cute.local_tile(mGradQuery[token, query_head_idx, None], (2 * pairs_per_lane,), (24 + group,))
+        destination.store(adjacent.load().to(BFloat16))
 
 
 class PipelinedQueryGradients:

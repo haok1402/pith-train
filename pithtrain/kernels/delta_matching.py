@@ -120,6 +120,7 @@ def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...], 
                 cos, sin = query_rotary
                 if cos.shape != sin.shape or cos.shape not in ((1, N, 64), (B, N, 64)) or not all(tensor.dtype == grad_out.dtype and tensor.device == grad_out.device and tensor.is_contiguous() for tensor in query_rotary):
                     raise ValueError("Direct MLA query gradients require matching contiguous BF16 coefficients [1 or B, N, 64]")
+                query_rotary = tuple(tensor if tensor.data_ptr() % 16 == 0 else tensor.clone() for tensor in query_rotary)
             from pithtrain.kernels.delta_matching_bwd_sm90 import delta_matching_bwd_sm90
             return delta_matching_bwd_sm90(grad_out, state, backward_state, softmax_scale, query_rotary, cp_peers)
         case _:
