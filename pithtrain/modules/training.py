@@ -221,6 +221,11 @@ class TrainingCfg(SlottedDefault):
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
 
+    fp8_shard_cache_bytes: int = 0
+    """
+    Rank-local byte budget for caching FP8 parameter shards in direct FSDP2.
+    """
+
     mla_cp_backend: Literal["latent_ring", "head_exchange"] | None = None
     """
     GLM-4.7-Flash context-parallel attention. The default is the latent ring.
@@ -411,6 +416,7 @@ def setup_model(cfg: TrainingCfg) -> None:
                 model,
                 (FP8Linear,),
                 precompute=not from_hf,
+                retain_shard_bytes=cfg.fp8_shard_cache_bytes,
             )
         install_wgrad_accumulation(model, lazy=True)
         training.model = model
