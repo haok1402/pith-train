@@ -299,6 +299,40 @@ def accumulate_value_tile(acc_output, cached_output, mma, mma_thread, s_values, 
 
 
 @cute.jit
+def accumulate_wide_peer_value_tile(acc_output, cached_output, mma, mma_thread, s_values, weights, ratios,
+                                    operands, rescale, stage, GROUPS: cutlass.Constexpr,
+                                    VALUE_COLUMNS: cutlass.Constexpr):
+    shape = mma_thread.partition_shape_C((BLOCK_QUERY, 2 * VALUE_COLUMNS))
+    acc_tile = cute.make_rmem_tensor(shape, Float32)
+    current_ratio, last_weights = (cute.make_rmem_tensor(2, Float32) for _ in range(2))
+    lane_weights = weights[None, GROUPS - 1]
+    quad_mask = (28 << 8) | 31
+    for group in cutlass.range_constexpr(GROUPS):
+        if cutlass.const_expr(group > 0):
+            rebase_value_accumulator(acc_tile, current_ratio)
+        values = s_values[None, None, stage * GROUPS + group]
+        probabilities = operands[None, None, None, group]
+        issue_multiply_tile(mma, mma_thread, acc_tile, probabilities, values, group > 0)
+        if cutlass.const_expr(group < GROUPS - 1):
+            for row in cutlass.range_constexpr(2):
+                current_ratio[row] = cute.arch.shuffle_sync(ratios[row], offset=group + 1, mask_and_clamp=quad_mask)
+        else:
+            for row in cutlass.range_constexpr(2):
+                last_weights[row] = cute.arch.shuffle_sync(lane_weights[row], offset=GROUPS - 1, mask_and_clamp=quad_mask)
+        warpgroup.wait_group(0)
+    partial = reshape_acc_to_mn(acc_tile)
+    for slab in cutlass.range_constexpr(2):
+        output = reshape_acc_to_mn(output_slab(acc_output, cached_output, slab, 2))
+        slab_columns = cute.size(output, mode=[1])
+        for row in cutlass.range_constexpr(2):
+            slab_partial = cute.local_tile(partial[row, None], (slab_columns,), (slab,))
+            if cutlass.const_expr(slab == 0):
+                promote_output_row(output[row, None], slab_partial, rescale[row], last_weights[row], row != 1)
+            else:
+                promote_cached_output_row(output[row, None], slab_partial, rescale[row], last_weights[row], True)
+
+
+@cute.jit
 def store_attention(mOut, mLse, acc_output, cached_output, row_sum, row_max, mma_thread, query_block_idx,
                     head_idx, tidx, VALUE_COLUMNS: cutlass.Constexpr, SLABS: cutlass.Constexpr):
     H = cute.size(mOut, mode=[2])
@@ -391,13 +425,14 @@ class CausalAttention:
     """
     Persistent causal work with a PV-first consumer schedule.
     """
-    def __init__(self, head_dim, group_query_heads, quad_value_scales):
+    def __init__(self, head_dim, group_query_heads, quad_value_scales, wide_peer_value=False):
         self.head_dim = head_dim
         self.group_keys, self.tile_keys = 8192 // head_dim, 32768 // head_dim
         self.groups = self.tile_keys // self.group_keys
         self.value_columns = min(head_dim, 128)
         self.group_query_heads = group_query_heads
         self.quad_value_scales = quad_value_scales
+        self.wide_peer_value = wide_peer_value
         self.stages = 1 if group_query_heads else 2
         self.consumer_groups = 3 if group_query_heads else 2
         self.load_group = 0
@@ -570,15 +605,32 @@ class CausalAttention:
                                 self.quad_value_scales)
 
     @cute.jit
+    def accumulate_tile(self, acc_output, cached_output, mma, thread, values, weights, ratios,
+                        probabilities, rescale, stage, SLABS: cutlass.Constexpr):
+        if cutlass.const_expr(self.wide_peer_value):
+            accumulate_wide_peer_value_tile(acc_output, cached_output, mma, thread, values, weights, ratios,
+                                            probabilities, rescale, stage, self.groups, self.value_columns)
+        else:
+            accumulate_value_tile(acc_output, cached_output, mma, thread, values, weights, ratios, probabilities,
+                                  rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS,
+                                  self.group_query_heads, self.quad_value_scales)
+
+    @cute.jit
     def compute_loop(self, inputs, output_copy, buffers, s_output_cache, barriers, query_block, head_idx, key_head, last_tile,
                      consumer_group, tidx, tile_base):
         mQueryScale, mKeyScale, mValueScale, mOut, mLse = inputs
         s_queries, s_keys, s_values = buffers
         query_ready, key_ready, key_empty, value_ready, value_empty, query_empty = barriers
         query = s_queries[None, None, consumer_group]
-        mma_score, mma_value = make_mma(self.tile_keys), make_mma(self.value_columns, use_register_operand=True)
+        mma_score = make_mma(self.tile_keys)
+        mma_output = make_mma(self.value_columns, use_register_operand=True)
+        if cutlass.const_expr(self.wide_peer_value):
+            mma_value = make_mma(self.head_dim, use_register_operand=True)
+        else:
+            mma_value = mma_output
         score_thread, value_thread = mma_score.get_slice(tidx), mma_value.get_slice(tidx)
-        out_shape = value_thread.partition_shape_C((BLOCK_QUERY, self.value_columns))
+        output_thread = mma_output.get_slice(tidx)
+        out_shape = output_thread.partition_shape_C((BLOCK_QUERY, self.value_columns))
         SLABS = self.head_dim // self.value_columns
         REGISTER_SLABS = SLABS - 1 if SLABS == 2 else SLABS
         acc_output = cute.make_rmem_tensor((*out_shape, REGISTER_SLABS), Float32)
@@ -624,9 +676,8 @@ class CausalAttention:
             cute.arch.mbarrier_wait(value_ready + stage, phase)
             if cutlass.const_expr(not self.group_query_heads):
                 cute.arch.barrier(barrier_id=own_barrier, number_of_threads=256)
-            accumulate_value_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios, probabilities,
-                                  rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS,
-                                  self.group_query_heads, self.quad_value_scales)
+            self.accumulate_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios,
+                                 probabilities, rescale, stage, SLABS)
             if tidx == 0:
                 cute.arch.mbarrier_arrive(value_empty + stage)
             next_offset = stream_offset + 1
@@ -646,19 +697,18 @@ class CausalAttention:
         tail_offset = tile_base + last_tile
         stage, phase = tail_offset % self.stages, (tail_offset // self.stages) % 2
         cute.arch.mbarrier_wait(value_ready + stage, phase)
-        accumulate_value_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios, probabilities,
-                              rescale, stage, self.group_keys, self.groups, self.value_columns, SLABS,
-                              self.group_query_heads, self.quad_value_scales)
+        self.accumulate_tile(acc_output, cached_output, mma_value, value_thread, s_values, weights, ratios,
+                             probabilities, rescale, stage, SLABS)
         if tidx == 0:
             cute.arch.mbarrier_arrive(value_empty + stage)
         if cutlass.const_expr(self.group_query_heads):
             cache_base = s_output_cache[None, None, consumer_group].iterator
             num_heads = cute.size(mOut, mode=[2])
             store_attention_tma(output_copy, mLse, cache_base, acc_output, cached_output, row_sum, row_max,
-                                value_thread, query_block, head_idx, num_heads, tidx, sync_id,
+                                output_thread, query_block, head_idx, num_heads, tidx, sync_id,
                                 self.value_columns, SLABS)
         else:
-            store_attention(mOut, mLse, acc_output, cached_output, row_sum, row_max, value_thread,
+            store_attention(mOut, mLse, acc_output, cached_output, row_sum, row_max, output_thread,
                             query_block, head_idx, tidx, self.value_columns, SLABS)
 
 
@@ -669,6 +719,13 @@ def launch_forward_attention(mQuery, mQueryScale, mKey, mKeyScale, mValueT, mVal
     group_query_heads = head_dim == 256 and heads_per_kv % 3 == 0
     quad_value_scales = group_query_heads or (head_dim == 256 and heads_per_kv == 1)
     CausalAttention(head_dim, group_query_heads, quad_value_scales)(
+        mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream,
+    )
+
+
+@cute.jit
+def launch_wide_peer_attention(mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream):
+    CausalAttention(mQuery.shape[2], False, True, wide_peer_value=True)(
         mQuery, mQueryScale, mKey, mKeyScale, mValueT, mValueScale, mOut, mLse, mTicket, stream,
     )
 
@@ -699,16 +756,21 @@ def delta_matching_peer_fwd_sm90(recv, softmax_scale):
     peers, batch, _, local_block, heads, _ = recv.shape
     ticket = recv.new_empty(1, dtype=torch.int32)
     query, key, value = quantize_peer_qkv(recv, softmax_scale, ticket)
-    return attention_from_quantized(query, key, value, ticket, (batch, 2 * peers * local_block, heads, 256), recv)
+    wide_peer_value = (peers, batch, local_block, heads) == (4, 1, 4096, 5)
+    return attention_from_quantized(query, key, value, ticket, (batch, 2 * peers * local_block, heads, 256), recv,
+                                    wide_peer_value=wide_peer_value)
 
 
-def attention_from_quantized(query, key, value, ticket, shape, like):
+def attention_from_quantized(query, key, value, ticket, shape, like, *, wide_peer_value=False):
     batch, length, heads, _ = shape
     query_codes, query_scales, query_t = query
     key_codes, key_scales, key_t = key
     value_codes, value_scales, value_t = value
     out = like.new_empty(shape)
     lse = like.new_empty((batch * heads, length), dtype=torch.float32)
-    launch_delta_matching_kernel("delta_matching_forward", launch_forward_attention,
-                                 (query_codes, query_scales, key_codes, key_scales, value_t, value_scales, out, lse, ticket))
+    tensors = (query_codes, query_scales, key_codes, key_scales, value_t, value_scales, out, lse, ticket)
+    if wide_peer_value:
+        launch_delta_matching_kernel("delta_matching_wide_peer_forward", launch_wide_peer_attention, tensors)
+    else:
+        launch_delta_matching_kernel("delta_matching_forward", launch_forward_attention, tensors)
     return (out, lse, query_codes, query_scales, query_t, key_codes, key_scales, key_t, value_codes, value_scales)
