@@ -30,6 +30,7 @@ from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
+from pithtrain.pipeline.dualpipev import layer_partition
 
 __all__ = [
     "Prepare",
@@ -219,6 +220,17 @@ class TrainingCfg(SlottedDefault):
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
 
+    mla_cp_backend: Literal["latent_ring", "head_exchange"] | None = None
+    """
+    GLM-4.7-Flash context-parallel attention. The default is the latent ring.
+    """
+
+    mla_pipeline_layers: tuple[int, ...] | None = None
+    """
+    GLM trunk layer counts in execution order, one per DualPipeV chunk.
+    Chunks in a PP rank's pair must differ by at most one layer.
+    """
+
     init_std: float = 0.02
 
     nsys_start: Optional[int] = None
@@ -340,6 +352,32 @@ def setup_model(cfg: TrainingCfg) -> None:
         )
     module_config.max_position_embeddings = cfg.sequence_length
 
+    if model_type == "glm4_moe_lite":
+        backend = cfg.mla_cp_backend or "latent_ring"
+        if backend not in ("latent_ring", "head_exchange"):
+            raise ValueError(f"Unknown GLM MLA context parallel backend: {backend!r}")
+        if backend == "head_exchange" and module_config.num_attention_heads % cp_size:
+            raise ValueError("GLM head exchange requires CP to divide the attention heads")
+        module_config.mla_cp_backend = backend
+        if cfg.mla_pipeline_layers is not None:
+            sizes = cfg.mla_pipeline_layers
+            stage_count = 2 * distributed.pp_size
+            if any(not isinstance(size, int) or size <= 0 for size in sizes):
+                raise ValueError("mla_pipeline_layers must contain positive integer layer counts")
+            try:
+                layer_partition(module_config.num_hidden_layers, stage_count, 0, sizes)
+            except AssertionError as exc:
+                raise ValueError(
+                    f"mla_pipeline_layers={sizes} must partition {module_config.num_hidden_layers} "
+                    f"trunk layers across {stage_count} chunks with at most one layer difference "
+                    "within each DualPipeV pair"
+                ) from exc
+            module_config.mla_pipeline_layers = sizes
+    else:
+        if cfg.mla_cp_backend is not None:
+            raise ValueError("mla_cp_backend is only supported by GLM-4.7-Flash")
+        if cfg.mla_pipeline_layers is not None:
+            raise ValueError("mla_pipeline_layers is only supported by GLM-4.7-Flash")
     training.fp8 = cfg.fp8
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
