@@ -74,10 +74,8 @@ One learning-rate scheduler per optimizer, in the same order.
 
 current_microbatch: int | None = None
 """
-Index into the micro-batch list of the step in flight, or None outside a step, for code that cannot
-tell the micro-batch from the layer alone: DualPipeV interleaves a rank's two chunks across
-micro-batches. It is set before each forward only, which suffices because the backward replays the
-saved graph without re-entering module code.
+Index of the current forward micro-batch, or None outside a step. Router replay uses it to
+distinguish consecutive micro-batches in both the direct and DualPipeV paths.
 """
 
 defer_dispatch: bool = False

@@ -6,18 +6,24 @@ from pathlib import Path
 
 import torch
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.utils.checkpoint import checkpoint
 
 from pithtrain.contexts import distributed
 from pithtrain.modules.training import make_constant_scheduler, make_muon_optimizer
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 
-def prepare(model, *, layers_per_group=1, reshard_after_forward=True):
+def prepare(model, *, layers_per_group=1, reshard_after_forward=True, recompute_attention=False):
     """Shard routed experts over expert DP and all other weights over the full world."""
     dense_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     expert_mesh = distributed.expt_mesh["dp"]
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
     for layer in model.layers:
+        if recompute_attention:
+            attention = layer.linear_attn if layer.is_linear else layer.self_attn
+            attention.forward = partial(
+                checkpoint, attention.forward, use_reentrant=False, preserve_rng_state=False
+            )
         fully_shard(
             layer.mlp.experts,
             mesh=expert_mesh,
@@ -35,8 +41,6 @@ def prepare(model, *, layers_per_group=1, reshard_after_forward=True):
 
 def make_recipe(model, *, ep, microbatch, fp8, prepare_model=prepare):
     """Build a 4K, CP1 benchmark recipe on the current allocation."""
-    import os
-
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
     cfg.distributed.pipeline_parallel_size = 1
@@ -51,7 +55,7 @@ def make_recipe(model, *, ep, microbatch, fp8, prepare_model=prepare):
     training.lr = 3e-4
     training.max_steps = 12
     training.micro_batch_size = microbatch
-    training.global_batch_size = 64 * int(os.environ["WORLD_SIZE"])
+    training.global_batch_size = 256
     training.sequence_length = 4096
     training.moe_load_balance_type = "global-batch"
     training.moe_load_balance_coef = 1e-3

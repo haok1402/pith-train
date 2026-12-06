@@ -124,21 +124,28 @@ def direct_all_to_all(
 
 class AllToAll(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, output_splits, input_splits, group):
+    def forward(ctx, x, output_splits, input_splits, group, payload):
         ctx.output_splits, ctx.input_splits, ctx.group = output_splits, input_splits, group
-        output, work = all_to_all_async(x, output_splits, input_splits, group)
+        wire = x if payload is None else payload
+        output, work = all_to_all_async(wire, output_splits, input_splits, group)
         work.wait()
-        return output
+        if payload is None:
+            return output, None
+        ctx.mark_non_differentiable(output)
+        ctx.set_materialize_grads(False)
+        return x.new_empty(()).expand(output.shape[0], *x.shape[1:]), output
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx, grad, _grad_payload):
         output, work = all_to_all_async(
             grad.contiguous(), ctx.input_splits, ctx.output_splits, ctx.group
         )
         work.wait()
-        return output, None, None, None
+        return output, None, None, None, None
 
 
-def all_to_all_autograd(x, output_splits, input_splits, group):
-    """Exchange rows and reverse the exchange on the output gradient."""
-    return AllToAll.apply(x, output_splits, input_splits, group)
+def all_to_all_autograd(x, output_splits, input_splits, group, *, payload=None):
+    """Exchange rows and reverse the exchange on the gradient. An optional packed payload
+    replaces the forward data while the first result still carries the gradient of x.
+    """
+    return AllToAll.apply(x, output_splits, input_splits, group, payload)

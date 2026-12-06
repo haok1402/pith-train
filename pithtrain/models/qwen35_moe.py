@@ -730,13 +730,19 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """Run the same staged compute with autograd through the expert exchanges."""
         tokens, residual, routing = self.forward_stage1(hidden_states, rotary_posemb)
         group = distributed.ep_group
+        packed = None
         if (dispatch := routing.dispatch_splits) is not None:
-            tokens = all_to_all_autograd(tokens, dispatch.output_splits, dispatch.input_splits, group)
+            tokens, packed = all_to_all_autograd(
+                tokens, dispatch.output_splits, dispatch.input_splits, group,
+                payload=routing.dispatch_payload,
+            )
         outputs = self.forward_stage3(
-            tokens, routing.expert_idxs, routing.expand_idx, routing.expert_counts
+            tokens, routing.expert_idxs, routing.expand_idx, routing.expert_counts, packed=packed
         )
         if (combine := routing.combine_splits) is not None:
-            outputs = all_to_all_autograd(outputs, combine.input_splits, combine.output_splits, group)
+            outputs, _ = all_to_all_autograd(
+                outputs, combine.input_splits, combine.output_splits, group
+            )
         return self.forward_stage5(outputs, routing.moe_local_idxs, routing.topk_weight, residual)
 
 
