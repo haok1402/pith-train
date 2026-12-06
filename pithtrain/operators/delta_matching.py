@@ -10,9 +10,7 @@ __all__ = ["delta_matching_attn_func"]
 
 
 @torch.library.custom_op("pithtrain::delta_matching_forward", mutates_args=(), device_types="cuda")
-def attention_forward(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-) -> list[torch.Tensor]:
+def attention_forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> list[torch.Tensor]:
     return list(delta_matching_fwd(q, k, v))
 
 
@@ -36,7 +34,11 @@ def attention_backward(
 
 @attention_backward.register_fake
 def fake_attention_backward(dout, state):
-    return dout.new_empty(dout.shape), dout.new_empty(state[3].shape), dout.new_empty(state[5].shape)
+    return (
+        dout.new_empty(dout.shape),
+        dout.new_empty(state[3].shape),
+        dout.new_empty(state[5].shape),
+    )
 
 
 def setup_context(ctx, inputs, output):

@@ -14,9 +14,7 @@ from tests.kernels.common import randn
 @pytest.mark.parametrize("case", params("delta_matching"))
 def test_delta_matching(case):
     axes = case["axes"]
-    batch, sequence, heads, kv_heads, dim = (
-        axes[name] for name in ("B", "Sq", "Hq", "Hkv", "D")
-    )
+    batch, sequence, heads, kv_heads, dim = (axes[name] for name in ("B", "Sq", "Hq", "Hkv", "D"))
     if not delta_matching_supported(dim, sequence):
         pytest.skip("requires the SM100 Delta-Matching kernel")
 
