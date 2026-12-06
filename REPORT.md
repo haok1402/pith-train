@@ -124,7 +124,24 @@ Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 #### Zigzag ring
 
-Pending.
+**1.196× speedup** · Max loss gap 0.0025
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 31,616 | 37,825 |
+| MFU | 30.2% | 36.1% |
+| TFLOP/s/GPU | 299.1 | 357.8 |
+| Peak GiB, allocated / reserved | 66.51 / 75.58 | 63.35 / 75.80 |
+| GPUs | 1×8 | 1×8 |
+| CP degree | 2 | 2 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP2 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 4,096.
+- **FP8+DM recipe** — CP2 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 8,192.
+
+Slurm job `1690604` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Pending.
 
 #### Head exchange
 
