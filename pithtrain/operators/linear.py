@@ -17,7 +17,7 @@ from pithtrain.kernels import (
     fp8_gemm_bwd,
     fp8_gemm_fwd,
     fp8_gemm_nt,
-    fp8_pack_dense_activation_scale,
+    fp8_packed_scale_like,
     fp8_quant_act,
     fp8_quant_delta_gate,
     fp8_quant_delta_grad,
@@ -37,7 +37,11 @@ __all__ = [
 ]
 
 
-@torch.library.custom_op("pithtrain::fp8_linear_fwd", mutates_args=())
+def packed_scale_metadata(rows, cols, device):
+    return fp8_packed_scale_like(rows, (cols + 127) // 128, device)
+
+
+@torch.library.custom_op("pithtrain::fp8_linear_forward", mutates_args=())
 def fp8_linear_fwd(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -51,7 +55,7 @@ def fp8_linear_fwd(
     and, saved for the wgrad, input_t_fp8 (K, M) with its scale_input_t. weight is taken only to
     give it a gradient; the GEMM reads weight_fp8.
     """
-    return fp8_gemm_fwd(input_2d, weight_fp8, scale_weight)
+    return fp8_gemm_fwd(input_2d, weight_fp8, scale_weight, packed=True)
 
 
 @fp8_linear_fwd.register_fake
@@ -169,12 +173,11 @@ def fp8_quantize_activation(
     return fp8_quant_act(input_2d)
 
 
-@torch.library.custom_op("pithtrain::fp8_quantize_linear_input", mutates_args=())
+@torch.library.custom_op("pithtrain::fp8_quantize_packed_linear_input", mutates_args=())
 def fp8_quantize_linear_input(
     input_2d: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    fp8, scale, transposed, scale_t = fp8_quant_act(input_2d)
-    return fp8, fp8_pack_dense_activation_scale(scale), transposed, scale_t
+    return fp8_quant_act(input_2d, packed=True)
 
 
 def quantized_activation_metadata(input_2d, packed=False):
@@ -182,14 +185,14 @@ def quantized_activation_metadata(input_2d, packed=False):
     device = input_2d.device
     input_fp8 = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device)
     if packed:
-        scale_input = torch.empty_strided(
-            (M, (K + 511) // 512), (1, (M + 3) // 4 * 4), dtype=torch.int32, device=device
-        )
+        scale_input = packed_scale_metadata(M, K, device)
+        scale_input_t = packed_scale_metadata(K, M, device)
     else:
         scale_input = act_scale_like(M, (K + 127) // 128, device)
+        scale_input_t = torch.empty(
+            ((K + 127) // 128, (M + 127) // 128), dtype=torch.float32, device=device
+        )
     input_t_fp8 = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
-    size = ((K + 127) // 128, (M + 127) // 128)
-    scale_input_t = torch.empty(size, dtype=torch.float32, device=device)
     return input_fp8, scale_input, input_t_fp8, scale_input_t
 
 
@@ -203,16 +206,16 @@ def _(input_2d):
     return quantized_activation_metadata(input_2d, packed=True)
 
 
-@torch.library.custom_op("pithtrain::fp8_quantize_delta_gate", mutates_args=())
+@torch.library.custom_op("pithtrain::fp8_quantize_delta_gate_linear_input", mutates_args=())
 def fp8_quantize_delta_gate(
     value: torch.Tensor, gate: torch.Tensor, norm_weight: torch.Tensor, inv_rms: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return fp8_quant_delta_gate(value, norm_weight, inv_rms, gate)
+    return fp8_quant_delta_gate(value, norm_weight, inv_rms, gate, packed=True)
 
 
 @fp8_quantize_delta_gate.register_fake
 def _(value, gate, norm_weight, inv_rms):
-    return quantized_activation_metadata(value)
+    return quantized_activation_metadata(value, packed=fp8_dense_scale_packing_supported())
 
 
 @torch.library.custom_op("pithtrain::fp8_linear_fwd_prequantized", mutates_args=())
@@ -320,7 +323,9 @@ def fp8_delta_gate_bwd_into(
     K: int,
     main_grad: torch.Tensor,
 ) -> torch.Tensor:
-    quantized_grad = fp8_quant_delta_grad(grad, value, gate, weight, inv_rms)
+    quantized_grad = fp8_quant_delta_grad(
+        grad, value, gate, weight, inv_rms, packed=scale_input_t.dtype == torch.int32
+    )
     return fp8_backward_into_main_grad(
         grad,
         weight_t_fp8,

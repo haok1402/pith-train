@@ -7,8 +7,11 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_dense_scale_packing_supported,
+    fp8_pack_dense_weight_scale,
     fp8_pack_gathered_transpose,
     fp8_pack_transpose,
+    fp8_packed_scale_like,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
     fp8_scales,
@@ -198,3 +201,15 @@ def test_pack_gathered_transpose_trim_and_scales(
     assert torch.equal(out[weight.numel() :].view(cols, rows), weight.T)
     assert torch.equal(scale_out.view(torch.int32), scale)
     assert torch.equal(scale_t.view(torch.int32), scale.T)
+
+    if fp8_dense_scale_packing_supported():
+        compact = torch.exp2(torch.randint(-12, 5, grid_shape, device=DEV).float())
+        packed_out = fp8_packed_scale_like(rows, grid_shape[1], DEV)
+        packed_t = fp8_packed_scale_like(cols, grid_shape[0], DEV)
+        fp8_pack_gathered_transpose(shards, out, rows=rows, scales=(compact, packed_out, packed_t))
+        assert torch.equal(out[: weight.numel()].view(rows, cols), weight)
+        assert torch.equal(out[weight.numel() :].view(cols, rows), weight.T)
+        assert torch.equal(packed_out, fp8_pack_dense_weight_scale(compact, rows, cols))
+        assert torch.equal(
+            packed_t, fp8_pack_dense_weight_scale(compact.T.contiguous(), cols, rows)
+        )
