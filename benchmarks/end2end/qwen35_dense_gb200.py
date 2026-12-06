@@ -10,10 +10,16 @@ from types import MethodType
 
 import torch
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
 
 from pithtrain.kernels import stage_compile_options
-from pithtrain.modules.training import make_adamw_optimizer, make_constant_scheduler
+from pithtrain.modules.training import (
+    make_adamw_optimizer,
+    make_constant_scheduler,
+    storage_bytes,
+    take_pinned_buffer,
+)
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
@@ -41,8 +47,47 @@ def profile_lm_head(_module, inputs, output):
     inputs[0].register_hook(end_backward)
 
 
-def profiled_optimizer(cfg):
+def make_adamw_with_cpu_moments(cfg):
+    """
+    Run fused GPU AdamW and keep its moment storage in pinned host memory between steps.
+    """
     optimizers = make_adamw_optimizer(cfg)
+    (optimizer,) = optimizers
+    buffers = []
+
+    def restore(_optimizer, _args, _kwargs):
+        if buffers:
+            with torch.cuda.nvtx.range("adam_moments_restore"):
+                for storage, host in buffers:
+                    storage.resize_(host.numel())
+                    storage_bytes(storage).copy_(host, non_blocking=True)
+
+    def evict(optimizer, _args, _kwargs):
+        if not buffers:
+            storages = {}
+            for state in optimizer.state.values():
+                for name in ("exp_avg", "exp_avg_sq"):
+                    tensor = state[name]
+                    local = tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+                    storage = local.untyped_storage()
+                    storages.setdefault(storage.data_ptr(), storage)
+            buffers.extend(
+                (storage, take_pinned_buffer(storage.nbytes())) for storage in storages.values()
+            )
+        with torch.cuda.nvtx.range("adam_moments_evict"):
+            for storage, host in buffers:
+                host.copy_(storage_bytes(storage), non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            for storage, _ in buffers:
+                storage.resize_(0)
+
+    optimizer.register_step_pre_hook(restore)
+    optimizer.register_step_post_hook(evict)
+    return optimizers
+
+
+def profiled_optimizer(cfg, optimizer_factory):
+    optimizers = optimizer_factory(cfg)
     for optimizer in optimizers:
         optimizer.register_step_pre_hook(partial(push_range, "optimizer"))
         optimizer.register_step_post_hook(pop_range)
@@ -194,7 +239,9 @@ def main():
         keep_gathered=args.keep_gathered,
         forward_prefetch=args.forward_prefetch,
     )
-    t.optimizer = make_adamw_optimizer
+    t.optimizer = (
+        make_adamw_with_cpu_moments if args.model == "27b" and args.cp > 1 else make_adamw_optimizer
+    )
     t.scheduler = make_constant_scheduler
     t.lr = 1e-5
     t.max_steps = args.steps
@@ -204,7 +251,7 @@ def main():
     t.sequence_length = 4096 if args.cp == 1 else 65536
     t.benchmark = True
     if args.profile_step is not None:
-        t.optimizer = profiled_optimizer
+        t.optimizer = partial(profiled_optimizer, optimizer_factory=t.optimizer)
         t.nsys_start = args.profile_step - 1
         t.nsys_stop = args.profile_step
         t.max_steps = args.profile_step
