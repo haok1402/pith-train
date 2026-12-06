@@ -1,5 +1,5 @@
 """
-Matched FP8 attention against an FP32 reference at the Qwen3.5 MoE 4K training shapes.
+Matched FP8 attention against an FP32 reference at the Qwen3.5 4K training shapes.
 """
 
 import pytest
@@ -22,7 +22,6 @@ def is_qwen35_4k(case):
 
 @pytest.mark.parametrize("case", params("delta_matching", is_qwen35_4k))
 def test_delta_matching(case):
-    pytest.importorskip("delta_matching")
     axes = case["axes"]
     batch, sequence, dim = (axes[key] for key in ("B", "Sq", "D"))
     heads, kv_heads = axes["Hq"], axes["Hkv"]
@@ -37,14 +36,10 @@ def test_delta_matching(case):
 
     compiled = torch.compile(delta_matching_attn_func, backend="aot_eager", fullgraph=True)
     output = compiled(q, k, v)
-    for i, (found, expected) in enumerate(
-        zip((output, *torch.autograd.grad(output, (q, k, v), grad)), actual, strict=True)
+    for found, expected in zip(
+        (output, *torch.autograd.grad(output, (q, k, v), grad)), actual, strict=True
     ):
-        # SM90's FP32 GQA reduction can accumulate query heads in different orders.
-        folded_kv = i >= 2 and dim == 256 and heads // kv_heads in (8, 16)
-        torch.testing.assert_close(
-            found, expected, rtol=0.008 if folded_kv else 0, atol=1e-5 if folded_kv else 0
-        )
+        torch.testing.assert_close(found, expected, rtol=0, atol=0)
 
     refs = [
         flash_attn_memoize_reference(

@@ -27,8 +27,9 @@ def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tens
     """
     match ARCH_MAJOR:
         case 9:
-            from pithtrain.kernels.delta_matching_sm90 import delta_matching_fwd_sm90
-            return delta_matching_fwd_sm90(query, key, value)
+            from pithtrain.kernels.delta_matching_fwd_sm90 import delta_matching_fwd_sm90
+            out, lse, q8, qs, qt, k8, ks, kt, v8, vs = delta_matching_fwd_sm90(query, key, value, query.shape[-1] ** -0.5)
+            return out, q8, qs, k8, ks, v8, vs, kt, qt, lse.view(query.shape[0], query.shape[2], query.shape[1])
         case 10:
             from pithtrain.kernels.delta_matching_sm100 import delta_matching_fwd_sm100
             return delta_matching_fwd_sm100(query, key, value)
@@ -68,8 +69,11 @@ def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) 
     """
     match ARCH_MAJOR:
         case 9:
-            from pithtrain.kernels.delta_matching_sm90 import delta_matching_bwd_sm90
-            return delta_matching_bwd_sm90(grad_out, state)
+            from pithtrain.kernels.delta_matching_bwd_sm90 import delta_matching_bwd_prepare_sm90, delta_matching_bwd_sm90
+            q8, qs, k8, ks, v8, vs, kt, qt, lse = state
+            sm90_state = lse.flatten(0, 1), q8, qs, qt, k8, ks, kt, v8, vs
+            backward_state = delta_matching_bwd_prepare_sm90(grad_out, sm90_state)
+            return delta_matching_bwd_sm90(grad_out, sm90_state, backward_state, grad_out.shape[-1] ** -0.5)
         case 10:
             from pithtrain.kernels.delta_matching_sm100 import delta_matching_bwd_sm100
             return delta_matching_bwd_sm100(grad_out, state)

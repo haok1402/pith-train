@@ -35,9 +35,11 @@ def fake_attention_bwd(grad_out, state):
     def grad(count):
         return grad_out.new_empty((batch, sequence, count, dim))
 
-    if key.ndim == 3 and dim == 256 and heads // kv_heads in (8, 16):
-        dk = grad_out.new_empty((batch, kv_heads, sequence, dim)).transpose(1, 2)
-        return grad(heads), dk, torch.empty_like(dk)
+    if key.ndim == 3:
+        return tuple(
+            grad_out.new_empty((batch, count, sequence, dim)).transpose(1, 2)
+            for count in (heads, kv_heads, kv_heads)
+        )
     return grad(heads), grad(kv_heads), grad(kv_heads)
 
 
