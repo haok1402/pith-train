@@ -38,7 +38,7 @@ from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_bytes
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["pack_fp8_dispatch_sm100", "scatter_quant_sm100"]
+__all__ = ["fp8_dispatch_input_grad_sm100", "pack_fp8_dispatch_sm100", "scatter_quant_sm100"]
 
 
 def max_fmaxf(a, b):
@@ -73,6 +73,50 @@ def entry_function(executable):
     """
     EXECUTABLES.append(executable)
     return executable["main"]
+
+
+@functools.cache
+def dispatch_input_grad_kernel(width):
+    """
+    Read a grouped gradient row and bulk-reduce it into its deduplicated receive row.
+    """
+    warps, row_bytes = 4, 2 * width
+
+    @txl.kernel()
+    def fp8_dispatch_input_grad(grad: txl.Tensor((txl.int64(),), txl.bf16), rows: txl.Tensor((txl.int64(),), txl.i64), expand: txl.Tensor((txl.int64(),), txl.i64), out: txl.Tensor((txl.int64(),), txl.bf16), slots: txl.int32):
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=((slots + warps - 1) // warps,), block=32 * warps))
+        thread = txl.thread_id()
+        warp, lane = thread // 32, thread % 32
+        slot = txl.cta_id() * warps + warp
+        smem = txl.smem_pool()
+        barriers, tiles = smem.alloc((warps,), "uint64", align=8), smem.alloc((warps * row_bytes,), "uint8", align=16)
+        with txl.if_(txl.And(lane == 0, slot < slots)), txl.then_():
+            barrier, tile = barriers.ptr_to([warp]), tiles.ptr_to([warp * row_bytes])
+            src_row, dst_row = txl.local_scalar("int64"), txl.local_scalar("int64")
+            txl.ptx.ld.global_.s64(src_row, rows.ptr_to([slot]))
+            txl.ptx.ld.global_.s64(dst_row, expand.ptr_to([slot]))
+            src, dst = grad.ptr_to([src_row * width]), out.ptr_to([dst_row * width])
+            txl.ptx.mbarrier.init.shared.b64(barrier, txl.uint32(1))
+            txl.ptx.fence.mbarrier_init.release.cluster()
+            txl.ptx.mbarrier.arrive.expect_tx.shared.b64(barrier, txl.uint32(row_bytes))
+            txl.ptx["cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"](tile, src, txl.uint32(row_bytes), barrier)
+            txl.cuda.mbarrier_wait(barrier, txl.uint32(0))
+            txl.ptx["cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16"](dst, tile, txl.uint32(row_bytes))
+            txl.ptx.cp.async_.bulk.commit_group()
+            txl.ptx.cp.async_.bulk.wait_group(0)
+
+    return entry_function(fp8_dispatch_input_grad.compile(TARGET))
+
+
+def fp8_dispatch_input_grad_sm100(grad, rows, expand, num_src_rows):
+    """
+    Gather and sum contiguous BF16 gradient rows without a slot-order temporary.
+    """
+    width = grad.shape[1]
+    out = grad.new_zeros((num_src_rows, width))
+    if rows.numel():
+        dispatch_input_grad_kernel(width)(grad.view(-1), rows, expand, out.view(-1), rows.numel())
+    return out
 
 
 BLOCK = 128

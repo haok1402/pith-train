@@ -18,7 +18,7 @@ from pithtrain.kernels import (
     pack_fp8_dispatch,
     scatter_quant,
 )
-from tests.kernels.cases import params, seed_of
+from tests.kernels.cases import MIN_LOCAL, params, seed_of
 from tests.kernels.common import (
     BF16,
     BLOCK,
@@ -122,9 +122,11 @@ def test_scatter_quant(case: dict) -> None:
         "fp8_scatter_quant",
         keep=lambda c: (
             c["model"] in ("qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
-            and c["axes"]["ep"] in (8, 16)
-            and c["axes"]["T"] in (4096, 16384)
             and c["axes"]["routing"] == "lognormal"
+            and (
+                (c["axes"]["ep"] in (8, 16) and c["axes"]["T"] in (MIN_LOCAL, 4 * MIN_LOCAL))
+                or (c["axes"]["ep"] in (4, 8) and c["axes"]["T"] == 2 * MIN_LOCAL)
+            )
         ),
     ),
 )

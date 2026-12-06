@@ -38,15 +38,22 @@ def fp8_dispatch_input_grad(grad: torch.Tensor, rows: torch.Tensor, expand: torc
     Fuse the gather and BF16 scatter-add adjoint of dispatch. The gradient is contiguous BF16
     (padded grouped rows, hidden), with 16-byte aligned rows. Contiguous int64 vectors rows and
     expand map each slot to its grouped row and deduplicated receive row. Return contiguous BF16
-    (num_src_rows, hidden). Repeated destinations sum in any order.
+    (num_src_rows, hidden). Repeated destinations sum in any order. SM100 uses the PyTorch
+    gather and scatter-add for unsupported input layouts.
     """
     match ARCH_MAJOR:
         case 9:
             from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_input_grad_sm90
             return fp8_dispatch_input_grad_sm90(grad, rows, expand, num_src_rows)
         case 10:
-            from pithtrain.kernels.fp8_dispatch_input_grad_sm100 import fp8_dispatch_input_grad_sm100
-            return fp8_dispatch_input_grad_sm100(grad, rows, expand, num_src_rows)
+            aligned = fp8_unpacked_dispatch_input_grad_supported(grad.shape[1]) and grad.data_ptr() % 16 == 0
+            valid_indices = rows.ndim == expand.ndim == 1 and rows.shape == expand.shape and rows.dtype == expand.dtype == torch.int64 and rows.device == expand.device == grad.device
+            if grad.dtype == torch.bfloat16 and aligned and valid_indices and all(t.is_contiguous() for t in (grad, rows, expand)):
+                from pithtrain.kernels.fp8_scatter_quant_sm100 import fp8_dispatch_input_grad_sm100
+                return fp8_dispatch_input_grad_sm100(grad, rows, expand, num_src_rows)
+            selected = grad[rows]
+            out = grad.new_zeros((num_src_rows, grad.shape[1]))
+            return out.scatter_add_(0, expand.unsqueeze(-1).expand_as(selected), selected)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
@@ -55,7 +62,7 @@ def fp8_unpacked_dispatch_input_grad_supported(hidden_size: int) -> bool:
     """
     Whether the fused gradient applies to the BF16 expert dispatch payload.
     """
-    return ARCH_MAJOR == 10 and hidden_size % 8 == 0
+    return ARCH_MAJOR == 10 and 0 < hidden_size <= 8192 and hidden_size % 8 == 0
 
 
 def fp8_unpacked_dispatch_route_supported(hidden_size: int) -> bool:
