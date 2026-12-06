@@ -107,7 +107,24 @@ Pending.
 
 #### Zigzag ring
 
-Pending.
+**1.275× speedup** · Max loss gap 0.0182
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 9,809 | 12,507 |
+| MFU | 38.1% | 48.5% |
+| TFLOP/s/GPU | 376.9 | 480.5 |
+| Peak GiB, allocated / reserved | 105.54 / 127.97 | 97.67 / 116.03 |
+| GPUs | 1×8 | 1×8 |
+| CP degree | 4 | 4 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP4 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 2,048.
+- **FP8+DM recipe** — CP4 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 2,048.
+
+Slurm job `1690041` · pith-train `ccc5b70983d2bdf6966b61887de0f35dce05748c` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Step 7 in job `1690042` measured 12,857 → 27,080 median GPU and host launches per rank. Attention fell from 2.90 to 2.10 s and remained 40% of the FP8 step. Linear GEMMs fell from 1.90 to 1.15 s. FP8 spent 171 ms in quantization and packing and 101 ms in casts and copies. CP NCCL active time fell from 692 to 504 ms, exposed NCCL fell from 336 to 280 ms, and GPU idle rose from 38 to 53 ms.
 
 #### Head exchange
 
