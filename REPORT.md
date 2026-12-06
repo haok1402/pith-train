@@ -207,4 +207,34 @@ Pending.
 
 ## Fusion and quantization findings
 
-Pending.
+### General FP8 training
+
+- **Fuse activation producers with FP8 quantization.** Emit E4M3 activations and native
+  UE8M0 scales from SwiGLU and the Gated DeltaNet output gate. Share the quantized input
+  across projections that consume the same activation. Keep FP32 weight-gradient accumulation.
+- **Fuse FSDP gather packing, transposition, and scale layout.** Consume rank-major gathered
+  weight slices directly and write both GEMM-ready orientations. Reuse native packed scales while
+  the weight version is unchanged. The 4B 4K trace shows no standalone scale-layout kernels.
+- **Keep the BF16 vocabulary head and cross-entropy on a bounded workspace.** Chunk the head at
+  64K. A fused projection and loss path should preserve the BF16 projection and the existing
+  cross-entropy and FP32 gradient-accumulation semantics while reducing logit traffic.
+- **Use GPU idle to prioritize launch reductions.** The 9B 64K ring trace has a much larger
+  FP8 launch count, with 17 ms of idle overlapping launch calls. GEMMs, attention and exposed
+  communication account for more of that step.
+
+### Delta-Matching extensions
+
+- **Delta-Matching · Q/K normalization and RoPE into INT-scale FP8 producers.** Fuse Q/K RMSNorm
+  and 64-channel partial RoPE with D256 E4M3 quantization for BSHD inputs. Emit identical codes
+  and FP32 per-32-token scales, preserving the existing BF16 rounding, global per-head K center
+  and Q scale. Reference the staged Qwen attention and Delta-Matching `quant_qkv`.
+- **Delta-Matching · Output-gate backward into dO quantization.** Consume the BF16 projection
+  gradient and gate, produce D256 E4M3 dO with FP32 per-32-token scales, and preserve the BF16
+  gate gradient and the dO rounding boundary. Reference gate backward followed by
+  `quant_do_delta`.
+- **Delta-Matching · Native packed KV scales throughout the ring.** Let SM100 D256 pass0, KV2
+  and dQ consume the alternating K/V UE8M0 words already emitted by `quant_qkv`. For BSHD
+  tensors with B=1, Hkv=4 and K/V panels of 4,096–32,768 tokens, accept the int32
+  `[B, Hkv, L/64]` words alongside the E4M3 payload. Require bitwise agreement with
+  `unpack_kv_scales` followed by the current kernels, including matched delta and BF16
+  gradients. KV2 already folds 4:1 and 6:1 GQA gradients in-kernel.
