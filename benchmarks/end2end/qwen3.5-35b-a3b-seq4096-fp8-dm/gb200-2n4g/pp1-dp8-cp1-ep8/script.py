@@ -2,7 +2,6 @@
 Benchmark Qwen3.5-35B-A3B with FP8 and Delta-Matching at 4K tokens on two 4-GPU GB200 nodes with PP1, CP1, and EP8.
 """
 
-import os
 from pathlib import Path
 
 from torch._functorch import config as functorch_config
@@ -34,7 +33,5 @@ training.fp8_attention = True
 training.benchmark = True
 
 if __name__ == "__main__":
-    # The launch-plan verifier synchronizes during overlapped multi-node backward.
-    os.environ.setdefault("DM_FASTPATH", "0")
     with functorch_config.patch(activation_memory_budget=0.5):
         launch(cfg)

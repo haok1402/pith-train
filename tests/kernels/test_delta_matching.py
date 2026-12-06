@@ -5,7 +5,11 @@ Matched FP8 attention against an FP32 reference at the Qwen3.5 MoE 4K training s
 import pytest
 import torch
 
-from pithtrain.kernels import delta_matching_bwd, delta_matching_fwd
+from pithtrain.kernels import (
+    delta_matching_bwd,
+    delta_matching_fwd,
+    fp8_dense_scale_packing_supported,
+)
 from pithtrain.operators.delta_matching import delta_matching_attn_func
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
@@ -21,8 +25,15 @@ def is_qwen35_4k(case):
 
 
 @pytest.mark.parametrize("case", params("delta_matching", is_qwen35_4k))
-def test_delta_matching(case):
+def test_delta_matching(case, monkeypatch):
     pytest.importorskip("delta_matching")
+    if fp8_dense_scale_packing_supported():
+        from delta_matching.sm100 import launch_cache_sm100
+
+        def replay(*args, **kwargs):
+            pytest.fail("Delta-Matching backward entered the host replay verifier")
+
+        monkeypatch.setattr(launch_cache_sm100, "call", replay)
     axes = case["axes"]
     batch, sequence, dim = (axes[key] for key in ("B", "Sq", "D"))
     heads, kv_heads = axes["Hq"], axes["Hkv"]
