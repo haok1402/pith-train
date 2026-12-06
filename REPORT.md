@@ -8,7 +8,7 @@ FP8+DM throughput speedups over BF16 by model and context.
 | 2B | Pending | Pending | Pending |
 | 4B | 1.318× | 1.284× | 1.317× |
 | 9B | 1.371× | 1.308× | 1.348× |
-| 27B | 1.349× | 1.356× | Pending |
+| 27B | 1.349× | 1.356× | 1.451× |
 
 Both MFUs use the GB200 BF16 dense peak of 2.5 PFLOP/s.
 Throughput averages the two arm medians for steps 7–12.
@@ -261,7 +261,32 @@ All four loss trajectories declined overall. The maximum within-precision per-st
 
 #### Head exchange
 
-Pending.
+**1.451× speedup** · Max loss gap 0.3340
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 4,061 | 5,892 |
+| MFU | 31.40% | 45.56% |
+| TFLOP/s/GPU | 785.0 | 1,139.0 |
+| Peak GiB, allocated / reserved | 164.72 / 178.24 | 160.18 / 178.18 |
+| GPUs | 8 | 8 |
+| CP degree | 8 | 8 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP8 head, microbatch 1, 1-layer FSDP groups, reshard, 512-token head chunks.
+- **FP8+DM recipe** · CP8 head, microbatch 1, 2-layer FSDP groups, reshard, 1,024-token head chunks.
+
+Slurm job `9678586` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+Head exchange replicates each KV head across two ranks. Both recipes use fused GPU AdamW with host-resident moments between steps. BF16 also keeps six layers' saved SwiGLU activations on host.
+
+The maximum within-precision per-step loss gap was 0.0626 for BF16 and 0.0000 for FP8+DM.
+
+- **FP8+DM profile** · Separate Nsight step-7 captures in jobs `9678589` and `9678005` recorded
+  GEMMs falling from 6,542 to 4,099 ms/rank and attention from 2,665 to 1,801 ms.
+  Exposed NCCL fell from 1,992 to 1,057 ms. BF16 saved-activation transfers moved
+  76.50 GiB/rank in 436 ms. CUDA launch calls rose from 49,646–50,414 to
+  72,049–72,817 per rank.
 
 ## SM100 kernel follow-ups
 
