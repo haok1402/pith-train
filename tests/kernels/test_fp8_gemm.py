@@ -340,6 +340,7 @@ def test_fp8_packed_weight_scale(case):
     m, n, k = (case["axes"][key] for key in ("M", "N", "K"))
     weight = fp8_linear_input((n, k), 17, 0.02)
     w, scale, wt, scale_t = fp8_quant_weight(weight)
+    quantize_input = torch.compile(FP8Linear.quantize_input, backend="aot_eager", fullgraph=True)
     for codes, compact in ((w, scale), (wt, scale_t)):
         rows, cols = codes.shape
         x = fp8_linear_input((m, cols), 18)
@@ -347,6 +348,9 @@ def test_fp8_packed_weight_scale(case):
         packed = fp8_pack_dense_weight_scale(compact, rows, cols)
         expected = fp8_gemm_nt(x8, xs, codes, compact, m, rows, x.device, x.dtype)
         actual = fp8_gemm_nt(x8, xs, codes, packed, m, rows, x.device, x.dtype)
+        assert torch.equal(actual, expected)
+        x_packed, packed_activation, _, _ = quantize_input(x)
+        actual = fp8_gemm_nt(x_packed, packed_activation, codes, packed, m, rows, x.device, x.dtype)
         assert torch.equal(actual, expected)
 
 
