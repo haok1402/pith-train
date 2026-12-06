@@ -8,6 +8,14 @@ Peak memory is the maximum across ranks and the two runs for each precision.
 
 4,096 tokens per sequence. Global batch 64.
 
+### 0.8B
+
+Pending.
+
+### 2B
+
+Pending.
+
 ### 4B
 
 **1.246× speedup** · Max loss gap 0.0117
@@ -37,6 +45,10 @@ Pending.
 
 Pending.
 
+## 64K context parallelism
+
+65,536 tokens per sequence. Global batch 8.
+
 ### 0.8B
 
 Pending.
@@ -44,10 +56,6 @@ Pending.
 ### 2B
 
 Pending.
-
-## 64K context parallelism
-
-65,536 tokens per sequence. Global batch 8.
 
 ### 4B
 
@@ -58,14 +66,6 @@ Pending.
 Pending.
 
 ### 27B
-
-Pending.
-
-### 0.8B
-
-Pending.
-
-### 2B
 
 Pending.
 
