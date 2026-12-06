@@ -1,5 +1,5 @@
 """
-Matched FP8 attention against an FP32 reference at the Qwen3.5 35B 4K training shapes.
+Matched FP8 attention against an FP32 reference at the Qwen3.5 MoE 4K training shapes.
 """
 
 import pytest
@@ -13,7 +13,11 @@ from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
 
 def is_qwen35_4k(case):
     axes = case["axes"]
-    return case["model"] == "qwen3.5-35b-a3b" and axes["kind"] == "dense" and axes["Sq"] == 4096
+    return (
+        case["model"] in ("qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
+        and axes["kind"] == "dense"
+        and axes["Sq"] == 4096
+    )
 
 
 @pytest.mark.parametrize("case", params("delta_matching", is_qwen35_4k))
