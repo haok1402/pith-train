@@ -98,7 +98,27 @@ Pending.
 
 #### Ring exchange
 
-Pending.
+**1.284× speedup** · Max loss gap 0.0196
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 21,976 | 28,213 |
+| MFU | 33.77% | 43.36% |
+| TFLOP/s/GPU | 844.3 | 1,083.9 |
+| Peak GiB, allocated / reserved | 115.78 / 143.30 | 109.79 / 138.10 |
+| GPUs | 4 | 4 |
+| CP degree | 4 | 4 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP4 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, 4,096-token head chunks.
+- **FP8+DM recipe** · CP4 ring, microbatch 1, 16-layer FSDP groups, retain decoder groups, 4,096-token head chunks.
+
+Slurm job `9674912` · pith-train `49d577c5e4f58f5f9ecd720dfdad78f65cb005f6` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** · Nsight step 7 in job `9674911` recorded attention falling from 1,980 to
+  1,465 ms/rank and GEMMs from 1,781 to 988 ms. GDN took 520 ms and the BF16 head and loss took
+  423 ms. Exposed NCCL fell from 529 to 414 ms, with send/receive falling from 436 to 294 ms.
+  CUDA launch calls rose from 23,387–23,771 to 31,678–32,190 per rank.
 
 #### Head exchange
 
