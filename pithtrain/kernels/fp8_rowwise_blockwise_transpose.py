@@ -1,6 +1,7 @@
 import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
+from pithtrain.kernels.silu_mul import silu_mul_fwd
 
 __all__ = ["fp8_quant_act", "fp8_quant_swiglu", "fp8_quant_delta_gate"]
 
@@ -34,10 +35,16 @@ def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor
     """
     Quantize BF16-rounded silu(gate) * up with the same two layouts as fp8_quant_act, without
     changing either input. Requires aligned contiguous BF16 matrices of the same shape, whole
-    128-element tiles, and SM90.
+    128-element tiles.
     """
-    from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
-    return fp8_quant_act_sm90(gate, up)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
+            return fp8_quant_act_sm90(gate, up)
+        case 10:
+            return fp8_quant_act(silu_mul_fwd(gate, up))
+        case _:
+            raise NotImplementedError(f"PithTrain supports SM90 and SM100, got {ARCH_MAJOR}.x")
 
 
 def fp8_quant_delta_gate(x: torch.Tensor, weight: torch.Tensor, inverse_rms: torch.Tensor | None, gate: torch.Tensor, *, eps: float = 1e-6) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:

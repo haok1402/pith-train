@@ -96,7 +96,6 @@ def fp8_backward_into_main_grad(
     fresh = storage.nbytes() == 0
     if fresh:
         storage.resize_(main_grad.numel() * main_grad.element_size())
-    dest = main_grad if fresh else torch.empty_like(main_grad)
     grad_input, _ = fp8_gemm_bwd(
         grad_output,
         weight_t_fp8,
@@ -104,11 +103,10 @@ def fp8_backward_into_main_grad(
         input_t_fp8,
         scale_input_t,
         K,
-        dest,
+        main_grad,
         quantized_grad,
+        accumulate=not fresh,
     )
-    if not fresh:
-        main_grad.add_(dest)
     return grad_input
 
 

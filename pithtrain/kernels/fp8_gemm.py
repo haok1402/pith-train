@@ -64,7 +64,7 @@ def fp8_gemm_fwd(input_2d: torch.Tensor, weight_fp8: torch.Tensor, scale_weight:
     return output, input_t_fp8, scale_input_t
 
 
-def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight_t: torch.Tensor, input_t_fp8: torch.Tensor, scale_input_t: torch.Tensor, k: int, main_grad: torch.Tensor | None = None, quantized_grad: tuple[torch.Tensor, ...] | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight_t: torch.Tensor, input_t_fp8: torch.Tensor, scale_input_t: torch.Tensor, k: int, main_grad: torch.Tensor | None = None, quantized_grad: tuple[torch.Tensor, ...] | None = None, accumulate: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Backward FP8 linear of y = x @ W.T, returning (grad_input, weight_grad).
 
@@ -75,7 +75,7 @@ def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight
     - k: the input features.
     - grad_input = grad @ W, fresh (M, k); weight_grad = grad.T @ x, fresh (N, k) (not accumulated);
       both in grad_2d's dtype by default. With a dedicated FP32 main_grad, write the weight
-      gradient there and return None for it.
+      gradient there (add to it in place if accumulate is true) and return None for it.
     - quantized_grad: optional prequantized fp8_quant_grad operands with identical scales.
     """
     M, N = grad_2d.shape
@@ -84,7 +84,7 @@ def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight
     grad_fp8, scale_grad, grad_t_fp8, scale_grad_t = quantized_grad
     grad_input = fp8_gemm_nt(grad_fp8, scale_grad, weight_t_fp8, scale_weight_t, M, k, grad_2d.device, grad_2d.dtype)
     if main_grad is not None:
-        fp8_wgrad(grad_t_fp8, scale_grad_t, input_t_fp8, scale_input_t, main_grad)
+        fp8_wgrad(grad_t_fp8, scale_grad_t, input_t_fp8, scale_input_t, main_grad, accumulate)
         return grad_input, None
     weight_grad = fp8_gemm_nt(grad_t_fp8, scale_grad_t, input_t_fp8, scale_input_t, N, k, grad_2d.device, grad_2d.dtype)
     return grad_input, weight_grad
