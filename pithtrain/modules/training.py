@@ -378,8 +378,6 @@ def setup_model(cfg: TrainingCfg) -> None:
         ring_size = cp_size if cfg.cp_mode == "ring" else 1
         if not delta_matching_supported(module_config.head_dim, cfg.sequence_length, ring_size):
             raise ValueError("Unsupported Delta-Matching attention geometry")
-        if cfg.cp_mode == "head" and module_config.num_key_value_heads % cp_size:
-            raise ValueError("Head-sharded Delta-Matching requires CP to divide the KV head count")
     training.fp8_attention = cfg.fp8_attention
     num_layers, stage_count = module_config.num_hidden_layers, 2 * distributed.pp_size
     layout = cfg.pp_layout or split_layers(num_layers, stage_count)

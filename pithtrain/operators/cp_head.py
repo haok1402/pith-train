@@ -58,15 +58,24 @@ def cp_head(
 ) -> torch.Tensor:
     """
     Causal attention over the cp_group ranks. q (B, S_local, Hq, D), k (B, S_local, Hkv, D)
-    and v (B, S_local, Hkv, Dv) hold contiguous sequence shards in rank order. Hq and Hkv
-    must be divisible by cp_size. For packed input, B is one and cu_seqlens holds the whole
-    sample's document boundaries. The sink has one logit per query head.
+    and v (B, S_local, Hkv, Dv) hold contiguous sequence shards in rank order. CP must divide Hq.
+    When CP is a multiple of Hkv, replicate each KV head across the ranks that use its query
+    group. Otherwise, CP must divide Hkv. For packed input, B is one and cu_seqlens holds the
+    whole sample's document boundaries. The sink has one logit per query head.
     The optional attention function handles unpacked, dense causal attention.
     Returns (B, S_local, Hq, Dv) in q.dtype and in the input sharding.
     """
     batch, local_seq, num_heads, qk_dim = q.shape
     cp_size = get_world_size(cp_group)
     num_kv_heads, v_dim = v.shape[-2:]
+    if num_heads % cp_size:
+        raise ValueError("Head exchange requires CP to divide the query head count")
+    if num_kv_heads % cp_size:
+        if cp_size % num_kv_heads:
+            raise ValueError("CP must divide the KV head count or be a multiple of it")
+        replicas = cp_size // num_kv_heads
+        k, v = (x.repeat_interleave(replicas, dim=2) for x in (k, v))
+        num_kv_heads = cp_size
     local_heads, local_kv_heads = num_heads // cp_size, num_kv_heads // cp_size
     full_seq = local_seq * cp_size
 
