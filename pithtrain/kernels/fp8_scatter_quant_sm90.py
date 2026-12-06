@@ -126,18 +126,25 @@ class PackDispatch:
 @dsl_user_op
 def decode4_to_bf16(codes: Uint32, scale: Uint32, *, loc=None, ip=None) -> tuple:
     """
-    Decode four scaled E4M3 values into two packed BF16 words.
+    Decode four finite scaled E4M3 values into two BF16 pairs. Each nonzero E4M3 decodes to
+    a normal FP16 value with at most three fraction bits. Shifting its magnitude and adding
+    the exponent-bias difference forms the exact BF16 value before multiplying by the scale.
     """
     result_type = llvm.StructType.get_literal([T.i32(), T.i32()])
+    decode_pair = (
+        "cvt.rn.f16x2.e4m3x2 h, {src};\n"
+        "and.b32 m,h,0x7fff7fff;\n"
+        "min.u16x2 bias,m,one;\n"
+        "mul.lo.u32 bias,bias,0x3800;\n"
+        "shr.u32 m,m,3;\n"
+        "add.u32 m,m,bias;\n"
+        "lop3.b32 m,h,0x80008000,m,0xea;\n"
+        "mul.rn.bf16x2 {dst},m,s;\n"
+    )
     packed = asm(result_type, [codes.ir_value(loc=loc, ip=ip), scale.ir_value(loc=loc, ip=ip)],
-        "{\n.reg .b16 c0,c1,h0,h1;\n.reg .b32 h;\n.reg .f32 x,y,s;\n"
-        "mov.b32 s,$3;\nmov.b32 {c0,c1},$2;\n"
-        "cvt.rn.f16x2.e4m3x2 h,c0;\nmov.b32 {h0,h1},h;\n"
-        "cvt.f32.f16 x,h0;\ncvt.f32.f16 y,h1;\nmul.rn.f32 x,x,s;\nmul.rn.f32 y,y,s;\n"
-        "cvt.rn.bf16x2.f32 $0,y,x;\n"
-        "cvt.rn.f16x2.e4m3x2 h,c1;\nmov.b32 {h0,h1},h;\n"
-        "cvt.f32.f16 x,h0;\ncvt.f32.f16 y,h1;\nmul.rn.f32 x,x,s;\nmul.rn.f32 y,y,s;\n"
-        "cvt.rn.bf16x2.f32 $1,y,x;\n}",
+        "{\n.reg .b16 c0,c1;\n.reg .b32 h,m,bias,s,one;\n"
+        "mov.b32 one,0x00010001;\nprmt.b32 s,$3,$3,0x3232;\nmov.b32 {c0,c1},$2;\n"
+        + decode_pair.format(src="c0", dst="$0") + decode_pair.format(src="c1", dst="$1") + "}\n",
         "=r,=r,r,r")
     return Uint32(llvm.extractvalue(T.i32(), packed, [0], loc=loc, ip=ip)), Uint32(llvm.extractvalue(T.i32(), packed, [1], loc=loc, ip=ip))
 
