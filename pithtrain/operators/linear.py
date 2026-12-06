@@ -170,10 +170,15 @@ def fp8_quantize_activation(
     The input quantization of fp8_linear_fwd on its own, so projections that share an input
     quantize it once. Returns (input_fp8, scale_input, input_t_fp8, scale_input_t).
     """
+    return fp8_quant_act(input_2d)
+
+
+@torch.library.custom_op("pithtrain::fp8_quantize_linear_input", mutates_args=())
+def fp8_quantize_linear_input(
+    input_2d: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     fp8, scale, transposed, scale_t = fp8_quant_act(input_2d)
-    if fp8_dense_scale_packing_supported():
-        scale = fp8_pack_dense_activation_scale(scale)
-    return fp8, scale, transposed, scale_t
+    return fp8, fp8_pack_dense_activation_scale(scale), transposed, scale_t
 
 
 def quantized_activation_metadata(input_2d, packed=False):
@@ -194,7 +199,12 @@ def quantized_activation_metadata(input_2d, packed=False):
 
 @fp8_quantize_activation.register_fake
 def _(input_2d):
-    return quantized_activation_metadata(input_2d, fp8_dense_scale_packing_supported())
+    return quantized_activation_metadata(input_2d)
+
+
+@fp8_quantize_linear_input.register_fake
+def _(input_2d):
+    return quantized_activation_metadata(input_2d, packed=True)
 
 
 @torch.library.custom_op("pithtrain::fp8_quantize_delta_gate", mutates_args=())
@@ -492,7 +502,10 @@ class FP8Linear(nn.Linear):
         if x.numel() == 0:
             return None
         # Not differentiable: each layer still takes x itself, which carries the gradient.
-        return fp8_quantize_activation(x.detach().flatten(0, -2))
+        x_2d = x.detach().flatten(0, -2)
+        if fp8_dense_scale_packing_supported():
+            return fp8_quantize_linear_input(x_2d)
+        return fp8_quantize_activation(x_2d)
 
     def forward(
         self, input: torch.Tensor, quantized_input: Optional[Tuple[torch.Tensor, ...]] = None
