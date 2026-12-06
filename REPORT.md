@@ -72,23 +72,55 @@ Pending.
 
 65,536 tokens per sequence. Global batch 8.
 
+FP8+DM ring exchanges FP8 KV. FP8+DM head exchanges BF16 Q/K/V before local Delta-Matching attention.
+
 ### 0.8B
+
+#### Ring exchange
+
+Pending.
+
+#### Head exchange
 
 Pending.
 
 ### 2B
 
+#### Ring exchange
+
+Pending.
+
+#### Head exchange
+
 Pending.
 
 ### 4B
+
+#### Ring exchange
+
+Pending.
+
+#### Head exchange
 
 Pending.
 
 ### 9B
 
+#### Ring exchange
+
+Pending.
+
+#### Head exchange
+
 Pending.
 
 ### 27B
+
+#### Ring exchange
+
+Pending.
+
+#### Head exchange
 
 Pending.
 
