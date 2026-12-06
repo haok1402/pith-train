@@ -232,6 +232,11 @@ class TrainingCfg(SlottedDefault):
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
 
+    fp8_attention: bool = False
+    """
+    Use matched FP8 attention in the Qwen3.5 MoE full-attention layers on Hopper.
+    """
+
     init_std: float = 0.02
 
     nsys_start: Optional[int] = None
@@ -267,6 +272,11 @@ class TrainingCfg(SlottedDefault):
 def init_weights(
     model: nn.Module,
     num_layers: int,
+    fp8_attention: bool = False
+    """
+    Use matched FP8 attention in the Qwen3.5 MoE full-attention layers on Hopper.
+    """
+
     init_std: float = 0.02,
     seed: int = 0,
     *,
@@ -357,6 +367,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     assert all(abs(a - b) <= 1 for a, b in zip(layout, reversed(layout))), layout
     training.pp_layout = layout
     training.fp8 = cfg.fp8
+    training.fp8_attention = cfg.fp8_attention
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 

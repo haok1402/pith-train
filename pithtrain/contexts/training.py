@@ -29,6 +29,9 @@ fp8: bool
 Whether layers are built for FP8 compute, False for BF16.
 """
 
+fp8_attention: bool = False
+"""Whether the Qwen3.5 MoE attention layers use Delta-Matching."""
+
 cp_mode: Literal["ring", "head"] = "ring"
 """
 How context-parallel attention exchanges data: ring passes KV blocks, head swaps heads for sequence.
