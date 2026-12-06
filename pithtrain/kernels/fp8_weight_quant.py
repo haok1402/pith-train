@@ -172,11 +172,10 @@ def fp8_pack_transpose(x: torch.Tensor, out: torch.Tensor) -> None:
 
 def fp8_pack_gathered_transpose(shards: torch.Tensor, out: torch.Tensor, *, rows: Optional[int] = None, scales: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None) -> None:
     """
-    Concatenate rank-major uint8 or E4M3 shards (ranks, shard_rows, K) with unit column stride.
-    Write the first N rows and their transpose back to back into the contiguous byte buffer out
-    (at least 2*N*K bytes). N defaults to ranks * shard_rows. When scales is supplied, copy its
-    FP32 128x128 block scale grid into the second tensor and its transpose into the third tensor.
-    The two scale outputs are contiguous.
+    Concatenate rank-major byte shards (ranks, shard_rows, K) with unit column stride. Write the
+    first N rows and their transpose back to back into the contiguous output buffer of at least
+    2*N*K bytes. N defaults to ranks * shard_rows. With (scale, scale_out, scale_t), copy the FP32
+    128x128 block scale grid to scale_out and its transpose to scale_t. Both outputs are contiguous.
     """
     ranks, shard_rows, K = shards.shape
     N = ranks * shard_rows if rows is None else rows
@@ -184,9 +183,10 @@ def fp8_pack_gathered_transpose(shards: torch.Tensor, out: torch.Tensor, *, rows
         raise ValueError("rows must be between zero and the total number of gathered rows")
     if shards.stride(2) != 1 or shards.element_size() != 1:
         raise ValueError("shards must have one-byte elements and unit column stride")
-    if not out.is_contiguous() or out.element_size() != 1 or out.numel() < 2 * N * K:
-        raise ValueError("out must be a contiguous one-byte tensor with room for both layouts")
-    data, packed = shards.view(torch.uint8), out.view(torch.uint8).view(-1)
+    if out.device != shards.device or not out.is_contiguous() or out.element_size() != 1 or out.numel() < 2 * N * K:
+        raise ValueError("out must be a contiguous byte tensor on the same device with room for both layouts")
+    data = shards if shards.dtype == torch.uint8 else shards.view(torch.uint8)
+    packed = out if out.dtype == torch.uint8 and out.ndim == 1 else out.view(torch.uint8).view(-1)
     if scales is not None:
         scale, scale_out, scale_t = scales
         shape = ((N + 127) // 128, (K + 127) // 128)
@@ -196,6 +196,7 @@ def fp8_pack_gathered_transpose(shards: torch.Tensor, out: torch.Tensor, *, rows
             raise ValueError("scale tensors must be FP32 and on the same device as shards")
         if not scale_out.is_contiguous() or not scale_t.is_contiguous():
             raise ValueError("scale outputs must be contiguous")
+    scales_copied = False
     if N * K:
         match ARCH_MAJOR:
             case 9:
@@ -203,14 +204,15 @@ def fp8_pack_gathered_transpose(shards: torch.Tensor, out: torch.Tensor, *, rows
                     from pithtrain.kernels.fp8_weight_quant_sm90 import fp8_pack_gathered_transpose_sm90
                     fp8_pack_gathered_transpose_sm90(data, packed)
                 else:
-                    packed[:N * K].view(N, K).copy_(data.reshape(-1, K)[:N])
-                    packed[N * K:2 * N * K].view(K, N).copy_(packed[:N * K].view(N, K).T)
+                    weight = packed[:N * K].view(N, K)
+                    weight.copy_(data.reshape(-1, K)[:N])
+                    packed[N * K:2 * N * K].view(K, N).copy_(weight.T)
             case 10:
                 from pithtrain.kernels.fp8_weight_quant_sm100 import fp8_pack_gathered_transpose_sm100
-                fp8_pack_gathered_transpose_sm100(data, packed, N)
+                scales_copied = fp8_pack_gathered_transpose_sm100(data, packed, N, scales)
             case _:
                 raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
-    if scales is not None:
+    if scales is not None and not scales_copied:
         scale_out.copy_(scale)
         scale_t.copy_(scale.T)
 
