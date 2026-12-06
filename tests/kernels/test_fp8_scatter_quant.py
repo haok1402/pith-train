@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_dispatch_input_grad,
     fp8_dispatch_supported,
     fp8_group_indices,
     fp8_quant_act,
@@ -156,3 +157,11 @@ def test_dispatch_payload(case):
     assert_scale_equal(fused[1], reference[1], "fused gradient rowwise scales")
     assert_fp8_equal(fused[2], reference[2], "fused gradient K-major")
     assert_scale_equal(fused[3], reference[3], "fused gradient K-major scales")
+
+    # Small integers sum exactly in BF16 through either atomic order.
+    values = torch.randint(-8, 9, padded_grad.shape, generator=rng, device=padded_grad.device)
+    grouped_grad = values.to(torch.bfloat16)
+    expected = torch.zeros_like(source)
+    expected.index_add_(0, expand, grouped_grad[reverse])
+    actual = fp8_dispatch_input_grad(grouped_grad, reverse, expand, source.shape[0])
+    assert torch.equal(actual, expected)

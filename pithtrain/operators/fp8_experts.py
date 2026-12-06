@@ -21,6 +21,7 @@ from pithtrain.kernels import (
     fp8_clamped_swiglu_bwd,
     fp8_clamped_swiglu_kmajor,
     fp8_clamped_swiglu_rowwise,
+    fp8_dispatch_input_grad,
     fp8_grouped_gemm,
     fp8_quant_grouped,
     fp8_silu_mul_bwd,
@@ -217,6 +218,7 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
         empty = reverse_shuffle_idxs.new_empty(0)
         ctx.save_for_backward(reverse_shuffle_idxs, expand_idx if expand_idx is not None else empty)
         ctx.has_expand, ctx.num_src_rows = expand_idx is not None, gathered.shape[0]
+        ctx.packed = packed is not None
         ctx.mark_non_differentiable(reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, *quantized_x)
         return x, reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, ks, quantized_x
 
@@ -224,14 +226,11 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
     def backward(ctx, grad_x: torch.Tensor, *_):
         reverse_shuffle_idxs, expand_idx = ctx.saved_tensors
         expand_idx = expand_idx if ctx.has_expand else None
-        return (
-            scatter_quant_backward(grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        if ctx.packed and expand_idx is not None:
+            grad = fp8_dispatch_input_grad(grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows)
+        else:
+            grad = scatter_quant_backward(grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows)
+        return grad, None, None, None, None, None
 
 
 def fp8_scatter_quant(

@@ -407,7 +407,7 @@ FAMILIES = {
             'act_scale_like',
         ],
     ),
-    'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices']),
+    'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices', 'fp8_dispatch_input_grad']),
     'fp8_silu_mul_quant': dict(shapes=['moe_experts'], kernels=['fp8_silu_mul_fwd', 'fp8_silu_mul_bwd', 'fp8_silu_mul_gu_fwd', 'fp8_silu_mul_gu_bwd']),
     "fp8_weight_quant": dict(
         shapes=['weight_quant'],

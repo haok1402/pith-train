@@ -4,7 +4,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_dispatch_supported", "pack_fp8_dispatch", "scatter_quant"]
+__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_supported", "pack_fp8_dispatch", "scatter_quant"]
 
 
 def fp8_dispatch_supported(hidden_size: int) -> bool:
@@ -24,6 +24,17 @@ def pack_fp8_dispatch(source: torch.Tensor, indices: torch.Tensor, scales: torch
     """
     from pithtrain.kernels.fp8_scatter_quant_sm90 import pack_fp8_dispatch_sm90
     return pack_fp8_dispatch_sm90(source, indices, scales)
+
+
+def fp8_dispatch_input_grad(grad: torch.Tensor, rows: torch.Tensor, expand: torch.Tensor, num_src_rows: int) -> torch.Tensor:
+    """
+    On SM90, fuse the gather and BF16 scatter-add adjoint of packed dispatch. The contiguous
+    gradient is (padded grouped rows, hidden), with hidden a multiple of 1024. Contiguous int64
+    vectors rows and expand map each slot to its grouped row and deduplicated row. Return
+    a contiguous BF16 gradient (num_src_rows, hidden). Repeated destinations sum in any order.
+    """
+    from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_input_grad_sm90
+    return fp8_dispatch_input_grad_sm90(grad, rows, expand, num_src_rows)
 
 
 def scatter_quant(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: Optional[torch.Tensor] = None, padding_alignment: int = 128, group_counts: Optional[list[int]] = None) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, list[int], torch.Tensor]:

@@ -28,20 +28,57 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op, select_
 
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_v4, lds_b32, match_any, red_add_shared, st_b32, st_b64, sts_b32, ld_u8, ld_v2, st_u8, st_v2
+from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, barrier_expect_tx, barrier_wait, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_v4, lds_b32, match_any, red_add_shared, st_b32, st_b64, sts_b32, ld_u8, ld_v2, st_u8, st_v2, to_ir
 from pithtrain.kernels.fp8_e8m0_scale_sm90 import e8m0_scale_bf16x2, quantize_four_from_bits, reduce_bf16x2_amax4
 from pithtrain.kernels.fp8_rowwise_kmajor_sm90 import THREADS, TILE, RowwiseKmajor, fp8cast_rowwise_kmajor_sm90
 from pithtrain.kernels.fp8_scale_layout import mn_major_scale, mn_pad
 from pithtrain.kernels.host_transfer import get_pinned_buffer
 from pithtrain.kernels.token_scatter_sm90 import scatter_by_expert_sm90
 
-__all__ = ["Prep", "ScatterQuant", "scatter_quant_sm90", "supports_scatter_quant", "pack_fp8_dispatch_sm90"]
+__all__ = ["Prep", "ScatterQuant", "scatter_quant_sm90", "supports_scatter_quant", "pack_fp8_dispatch_sm90", "fp8_dispatch_input_grad_sm90"]
 
 PREP_THREADS = 512
 PREP_WARPS = PREP_THREADS // 32
 PREP_CHUNK = 2048  # token slots per prep CTA
 MAX_GROUPS = PREP_THREADS
 ALIGN = 128
+
+
+class DispatchInputGrad:
+    """
+    Each warp copies one grouped gradient row through shared memory and bulk-adds it to the
+    deduplicated receive row. Both the gather and the expansion adjoint share the same copy.
+    """
+
+    WARPS = 4
+
+    def __init__(self, width: int):
+        self.row_bytes = width * 2
+
+    @cute.jit
+    def __call__(self, grad: cute.Tensor, rows: cute.Tensor, expand: cute.Tensor, out: cute.Tensor, stream):
+        self.kernel(grad, rows, expand, out).launch(grid=[(rows.shape[0] + self.WARPS - 1) // self.WARPS, 1, 1], block=[32 * self.WARPS, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(self, grad: cute.Tensor, rows: cute.Tensor, expand: cute.Tensor, out: cute.Tensor):
+        tid, _, _ = cute.arch.thread_idx()
+        cta, _, _ = cute.arch.block_idx()
+        warp = tid // 32
+        slot = cta * self.WARPS + warp
+        smem = cutlass.memory.SmemAllocator()
+        barriers = smem.allocate(8 * self.WARPS, byte_alignment=8).toint()
+        data = smem.allocate(self.row_bytes * self.WARPS, byte_alignment=16).toint()
+        if tid % 32 == 0 and slot < rows.shape[0]:
+            barrier, tile = barriers + warp * 8, data + warp * self.row_bytes
+            src_row, dst_row = ld_b32(rows.iterator.toint() + Int64(slot) * 8, Int32(1), Int32(0)), ld_b32(expand.iterator.toint() + Int64(slot) * 8, Int32(1), Int32(0))
+            src, dst = grad.iterator.toint() + Int64(src_row) * self.row_bytes, out.iterator.toint() + Int64(dst_row) * self.row_bytes
+            asm(None, [to_ir(barrier, Int32)], "mbarrier.init.shared::cta.b64 [$0], 1;", "r", side_effects=True)
+            asm(None, [], "fence.mbarrier_init.release.cluster;", "", side_effects=True)
+            barrier_expect_tx(barrier, Int32(self.row_bytes))
+            asm(None, [to_ir(tile, Int32), to_ir(src, Int64), to_ir(barrier, Int32)], f"cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], {self.row_bytes}, [$2];", "r,l,r", side_effects=True)
+            barrier_wait(barrier, Int32(0))
+            asm(None, [to_ir(dst, Int64), to_ir(tile, Int32)], f"cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [$0], [$1], {self.row_bytes};", "l,r", side_effects=True)
+            asm(None, [], "cp.async.bulk.commit_group; cp.async.bulk.wait_group 0;", "", side_effects=True)
 
 
 class PackDispatch:
@@ -379,6 +416,24 @@ class ScatterQuant(RowwiseKmajor):
 
 
 COMPILED: dict = {}
+
+
+def fp8_dispatch_input_grad_sm90(grad: torch.Tensor, rows: torch.Tensor, expand: torch.Tensor, num_src_rows: int) -> torch.Tensor:
+    """
+    Accumulate BF16 grouped gradient rows once per expert slot into deduplicated token order.
+    The BF16 reductions may run in any order, as with scatter_add_.
+    """
+    width = grad.shape[1]
+    out = grad.new_zeros((num_src_rows, width))
+    if rows.numel():
+        key = ("dispatch_input_grad", width)
+        fn = COMPILED.get(key)
+        if fn is None:
+            matrix = lambda: fake(cutlass.BFloat16, (cute.sym_int(), width), (width, 1), 16)
+            vector = lambda: fake(Int64, (cute.sym_int(),), (1,), 8)
+            fn = COMPILED[key] = cute.compile(DispatchInputGrad(width), matrix(), vector(), vector(), matrix(), fake_stream(), options="--enable-tvm-ffi")
+        fn(grad, rows, expand, out)
+    return out
 
 
 class Scratch:
