@@ -62,7 +62,7 @@ def fp8_channels_as_rows(x_ch: torch.Tensor, x_ch_scale: torch.Tensor, num_rows:
     of num_rows rows and num_channels channels, as the a operand of fp8_gemm_nt with the channels
     as rows: (e4m3 (num_channels, num_rows), 1x128 scale (num_channels, num_rows / 128)). Views, no
     copy: SM90's K-major data as it lies, SM100's (num_rows, num_channels) data transposed (the
-    MN-major operand DeepGEMM's SM100 GEMM reads); strides are unspecified.
+    MN-major operand DeepGEMM's SM100 GEMM reads). Packed SM100 scales retain their int32 layout.
     """
     match ARCH_MAJOR:
         case 9:
@@ -110,10 +110,7 @@ def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight
     if quantized_grad is None:
         quantized_grad = fp8_quant_grad(grad_2d, packed=packed)
     grad_fp8, scale_grad, grad_t_fp8, scale_grad_t = quantized_grad
-    if packed and scale_grad.dtype == torch.float32:
-        # Dense SwiGLU reuses the grouped producer's pair of FP32 1x128 scales.
-        scale_grad, scale_grad_t = fp8_pack_dense_activation_scale(scale_grad), fp8_pack_dense_activation_scale(scale_grad_t)
-    elif ARCH_MAJOR == 10 and not packed and M and N and k:
+    if ARCH_MAJOR == 10 and not packed and M and N and k:
         scale_grad, scale_grad_t, scale_input_t = fp8_pack_dense_backward_scales(scale_grad, scale_grad_t, scale_input_t, k)
     grad_input = fp8_gemm_nt(grad_fp8, scale_grad, weight_t_fp8, scale_weight_t, M, k, grad_2d.device, grad_2d.dtype)
     if main_grad is not None:

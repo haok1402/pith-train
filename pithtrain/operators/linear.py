@@ -660,7 +660,9 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
             down_main_grad,
         )
         offsets = torch.full((1,), M, dtype=torch.int32, device=gate.device)
-        grad_gate, grad_up = fp8_silu_mul_bwd(grad_hidden, gate, up, offsets)
+        grad_gate, grad_up = fp8_silu_mul_bwd(
+            grad_hidden, gate, up, offsets, packed=input_scale_t.dtype == torch.int32
+        )
 
         input_grads = []
         for grad, activation, weight_t, scale_t, main_grad in (

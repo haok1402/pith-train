@@ -27,6 +27,7 @@ from pithtrain.kernels import (
     fp8_quant_swiglu,
     fp8_quant_weight,
     fp8_quant_weight_grouped,
+    fp8_silu_mul_bwd,
     fp8_wgrad,
     k_grouped_fp8_gemm,
     silu_mul_fwd,
@@ -670,3 +671,13 @@ def test_quantized_swiglu():
     for got, want in zip(actual, expected, strict=True):
         dtype = torch.uint8 if got.dtype == torch.float8_e4m3fn else got.dtype
         assert torch.equal(got.view(dtype), want.view(dtype))
+    if fp8_dense_scale_packing_supported():
+        grad = torch.randn_like(gate)
+        offsets = torch.full((1,), gate.shape[0], dtype=torch.int32, device=gate.device)
+        raw = fp8_silu_mul_bwd(grad, gate, up, offsets)
+        packed = fp8_silu_mul_bwd(grad, gate, up, offsets, packed=True)
+        for (data, scale, transposed, scale_t), (packed_data, packed_scale, packed_t, packed_scale_t) in zip(raw, packed, strict=True):  # fmt: skip
+            assert_fp8_equal(packed_data, data, "packed SwiGLU row data")
+            assert_fp8_equal(packed_t, transposed, "packed SwiGLU channel data")
+            assert torch.equal(packed_scale, fp8_pack_dense_activation_scale(scale))
+            assert torch.equal(packed_scale_t.T, fp8_pack_dense_activation_scale(scale_t.T))
