@@ -76,7 +76,24 @@ Pending.
 
 ### 4B
 
-Pending.
+**1.330× speedup** · Max loss gap 0.0173
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 9,991 | 13,290 |
+| MFU | 38.8% | 51.6% |
+| TFLOP/s/GPU | 383.9 | 510.6 |
+| Peak GiB, allocated / reserved | 106.53 / 128.88 | 100.79 / 120.38 |
+| GPUs | 1×8 | 1×8 |
+| CP degree | 4 | 4 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP4 head, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 2,048.
+- **FP8+DM recipe** — CP4 head, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 2,048.
+
+Slurm job `1689596` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Step 7 in job `1689592` recorded 11,125–11,413 → 13,732–14,020 GPU and host launches per rank. Attention fell from 2.84 to 1.93 s and remained 39% of the FP8 step. Linear GEMMs fell from 1.94 to 1.17 s. The BF16 head/CE and GDN each took 0.53 s in FP8, and quantization and packing took 0.17 s. Exposed FSDP fell from 58 to 51 ms, and GPU idle stayed below 1%.
 
 ### 9B
 
