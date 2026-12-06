@@ -82,12 +82,13 @@ def select_layout(M, N, K, num_sms):
 
 
 class WeightGradient:
-    def __init__(self, M, N, K, num_sms):
+    def __init__(self, M, N, K, num_sms, accumulate):
         layout = select_layout(M, N, K, num_sms)
         self.block_m, self.block_n, self.stages, cluster_m, cluster_n = layout
         self.num_m, self.num_n = divide_up(M, self.block_m), divide_up(N, self.block_n)
         self.num_k = divide_up(K, BLOCK_K)
         self.N, self.num_sms = N, num_sms
+        self.accumulate = accumulate
         self.cluster_size, self.multicast_a = cluster_m * cluster_n, cluster_n > 1
         self.uniform_scale = BLOCK_K % self.block_n == 0
         self.scale_columns = 1 if self.uniform_scale else 2
@@ -124,7 +125,7 @@ class WeightGradient:
         tiled_mma = cute.make_tiled_mma(cute.make_mma_atom(operation), (block_m // 64, 1, 1))
         layouts = (out_layout, grad_layout, activation_layout, grad_scale_layout)
         maps = (grad_map, activation_map, grad_scale_map, out_map)
-        kernel = self.kernel(tiled_mma, layouts, *maps, mActivationScale)
+        kernel = self.kernel(tiled_mma, layouts, *maps, mActivationScale, mOut)
         cluster = (self.cluster_size, 1, 1) if self.cluster_size > 1 else None
         grid, block = (self.num_sms, 1, 1), (self.math_threads + 128, 1, 1)
         launch = dict(grid=grid, block=block, cluster=cluster, smem=self.shared_bytes)
@@ -144,7 +145,7 @@ class WeightGradient:
         return make_tma_map(base, Float32, shape, [pitch], tile_shape)
 
     @cute.kernel
-    def kernel(self, tiled_mma: cute.TiledMma, layouts: tuple, grad: GridConstant[TensorMap], activation: GridConstant[TensorMap], grad_scale: GridConstant[TensorMap], out: GridConstant[TensorMap], mActivationScale: cute.Tensor):
+    def kernel(self, tiled_mma: cute.TiledMma, layouts: tuple, grad: GridConstant[TensorMap], activation: GridConstant[TensorMap], grad_scale: GridConstant[TensorMap], out: GridConstant[TensorMap], mActivationScale: cute.Tensor, mOut: cute.Tensor):
         tidx, _, _ = cute.arch.thread_idx()
         bx, _, _ = cute.arch.block_idx()
         warp = cute.arch.warp_idx()
@@ -182,7 +183,7 @@ class WeightGradient:
         else:
             regs = 248 if self.block_m == 64 else 232
             cute.arch.warpgroup_reg_alloc(regs)
-            self.compute_loop(tidx, warp, bx, tiled_mma, inputs, barriers, s_out, out, mActivationScale)
+            self.compute_loop(tidx, warp, bx, tiled_mma, inputs, barriers, s_out, out, mActivationScale, mOut)
 
     @cute.jit
     def prefetch_maps(self, grad, activation, grad_scale, out):
@@ -280,7 +281,7 @@ class WeightGradient:
                 stage, phase = self.advance_stage(stage, phase)
 
     @cute.jit
-    def compute_loop(self, tidx, warp, bx, tiled_mma, inputs, barriers, s_out, out, mActivationScale):
+    def compute_loop(self, tidx, warp, bx, tiled_mma, inputs, barriers, s_out, out, mActivationScale, mOut):
         s_grad, s_activation, s_grad_scale, s_activation_scale = inputs
         full, empty = barriers
         warpgroup_base = cute.arch.make_warp_uniform(warp // 4 * 128)
@@ -342,7 +343,7 @@ class WeightGradient:
                         scale_row_lo, scale_row_hi = select_(first, scale_lo, next_scale_lo), select_(first, scale_hi, next_scale_hi)
                     self.promote(accumulator, partial_flat, group, (scale_row_lo, scale_row_lo, scale_row_hi, scale_row_hi))
                 stage, phase = self.advance_stage(stage, phase)
-            self.store_tile(tidx, accumulator, s_out, out, tile_m, tile_n)
+            self.store_tile(tidx, accumulator, s_out, out, tile_m, tile_n, mOut)
             cute.arch.sync_warp()
 
     @cute.jit
@@ -353,7 +354,7 @@ class WeightGradient:
             accumulator[element_idx] = Float32(math.fma(product, scale, accumulator[element_idx].ir_value()))
 
     @cute.jit
-    def store_tile(self, tidx, accumulator, s_out, out, tile_m, tile_n):
+    def store_tile(self, tidx, accumulator, s_out, out, tile_m, tile_n, mOut):
         if tidx == 0:
             cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.barrier(barrier_id=2, number_of_threads=self.math_threads)
@@ -365,6 +366,14 @@ class WeightGradient:
             layout = cute.make_layout((2, 2), stride=(1, 8 * self.block_n))
             tile, values = cute.make_tensor(base, layout), cute.make_tensor(accumulator.iterator + group * 4, cute.make_layout((2, 2)))
             values.store(values.load() + Float32(0))
+            if cutlass.const_expr(self.accumulate):
+                global_row, global_col = tile_m * self.block_m + row_lo, tile_n * self.block_n + col_idx
+                for row in cutlass.range_constexpr(2):
+                    row_idx = global_row + 8 * row
+                    if row_idx < mOut.shape[0]:
+                        for col in cutlass.range_constexpr(2):
+                            if global_col + col < self.N:
+                                values[col, row] = mOut[row_idx, global_col + col] + values[col, row]
             cute.autovec_copy(values, tile)
         cute.arch.fence_view_async_shared()
         cute.arch.barrier(barrier_id=2, number_of_threads=self.math_threads)
@@ -374,15 +383,15 @@ class WeightGradient:
             cute.arch.cp_async_bulk_commit_group()
 
 
-def fp8_wgrad_sm90(grad, grad_scale, activation, activation_scale, out):
+def fp8_wgrad_sm90(grad, grad_scale, activation, activation_scale, out, accumulate):
     """
-    Write the fresh FP32 Hopper weight gradient with one scale product per K block.
+    Write or accumulate the FP32 Hopper weight gradient with one scale product per K block.
     """
     M, K = grad.shape
     N, num_sms = activation.shape[0], SM_COUNT
     grad_scale = to_mn_major(grad_scale)
     tensors = (grad, grad_scale, activation, activation_scale, out)
-    key = ("fp8_wgrad", M, N, K, num_sms, tuple(tensor.stride() for tensor in tensors))
+    key = ("fp8_wgrad", M, N, K, num_sms, accumulate, tuple(tensor.stride() for tensor in tensors))
     compiled = CACHE.get(key)
     if compiled is None:
         dtypes = (Float8E4M3FN, Float32, Float8E4M3FN, Float32, Float32)
@@ -394,7 +403,7 @@ def fp8_wgrad_sm90(grad, grad_scale, activation, activation_scale, out):
                 dims = tensor.shape
                 shape = tuple(cute.sym_int32() if size == 1 else size for size in dims)
                 operands.append(fake(dtype, shape, tensor.stride()))
-        operation = WeightGradient(M, N, K, num_sms)
+        operation = WeightGradient(M, N, K, num_sms, accumulate)
         compiled = cute.compile(operation, *operands, fake_stream(), options="--enable-tvm-ffi")
         CACHE[key] = compiled
     compiled(*tensors)
