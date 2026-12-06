@@ -116,7 +116,11 @@ def fp8_backward_into_main_grad(
     return grad_input
 
 
-@torch.library.custom_op("pithtrain::fp8_linear_bwd_into", mutates_args=("main_grad",))
+@torch.library.custom_op(
+    "pithtrain::fp8_linear_bwd_into",
+    mutates_args=("main_grad",),
+    tags=(torch.Tag.cudagraph_unsafe,),
+)
 def fp8_linear_bwd_into(
     grad_output: torch.Tensor,
     weight_t_fp8: torch.Tensor,
@@ -309,7 +313,11 @@ class FP8LinearMainGradFunc(torch.autograd.Function):
         return grad_input, None, None, None, None, None, None, None
 
 
-@torch.library.custom_op("pithtrain::fp8_delta_gate_bwd_into", mutates_args=("main_grad",))
+@torch.library.custom_op(
+    "pithtrain::fp8_delta_gate_bwd_into",
+    mutates_args=("main_grad",),
+    tags=(torch.Tag.cudagraph_unsafe,),
+)
 def fp8_delta_gate_bwd_into(
     grad: torch.Tensor,
     value: torch.Tensor,
