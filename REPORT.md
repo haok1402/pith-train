@@ -283,9 +283,35 @@ and weight scales and packing (65 ms). The 9B FP8 ring profile spent 230 ms more
 in attention and about 330 ms more in active CP NCCL than head exchange. GPU
 idle differed by 32 ms per rank. These are kernel times in the full recipes.
 
-### Proposed SM90 fusions
+### Delta-Matching backward opportunities on SM90
 
-The benchmark recipes use separate operations for the three fusion targets below.
+Delta-Matching recomputes the softmax backward correction from the same FP8
+Q/K/V/dO operands used in gradient computation. Conventional FP8 attention
+with the `sum(O * dO)` correction has no corresponding score-tile prepass.
+The direct SM90 path already reduces the matched correction inside its first
+backward pass. The D256 ring path exposes two additional opportunities.
+[Direct matched correction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/core.py#L158),
+[Ring matched correction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_ring.py#L148)
+
+- **Fold matched row-stat accumulation into the hop epilogue.** For the 64K
+  D256 ring at CP2/4/8, write the native per-hop numerator and mass reductions
+  directly into persistent FP32 `[B, Hq, Sq]` accumulators. Preserve tile and
+  hop order, causal and rectangular masks, full and back-half row offsets,
+  FP32 per-hop rounding, and the final clamped division. Require bitwise
+  equality to the current matched correction before running the gradient pass.
+  [SM90 partial reductions](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L213)
+- **Reuse the prepass KV packets in the gradient pass.** Keep received E4M3FN
+  K/V codes and FP32 block scales in hop order during the matched correction
+  scan, within a bounded workspace, so D256 gradient computation can reuse
+  them without a second KV rotation. The gradient pass still starts after the
+  matched rows are finalized and still returns dK/dV through the FP32 gradient
+  ring. Require bitwise equality for the matched rows and final BF16 gradients.
+  [Current SM90 ring backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L148)
+
+### Other FP8 attention fusions on SM90
+
+These producer and gradient fusions also apply to conventional FP8 attention.
+The specifications below use Delta-Matching's formats and rounding contracts.
 
 - **GQA dK/dV backward epilogue.** Fold D256 4:1 and 6:1 head groups before
   writing out BF16 `[B, Sk, Hkv, 256]`. Cover 4K batches, full 64K head exchange,
