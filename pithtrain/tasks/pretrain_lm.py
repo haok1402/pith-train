@@ -221,7 +221,9 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
             counts.append((labels != -100).sum())
         training.current_microbatch = None
 
-        totals = torch.stack((torch.stack(losses).sum().double(), torch.stack(counts).sum().double()))
+        totals = torch.stack(
+            (torch.stack(losses).sum().double(), torch.stack(counts).sum().double())
+        )
         group = None
 
     torch.distributed.all_reduce(totals, group=group)

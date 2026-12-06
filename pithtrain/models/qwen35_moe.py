@@ -51,7 +51,12 @@ from pithtrain.operators.token_scatter import (
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 from pithtrain.pipeline.layout import layer_ids
 
-__all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextModel", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"]
+__all__ = [
+    "Qwen35MoeGatedDeltaNet",
+    "Qwen35MoeTextModel",
+    "Qwen35MoeTextStage",
+    "Qwen35MoeTopKRouter",
+]
 
 
 def document_positions(cu_seqlens: torch.Tensor, S: int) -> torch.Tensor:
@@ -733,7 +738,10 @@ class Qwen35MoeDecoderLayer(nn.Module):
         packed = None
         if (dispatch := routing.dispatch_splits) is not None:
             tokens, packed = all_to_all_autograd(
-                tokens, dispatch.output_splits, dispatch.input_splits, group,
+                tokens,
+                dispatch.output_splits,
+                dispatch.input_splits,
+                group,
                 payload=routing.dispatch_payload,
             )
         outputs = self.forward_stage3(
