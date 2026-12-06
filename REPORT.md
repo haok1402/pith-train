@@ -77,7 +77,7 @@ Slurm job `1689493` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** — Pending.
+- **FP8+DM profile** — Step 7 in job `1689583` recorded 20,702 → 28,977 GPU and host launches per rank. Linear GEMMs fell from 4.42 to 2.92 s, attention fell from 199 to 125 ms, and exposed FSDP fell from 474 to 239 ms. FP8 spent 352 ms in quantization and packing, 299 ms in GDN/conv, and 247 ms in the BF16 head/CE. GPU idle rose from 24 to 40 ms.
 
 ## 64K context parallelism
 
