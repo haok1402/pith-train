@@ -30,7 +30,7 @@ Peak memory is the maximum across ranks and the two runs for each precision.
 
 Slurm job `1690652` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** — Pending.
+- **FP8+DM profile** — Step 7 in job `1690651` recorded 1,742 → 2,540 GPU kernels and 1,742 → 2,036 host launches per rank, including 18 FP8 CUDA graph replays. Linear GEMMs fell from 142 to 86 ms and attention fell from 39 to 26 ms. The BF16 head/CE and GDN/conv still took 78 and 77 ms in FP8, each about 21% of the step. Quantization and packing took 31 ms and GPU idle was about 12 ms in both arms.
 
 ### 2B
 
@@ -51,7 +51,7 @@ Slurm job `1690652` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 Slurm job `1690540` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** — Pending.
+- **FP8+DM profile** — Step 7 in job `1690541` recorded 3,670 → 2,453 GPU kernels and host launches per rank as the FP8 microbatch increased from 4 to 8. Linear GEMMs fell from 378 to 213 ms and attention fell from 41 to 27 ms. The BF16 head/CE stayed at 148 ms and represented 24% of the FP8 step. FP8 spent 81 ms in GDN/conv and 43 ms in quantization and packing. GPU idle fell from 17 to 12 ms.
 
 ### 4B
 
@@ -141,7 +141,7 @@ Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 Slurm job `1690604` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** — Pending.
+- **FP8+DM profile** — Step 7 in job `1690605` recorded 4,615 → 7,463–7,823 GPU kernels and host launches per rank. Attention fell from 998 to 720 ms and remained 42% of the FP8 step. Linear GEMMs fell from 272 to 167 ms. FP8 spent 266 ms in GDN/conv, 216 ms in the BF16 head/CE, 58 ms in quantization and packing and 22 ms in casts and copies. Active CP NCCL fell from 129 to 126 ms, while GPU idle rose from 20 to 23 ms.
 
 #### Head exchange
 
