@@ -224,7 +224,7 @@ Pending.
 
 ### Delta-Matching extensions
 
-- **Delta-Matching · Q/K normalization and RoPE into INT-scale FP8 producers.** Fuse Q/K RMSNorm
+- **Delta-Matching · Q/K normalization and RoPE into FP8 producers.** Fuse Q/K RMSNorm
   and 64-channel partial RoPE with D256 E4M3 quantization for BSHD inputs. Emit identical codes
   and FP32 per-32-token scales, preserving the existing BF16 rounding, global per-head K center
   and Q scale. Reference the staged Qwen attention and Delta-Matching `quant_qkv`.
