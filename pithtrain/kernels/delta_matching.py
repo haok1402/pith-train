@@ -2,6 +2,8 @@
 Dispatch the Delta-Matching attention used by the Qwen3.5 training recipes.
 """
 
+from types import SimpleNamespace
+
 import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
@@ -28,16 +30,27 @@ def delta_matching_supported(head_dim: int, sequence: int) -> bool:
 
 def delta_matching_external_attention(cp_size: int):
     """
-    Load upstream matched attention on Hopper and for a zigzag context-parallel group.
+    Load upstream matched attention for a zigzag context-parallel group.
     """
-    if ARCH_MAJOR != 9 and cp_size == 1:
+    if cp_size == 1:
         return None
     from delta_matching.context_parallel import matched_attention
 
     return matched_attention
 
 
-def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
+class DeltaMatchingState:
+    """
+    Capture the pinned upstream autograd function's state for the dispatcher boundary.
+    """
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None:
+        self.saved_tensors = tensors
+
+
+def delta_matching_fwd(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
     """
     Causal attention with BF16 BSHD inputs and grouped query heads on SM90 (head dim 128 or
     256) and SM100 (head dim 256). Returns a new BF16 BSHD output and the matched backward's
@@ -46,9 +59,13 @@ def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tens
     """
     match ARCH_MAJOR:
         case 9:
-            from pithtrain.kernels.delta_matching_fwd_sm90 import delta_matching_fwd_sm90
-            out, lse, q8, qs, qt, k8, ks, kt, v8, vs = delta_matching_fwd_sm90(query, key, value, query.shape[-1] ** -0.5)
-            return out, q8, qs, k8, ks, v8, vs, kt, qt, lse.view(query.shape[0], query.shape[2], query.shape[1])
+            from delta_matching import attn
+
+            ctx = DeltaMatchingState()
+            q, k, v = (tensor.transpose(1, 2) for tensor in (query, key, value))
+            attn._DMAttn.forward(ctx, q, k, v, True, "matched")
+            q8, qs, k8, ks, v8, vs, kt, qt, output, lse = ctx.saved_tensors
+            return output, q8, qs, k8, ks, v8, vs, kt, qt, lse
         case 10:
             from pithtrain.kernels.delta_matching_sm100 import delta_matching_fwd_sm100
             return delta_matching_fwd_sm100(query, key, value)
@@ -80,7 +97,9 @@ def delta_matching_fwd_fake(query: torch.Tensor, key: torch.Tensor, value: torch
     return [*output, lse]
 
 
-def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def delta_matching_bwd(
+    grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Matched causal backward. Consumes BF16 BSHD output gradient and the FP8 operands,
     scales, transposes and logsumexp from delta_matching_fwd. Returns BF16 BSHD dQ, dK and dV
@@ -88,11 +107,18 @@ def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) 
     """
     match ARCH_MAJOR:
         case 9:
-            from pithtrain.kernels.delta_matching_bwd_sm90 import delta_matching_bwd_prepare_sm90, delta_matching_bwd_sm90
-            q8, qs, k8, ks, v8, vs, kt, qt, lse = state
-            sm90_state = lse.flatten(0, 1), q8, qs, qt, k8, ks, kt, v8, vs
-            backward_state = delta_matching_bwd_prepare_sm90(grad_out, sm90_state)
-            return delta_matching_bwd_sm90(grad_out, sm90_state, backward_state, grad_out.shape[-1] ** -0.5)
+            from delta_matching import attn
+
+            batch, sequence, heads, width = grad_out.shape
+            ctx = SimpleNamespace(
+                dims=(batch, heads, sequence, width),
+                hk=state[2].shape[0] // batch,
+                causal=True,
+                delta_mode="matched",
+                saved_tensors=(*state[:-1], None, state[-1]),
+            )
+            dq, dk, dv = attn._DMAttn.backward(ctx, grad_out)[:3]
+            return dq.transpose(1, 2), dk.transpose(1, 2), dv.transpose(1, 2)
         case 10:
             from pithtrain.kernels.delta_matching_sm100 import delta_matching_bwd_sm100
             return delta_matching_bwd_sm100(grad_out, state)
