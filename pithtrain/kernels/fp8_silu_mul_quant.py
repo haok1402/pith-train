@@ -73,7 +73,7 @@ def fp8_silu_mul_gu_fwd(gu: torch.Tensor, grouped_mm_offs: torch.Tensor, layout:
     fp8_silu_mul_fwd(gu[:, :N].contiguous(), gu[:, N:].contiguous(), grouped_mm_offs) of a fused
     gate_up output gu: bf16 (M, 2N) contiguous, halves concatenated (not interleaved), not modified.
     Returns the 4-tuple for the (M, N) h. A single-layout request returns None for the other
-    operand and scale. SM90 writes only the requested layout; SM100 computes both internally.
+    operand and scale. Both architectures write only the requested layouts.
     """
     check_gate_up(gu, grouped_mm_offs)
     match ARCH_MAJOR:
@@ -82,12 +82,7 @@ def fp8_silu_mul_gu_fwd(gu: torch.Tensor, grouped_mm_offs: torch.Tensor, layout:
             return fp8_silu_mul_gu_fwd_sm90(gu, grouped_mm_offs, layout)
         case 10:
             from pithtrain.kernels.fp8_silu_mul_quant_sm100 import fp8_silu_mul_gu_fwd_sm100
-            out = fp8_silu_mul_gu_fwd_sm100(gu, grouped_mm_offs)
-            if layout == "rowwise":
-                return (*out[:2], None, None)
-            if layout == "kmajor":
-                return (None, None, *out[2:])
-            return out
+            return fp8_silu_mul_gu_fwd_sm100(gu, grouped_mm_offs, layout)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 

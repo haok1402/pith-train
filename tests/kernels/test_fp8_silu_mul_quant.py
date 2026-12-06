@@ -40,9 +40,9 @@ def test_fp8_silu_mul_quant(case: dict) -> None:
         "fp8_silu_mul_quant",
         keep=lambda c: (
             c["model"] == "qwen3.5-35b-a3b"
-            and c["axes"]["ep"] in (4, 8)
+            and c["axes"]["ep"] in (4, 8, 16)
             and c["axes"]["T"] == 4096
-            and c["axes"]["routing"] == "lognormal"
+            and c["axes"]["routing"] in ("lognormal", "balanced")
         ),
     ),
 )

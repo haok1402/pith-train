@@ -249,7 +249,7 @@ def swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_
 
 
 @functools.cache
-def build_kernel(mode, N):
+def build_kernel(mode, N, layout):
     """
     The compiled kernel of mode (fwd | gu_fwd | bwd | gu_bwd_pair | gu_bwd_run | gu_bwd_sel) for
     width N, with its launch facts (persistent, column tiles, occupancy, ranges per row block).
@@ -264,6 +264,7 @@ def build_kernel(mode, N):
     is_bwd = mode in ("bwd", "gu_bwd_pair", "gu_bwd_run", "gu_bwd_sel")
     is_select = mode == "gu_bwd_sel"
     is_pair = mode in ("bwd", "gu_bwd_pair", "gu_bwd_run")
+    write_row, write_col = layout != "kmajor", layout != "rowwise"
     IN_WIDTH = 2 * N if is_gu else N
     UP_OFFSET = N if is_gu else 0
     K = 2 * N if mode in ("gu_bwd_pair", "gu_bwd_run", "gu_bwd_sel") else N  # output width
@@ -309,63 +310,73 @@ def build_kernel(mode, N):
             is_out_full = is_full and "olim" not in overrides
             scale_lane = overrides.get("slane", 0)
             # |x| maxima on bf16x2 pairs; accumulators start at 0 so NaN is ignored
-            row_amax, col_amax = txl.alloc_local([ROWS_PER_THREAD], "uint32"), txl.alloc_local([4], "uint32")
-            for k in range(4):
-                txl.assign(col_amax[k], txl.uint32(0))
-            for i in range(ROWS_PER_THREAD):
-                txl.assign(row_amax[i], txl.uint32(0))
+            row_amax = txl.alloc_local([ROWS_PER_THREAD], "uint32") if write_row else None
+            col_amax = txl.alloc_local([4], "uint32") if write_col else None
+            if write_col:
                 for k in range(4):
-                    txl.ptx["max.xorsign.abs.bf16x2"](row_amax[i], row_amax[i], words[i * 4 + k])
-                    txl.ptx["max.xorsign.abs.bf16x2"](col_amax[k], col_amax[k], words[i * 4 + k])
+                    txl.assign(col_amax[k], txl.uint32(0))
             for i in range(ROWS_PER_THREAD):
-                txl.assign(row_amax[i], txl.bitwise_and(row_amax[i], txl.uint32(ABS2)))
-            for k in range(4):
-                txl.assign(col_amax[k], txl.bitwise_and(col_amax[k], txl.uint32(ABS2)))
-            # column partials of this warp (rows row0 and row0 ^ 1 of each 32-row band)
-            for k in range(4):
-                txl.ptx.shfl_sync.bfly.b32(peer, col_amax[k], txl.uint32(16), txl.uint32(31), txl.uint32(FULL))
-                txl.ptx.max.bf16x2(col_amax[k], col_amax[k], peer)
-            with txl.if_(lane < 16), txl.then_():
-                txl.ptx.st.shared.v4.b32(s_col_amax.ptr_to([buf_idx, out_idx, warp, col_group * 4]), col_amax[0], col_amax[1], col_amax[2], col_amax[3])
-            # row maxima: fold the two column parities, two rows per bf16x2 word
-            row_amax_pairs = txl.alloc_local([ROWS_PER_THREAD // 2], "uint32")
-            for pair_idx in (range(ROWS_PER_THREAD // 2) if "rw" not in overrides else []):
-                amax_lo, amax_hi = txl.local_scalar("uint32"), txl.local_scalar("uint32")
-                txl.ptx["prmt.b32"](amax_lo, row_amax[2 * pair_idx], row_amax[2 * pair_idx + 1], txl.uint32(0x5410))
-                txl.ptx["prmt.b32"](amax_hi, row_amax[2 * pair_idx], row_amax[2 * pair_idx + 1], txl.uint32(0x7632))
-                txl.ptx.max.bf16x2(row_amax_pairs[pair_idx], amax_lo, amax_hi)
-            for pair_idx in (range(ROWS_PER_THREAD // 2) if "rw" not in overrides else []):
-                for lane_mask in (1, 2, 4, 8):
-                    txl.ptx.shfl_sync.bfly.b32(peer, row_amax_pairs[pair_idx], txl.uint32(lane_mask), txl.uint32(31), txl.uint32(FULL))
-                    txl.ptx.max.bf16x2(row_amax_pairs[pair_idx], row_amax_pairs[pair_idx], peer)
-            if "rw" in overrides:
-                for pair_idx in range(ROWS_PER_THREAD // 2):
-                    txl.assign(row_amax_pairs[pair_idx], overrides["rw"][pair_idx])
+                if write_row:
+                    txl.assign(row_amax[i], txl.uint32(0))
+                for k in range(4):
+                    if write_row:
+                        txl.ptx["max.xorsign.abs.bf16x2"](row_amax[i], row_amax[i], words[i * 4 + k])
+                    if write_col:
+                        txl.ptx["max.xorsign.abs.bf16x2"](col_amax[k], col_amax[k], words[i * 4 + k])
+            if write_row:
+                for i in range(ROWS_PER_THREAD):
+                    txl.assign(row_amax[i], txl.bitwise_and(row_amax[i], txl.uint32(ABS2)))
+            if write_col:
+                for k in range(4):
+                    txl.assign(col_amax[k], txl.bitwise_and(col_amax[k], txl.uint32(ABS2)))
+            if write_col:
+                # column partials of this warp (rows row0 and row0 ^ 1 of each 32-row band)
+                for k in range(4):
+                    txl.ptx.shfl_sync.bfly.b32(peer, col_amax[k], txl.uint32(16), txl.uint32(31), txl.uint32(FULL))
+                    txl.ptx.max.bf16x2(col_amax[k], col_amax[k], peer)
+                with txl.if_(lane < 16), txl.then_():
+                    txl.ptx.st.shared.v4.b32(s_col_amax.ptr_to([buf_idx, out_idx, warp, col_group * 4]), col_amax[0], col_amax[1], col_amax[2], col_amax[3])
+            if write_row:
+                # row maxima: fold the two column parities, two rows per bf16x2 word
+                row_amax_pairs = txl.alloc_local([ROWS_PER_THREAD // 2], "uint32")
+                for pair_idx in (range(ROWS_PER_THREAD // 2) if "rw" not in overrides else []):
+                    amax_lo, amax_hi = txl.local_scalar("uint32"), txl.local_scalar("uint32")
+                    txl.ptx["prmt.b32"](amax_lo, row_amax[2 * pair_idx], row_amax[2 * pair_idx + 1], txl.uint32(0x5410))
+                    txl.ptx["prmt.b32"](amax_hi, row_amax[2 * pair_idx], row_amax[2 * pair_idx + 1], txl.uint32(0x7632))
+                    txl.ptx.max.bf16x2(row_amax_pairs[pair_idx], amax_lo, amax_hi)
+                for pair_idx in (range(ROWS_PER_THREAD // 2) if "rw" not in overrides else []):
+                    for lane_mask in (1, 2, 4, 8):
+                        txl.ptx.shfl_sync.bfly.b32(peer, row_amax_pairs[pair_idx], txl.uint32(lane_mask), txl.uint32(31), txl.uint32(FULL))
+                        txl.ptx.max.bf16x2(row_amax_pairs[pair_idx], row_amax_pairs[pair_idx], peer)
+                if "rw" in overrides:
+                    for pair_idx in range(ROWS_PER_THREAD // 2):
+                        txl.assign(row_amax_pairs[pair_idx], overrides["rw"][pair_idx])
             txl.ptx.bar.sync(txl.uint32(0), txl.uint32(THREADS))
 
-            # 64 reducer threads: one bf16x2 column pair each
-            with txl.if_(tidx < BLOCK // 2), txl.then_():
-                acc_amax = txl.local_scalar("uint32")
-                warp_amax = txl.alloc_local([WARPS], "uint32")
-                for warp_idx in range(WARPS):
-                    txl.ptx.ld.shared.b32(warp_amax[warp_idx], s_col_amax.ptr_to([buf_idx, out_idx, warp_idx, tidx]))
-                txl.assign(acc_amax, warp_amax[0])
-                for warp_idx in range(1, WARPS):
-                    txl.ptx.max.bf16x2(acc_amax, acc_amax, warp_amax[warp_idx])
-                scale_lo, rcp_lo = scale_rcp(lo_f32(acc_amax))
-                scale_hi, rcp_hi = scale_rcp(hi_f32(acc_amax))
-                scale_lo_reg, scale_hi_reg = txl.local_scalar("float32"), txl.local_scalar("float32")
-                txl.assign(scale_lo_reg, scale_lo)
-                txl.assign(scale_hi_reg, scale_hi)
-                txl.ptx.st.shared.v2.f32(s_col_rcp.ptr_to([buf_idx, out_idx, 2 * tidx]), rcp_lo, rcp_hi)
-                if out_limit % 2 == 0:
-                    with txl.if_(reducer_col < out_limit), txl.then_():
-                        txl.ptx.st.global_.v2.f32(col_scale.ptr_to([row_block, reducer_col]), scale_lo_reg, scale_hi_reg)
-                else:
-                    with txl.if_(reducer_col < out_limit), txl.then_():
-                        txl.ptx.st.global_.f32(col_scale.ptr_to([row_block, reducer_col]), scale_lo_reg)
-                    with txl.if_(reducer_col + 1 < out_limit), txl.then_():
-                        txl.ptx.st.global_.f32(col_scale.ptr_to([row_block, reducer_col + 1]), scale_hi_reg)
+            if write_col:
+                # 64 reducer threads: one bf16x2 column pair each
+                with txl.if_(tidx < BLOCK // 2), txl.then_():
+                    acc_amax = txl.local_scalar("uint32")
+                    warp_amax = txl.alloc_local([WARPS], "uint32")
+                    for warp_idx in range(WARPS):
+                        txl.ptx.ld.shared.b32(warp_amax[warp_idx], s_col_amax.ptr_to([buf_idx, out_idx, warp_idx, tidx]))
+                    txl.assign(acc_amax, warp_amax[0])
+                    for warp_idx in range(1, WARPS):
+                        txl.ptx.max.bf16x2(acc_amax, acc_amax, warp_amax[warp_idx])
+                    scale_lo, rcp_lo = scale_rcp(lo_f32(acc_amax))
+                    scale_hi, rcp_hi = scale_rcp(hi_f32(acc_amax))
+                    scale_lo_reg, scale_hi_reg = txl.local_scalar("float32"), txl.local_scalar("float32")
+                    txl.assign(scale_lo_reg, scale_lo)
+                    txl.assign(scale_hi_reg, scale_hi)
+                    txl.ptx.st.shared.v2.f32(s_col_rcp.ptr_to([buf_idx, out_idx, 2 * tidx]), rcp_lo, rcp_hi)
+                    if out_limit % 2 == 0:
+                        with txl.if_(reducer_col < out_limit), txl.then_():
+                            txl.ptx.st.global_.v2.f32(col_scale.ptr_to([row_block, reducer_col]), scale_lo_reg, scale_hi_reg)
+                    else:
+                        with txl.if_(reducer_col < out_limit), txl.then_():
+                            txl.ptx.st.global_.f32(col_scale.ptr_to([row_block, reducer_col]), scale_lo_reg)
+                        with txl.if_(reducer_col + 1 < out_limit), txl.then_():
+                            txl.ptx.st.global_.f32(col_scale.ptr_to([row_block, reducer_col + 1]), scale_hi_reg)
 
             def pack_u16x2(quant, lo_idx, hi_idx):
                 return txl.bitwise_or(txl.cast(quant[lo_idx], "uint32"), txl.shift_left(txl.cast(quant[hi_idx], "uint32"), txl.uint32(16)))
@@ -391,33 +402,35 @@ def build_kernel(mode, N):
                         with txl.if_(out_col + sub < out_limit), txl.then_():
                             txl.ptx.st.global_.b8(dst.ptr_to([row, out_col + sub]), txl.cast(byte, "uint8"))
 
-            # row blocks, while the reducers finish the column scales
-            for i in range(ROWS_PER_THREAD):
-                row = row_base + ROW_STRIDE * i
-                amax_word = row_amax_pairs[i // 2]
-                row_scale_value, row_rcp = scale_rcp(lo_f32(amax_word) if i % 2 == 0 else hi_f32(amax_word))
-                row_rcp_bf16x2 = txl.local_scalar("uint32")
-                txl.ptx["prmt.b32"](row_rcp_bf16x2, txl.reinterpret(row_rcp, ty="uint32"), txl.reinterpret(row_rcp, ty="uint32"), txl.uint32(0x7632))
-                with txl.if_(col_group == scale_lane if scale_ok is None else txl.And(col_group == scale_lane, scale_ok)), txl.then_():
-                    txl.ptx.st.global_.f32(row_scale.ptr_to([row, scale_block]), row_scale_value)
-                row_quant = txl.alloc_local([4], "uint16")
-                for k in range(4):
-                    quantize_bf16x2(row_quant[k], words[i * 4 + k], row_rcp_bf16x2)
-                store_fp8x8(row_fp8, row, row_quant)
+            if write_row:
+                # row blocks, while the reducers finish the column scales
+                for i in range(ROWS_PER_THREAD):
+                    row = row_base + ROW_STRIDE * i
+                    amax_word = row_amax_pairs[i // 2]
+                    row_scale_value, row_rcp = scale_rcp(lo_f32(amax_word) if i % 2 == 0 else hi_f32(amax_word))
+                    row_rcp_bf16x2 = txl.local_scalar("uint32")
+                    txl.ptx["prmt.b32"](row_rcp_bf16x2, txl.reinterpret(row_rcp, ty="uint32"), txl.reinterpret(row_rcp, ty="uint32"), txl.uint32(0x7632))
+                    with txl.if_(col_group == scale_lane if scale_ok is None else txl.And(col_group == scale_lane, scale_ok)), txl.then_():
+                        txl.ptx.st.global_.f32(row_scale.ptr_to([row, scale_block]), row_scale_value)
+                    row_quant = txl.alloc_local([4], "uint16")
+                    for k in range(4):
+                        quantize_bf16x2(row_quant[k], words[i * 4 + k], row_rcp_bf16x2)
+                    store_fp8x8(row_fp8, row, row_quant)
             txl.ptx.bar.sync(txl.uint32(0), txl.uint32(THREADS))
 
-            col_rcp = txl.alloc_local([8], "uint32")
-            txl.ptx.ld.shared.v4.b32(col_rcp[0], col_rcp[1], col_rcp[2], col_rcp[3], s_col_rcp.ptr_to([buf_idx, out_idx, col_group * 8]))
-            txl.ptx.ld.shared.v4.b32(col_rcp[4], col_rcp[5], col_rcp[6], col_rcp[7], s_col_rcp.ptr_to([buf_idx, out_idx, col_group * 8 + 4]))
-            col_rcp_bf16x2 = txl.alloc_local([4], "uint32")
-            for k in range(4):
-                txl.ptx["prmt.b32"](col_rcp_bf16x2[k], col_rcp[2 * k], col_rcp[2 * k + 1], txl.uint32(0x7632))
-            for i in range(ROWS_PER_THREAD):
-                row = row_base + ROW_STRIDE * i
-                col_quant = txl.alloc_local([4], "uint16")
+            if write_col:
+                col_rcp = txl.alloc_local([8], "uint32")
+                txl.ptx.ld.shared.v4.b32(col_rcp[0], col_rcp[1], col_rcp[2], col_rcp[3], s_col_rcp.ptr_to([buf_idx, out_idx, col_group * 8]))
+                txl.ptx.ld.shared.v4.b32(col_rcp[4], col_rcp[5], col_rcp[6], col_rcp[7], s_col_rcp.ptr_to([buf_idx, out_idx, col_group * 8 + 4]))
+                col_rcp_bf16x2 = txl.alloc_local([4], "uint32")
                 for k in range(4):
-                    quantize_bf16x2(col_quant[k], words[i * 4 + k], col_rcp_bf16x2[k])
-                store_fp8x8(col_fp8, row, col_quant)
+                    txl.ptx["prmt.b32"](col_rcp_bf16x2[k], col_rcp[2 * k], col_rcp[2 * k + 1], txl.uint32(0x7632))
+                for i in range(ROWS_PER_THREAD):
+                    row = row_base + ROW_STRIDE * i
+                    col_quant = txl.alloc_local([4], "uint16")
+                    for k in range(4):
+                        quantize_bf16x2(col_quant[k], words[i * 4 + k], col_rcp_bf16x2[k])
+                    store_fp8x8(col_fp8, row, col_quant)
 
     def tile_coords(tile, col_group, row0):
         if f"{mode}:{N}" in CFG["signed"] or mode in CFG["signed"]:
@@ -914,7 +927,24 @@ def build_kernel(mode, N):
     FP8_SHAPE, SCALE_SHAPE, COL_SCALE_SHAPE = (var_M, K), (var_M, NUM_OUT_BLOCKS), (var_MB, K)
     kernel_attrs = txl.cuda.KernelAttributes(min_blocks_per_sm=OCCUPANCY) if is_persistent else None
 
-    if mode in ("fwd", "gu_fwd"):
+    if mode in ("fwd", "gu_fwd") and layout != "both":
+        scale_shape = SCALE_SHAPE if write_row else COL_SCALE_SHAPE
+
+        @txl.kernel()
+        def kern(
+            g: tensor_arg("bfloat16", (var_M, IN_WIDTH)),
+            u: tensor_arg("bfloat16", (var_M, IN_WIDTH)),
+            q: tensor_arg("float8_e4m3fn", FP8_SHAPE),
+            s: tensor_arg("float32", scale_shape),
+            M: var_M,
+            MB: var_MB,
+            G: txl.int32,
+        ):
+            txl.device_entry(launch=txl.cuda.LaunchConfig(grid=G, block=WARPS * 32), kernel_attrs=kernel_attrs)
+            outputs = (q, s, None, None) if write_row else (None, None, q, s)
+            body(None, g, u, [outputs], MB, G)
+
+    elif mode in ("fwd", "gu_fwd"):
 
         @txl.kernel()
         def kern(
@@ -989,8 +1019,8 @@ def persistent_grid(num_tiles, occupancy, num_sms):
     return min(num_tiles, capacity)
 
 
-def launch(mode, N, M, device, *args):
-    fn, is_persistent, num_col_tiles, occupancy, num_run_ranges = build_kernel(mode, N)
+def launch(mode, N, M, device, *args, layout="both"):
+    fn, is_persistent, num_col_tiles, occupancy, num_run_ranges = build_kernel(mode, N, layout)
     MB = M // BLOCK
     G = persistent_grid(MB * num_col_tiles, occupancy, device_sm_count(device.index)) if is_persistent else MB * num_col_tiles
     if num_run_ranges:
@@ -1034,15 +1064,21 @@ def fp8_silu_mul_bwd_sm100(dh, g, u, grouped_mm_offs):
     return grad_gate_out, grad_up_out
 
 
-def fp8_silu_mul_gu_fwd_sm100(gu, grouped_mm_offs):
+def fp8_silu_mul_gu_fwd_sm100(gu, grouped_mm_offs, layout="both"):
     """
-    SM100 fp8_silu_mul_gu_fwd; grouped_mm_offs is unused (groups are 128-row aligned).
+    SM100 fp8_silu_mul_gu_fwd, writing only the requested layouts. grouped_mm_offs is unused
+    because groups are 128-row aligned.
     """
     M, N = gu.shape[0], gu.shape[1] // 2
-    out = empty_quant(M, N, gu.device)
-    if M == 0 or N == 0:
-        return out
-    launch("gu_fwd", N, M, gu.device, gu, gu, *out)
+    if layout == "both":
+        out = empty_quant(M, N, gu.device)
+    else:
+        fp8 = torch.empty((M, N), dtype=torch.float8_e4m3fn, device=gu.device)
+        scale_shape = (M, cdiv(N, BLOCK)) if layout == "rowwise" else (M // BLOCK, N)
+        scale = torch.empty(scale_shape, dtype=torch.float32, device=gu.device)
+        out = (fp8, scale, None, None) if layout == "rowwise" else (None, None, fp8, scale)
+    if M and N:
+        launch("gu_fwd", N, M, gu.device, gu, gu, *(tensor for tensor in out if tensor is not None), layout=layout)
     return out
 
 
