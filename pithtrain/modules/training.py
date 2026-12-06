@@ -245,7 +245,7 @@ class TrainingCfg(SlottedDefault):
 
     fp8_attention: bool = False
     """
-    Use causal FP8 Delta-Matching for dense Qwen3.5 full attention at CP=1.
+    Use causal FP8 Delta-Matching for dense Qwen3.5 full attention, including zigzag CP.
     """
 
     init_std: float = 0.02
