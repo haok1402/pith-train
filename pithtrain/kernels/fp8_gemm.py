@@ -11,7 +11,7 @@ from pithtrain.kernels.arch import ARCH_MAJOR
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act
 from pithtrain.kernels.fp8_rowwise_kmajor import fp8cast_rowwise_kmajor
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_grad
-from pithtrain.kernels.fp8_wgrad import fp8_wgrad
+from pithtrain.kernels.fp8_wgrad import fp8_pack_dense_backward_scales, fp8_wgrad
 
 __all__ = ["fp8_channels_as_rows", "fp8_dense_scale_packing_supported", "fp8_pack_dense_weight_scale", "fp8_pack_dense_activation_scale", "fp8_gemm_fwd", "fp8_gemm_bwd", "fp8_fused_experts_supported", "fp8_gemm_nt", "fp8_grouped_wgrad_empty", "fp8_grouped_gemm", "k_grouped_fp8_gemm", "k_grouped_safe_size", "fp8_group_indices", "fp8_quant_grouped"]
 
@@ -108,6 +108,8 @@ def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight
     if quantized_grad is None:
         quantized_grad = fp8_quant_grad(grad_2d)
     grad_fp8, scale_grad, grad_t_fp8, scale_grad_t = quantized_grad
+    if ARCH_MAJOR == 10 and M and N and k:
+        scale_grad, scale_grad_t, scale_input_t = fp8_pack_dense_backward_scales(scale_grad, scale_grad_t, scale_input_t, k)
     grad_input = fp8_gemm_nt(grad_fp8, scale_grad, weight_t_fp8, scale_weight_t, M, k, grad_2d.device, grad_2d.dtype)
     if main_grad is not None:
         fp8_wgrad(grad_t_fp8, scale_grad_t, input_t_fp8, scale_input_t, main_grad, accumulate)
