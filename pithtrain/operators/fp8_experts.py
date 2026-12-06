@@ -31,6 +31,7 @@ from pithtrain.kernels import (
     fp8_silu_mul_gu_bwd,
     fp8_silu_mul_gu_bwd_wgrad,
     fp8_silu_mul_gu_fwd,
+    fp8_unpacked_dispatch_input_grad_supported,
     group_bias_add,
     k_grouped_fp8_gemm,
     scatter_quant,
@@ -234,8 +235,12 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
     def backward(ctx, grad_x: torch.Tensor, *_):
         reverse_shuffle_idxs, expand_idx = ctx.saved_tensors
         expand_idx = expand_idx if ctx.has_expand else None
-        if ctx.packed and expand_idx is not None:
-            grad = fp8_dispatch_input_grad(grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows)
+        if expand_idx is not None and (
+            ctx.packed or fp8_unpacked_dispatch_input_grad_supported(grad_x.shape[1])
+        ):
+            grad = fp8_dispatch_input_grad(
+                grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows
+            )
         else:
             grad = scatter_quant_backward(grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows)
         return grad, None, None, None, None, None

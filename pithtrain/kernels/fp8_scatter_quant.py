@@ -4,7 +4,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_quant_grad", "fp8_dispatch_supported", "fp8_scatter_packed_dispatch", "pack_fp8_dispatch", "scatter_quant"]
+__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_quant_grad", "fp8_dispatch_supported", "fp8_scatter_packed_dispatch", "fp8_unpacked_dispatch_input_grad_supported", "pack_fp8_dispatch", "scatter_quant"]
 
 
 def fp8_dispatch_supported(hidden_size: int) -> bool:
@@ -28,13 +28,27 @@ def pack_fp8_dispatch(source: torch.Tensor, indices: torch.Tensor, scales: torch
 
 def fp8_dispatch_input_grad(grad: torch.Tensor, rows: torch.Tensor, expand: torch.Tensor, num_src_rows: int) -> torch.Tensor:
     """
-    On SM90, fuse the gather and BF16 scatter-add adjoint of packed dispatch. The contiguous
-    gradient is (padded grouped rows, hidden), with hidden a multiple of 1024. Contiguous int64
-    vectors rows and expand map each slot to its grouped row and deduplicated row. Return
-    a contiguous BF16 gradient (num_src_rows, hidden). Repeated destinations sum in any order.
+    Fuse the gather and BF16 scatter-add adjoint of dispatch. The gradient is contiguous BF16
+    (padded grouped rows, hidden), with 16-byte aligned rows. Contiguous int64 vectors rows and
+    expand map each slot to its grouped row and deduplicated receive row. Return contiguous BF16
+    (num_src_rows, hidden). Repeated destinations sum in any order.
     """
-    from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_input_grad_sm90
-    return fp8_dispatch_input_grad_sm90(grad, rows, expand, num_src_rows)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_input_grad_sm90
+            return fp8_dispatch_input_grad_sm90(grad, rows, expand, num_src_rows)
+        case 10:
+            from pithtrain.kernels.fp8_dispatch_input_grad_sm100 import fp8_dispatch_input_grad_sm100
+            return fp8_dispatch_input_grad_sm100(grad, rows, expand, num_src_rows)
+        case _:
+            raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
+
+
+def fp8_unpacked_dispatch_input_grad_supported(hidden_size: int) -> bool:
+    """
+    Whether the fused gradient applies to the BF16 expert dispatch payload.
+    """
+    return ARCH_MAJOR == 10 and hidden_size % 8 == 0
 
 
 def fp8_scatter_packed_dispatch(packed: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: torch.Tensor | None, group_counts: list[int] | None) -> tuple:

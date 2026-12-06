@@ -440,6 +440,7 @@ FAMILIES["cp_ring"] = dict(shapes=["cp_ring"], kernels=[])
 
 SHAPE_INDEPENDENT = [
     "fp8_dispatch_supported",
+    "fp8_unpacked_dispatch_input_grad_supported",
     "fp8_dense_supported",
     "fp8_dense_scale_packing_supported",
     "fp8_pack_gathered_padded_supported",

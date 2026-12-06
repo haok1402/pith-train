@@ -13,6 +13,7 @@ from pithtrain.kernels import (
     fp8_quant_act,
     fp8_quant_grouped,
     fp8_scatter_packed_dispatch,
+    fp8_unpacked_dispatch_input_grad_supported,
     pack_fp8_dispatch,
     scatter_quant,
 )
@@ -112,6 +113,38 @@ def test_scatter_quant(case: dict) -> None:
     result = scatter_quant(gathered, expert_idxs, G, expand_idx, group_counts=inp["group_counts"])
     assert sum(result[3]) == a["fp8_rows"]
     check_scatter_quant(gathered, expert_idxs, expand_idx, counts, result)
+
+
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_scatter_quant",
+        keep=lambda c: (
+            c["model"] in ("qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
+            and c["axes"]["ep"] in (8, 16)
+            and c["axes"]["T"] in (4096, 16384)
+            and c["axes"]["routing"] == "lognormal"
+        ),
+    ),
+)
+def test_dispatch_unpacked_input_grad(case):
+    axes = case["axes"]
+    hidden = axes["hidden"]
+    if not fp8_unpacked_dispatch_input_grad_supported(hidden):
+        pytest.skip("requires fused adjoint for the BF16 dispatch payload")
+    gen = torch.Generator(device="cuda").manual_seed(seed_of(case))
+    inp = stage3_input(case, gen)
+    experts, expand = inp["expert_idxs"], inp["expand_idx"]
+    gathered = received_tokens(inp["num_src"], hidden, gen)
+    _, reverse, _, sizes, _ = scatter_quant(
+        gathered, experts, axes["G"], expand, group_counts=inp["group_counts"]
+    )
+    # Small integers sum exactly in BF16 for any order of the atomic additions.
+    grad = torch.randint(-8, 9, (sum(sizes), hidden), generator=gen, device=gathered.device)
+    grad = grad.to(torch.bfloat16)
+    expected = torch.zeros_like(gathered)
+    expected.index_add_(0, expand, grad[reverse])
+    assert torch.equal(fp8_dispatch_input_grad(grad, reverse, expand, gathered.shape[0]), expected)
 
 
 @pytest.mark.parametrize("H", [2048, 3072])
