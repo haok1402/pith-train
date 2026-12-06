@@ -688,6 +688,9 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         Weight and combine the routed outputs, then add the residual.
         """
+        # Match the activation dtype used by the staged FSDP forward. Router softmax and
+        # normalization have already run in FP32.
+        topk_weight = topk_weight.to(residual.dtype)
         if distributed.ep_size == 1:
             weighted = moe_outs.view(*topk_weight.shape, -1) * topk_weight.unsqueeze(-1)
             weighted = weighted.sum(dim=1).to(moe_outs.dtype)
