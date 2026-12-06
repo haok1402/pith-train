@@ -761,40 +761,87 @@ def fp8_pack_transpose_sm100(x, out):
 
 
 @functools.cache
-def compile_pack_gathered(load_bytes):
-    @txl.kernel()
-    def pack_gathered(data: tensor_nd(txl.u8, 1), out: tensor_nd(txl.u8, 1), N: txl.int32, K: txl.int32, cols: txl.int32, shard_rows: txl.int32, rank_stride: txl.int64, row_stride: txl.int64, num_tiles: txl.int32):
-        pdl_entry(num_tiles)
+def compile_pack_gathered(load_bytes, full_tiles, copy_scales):
+    vector_bytes = 16 if load_bytes == 16 else 8
+    vectors_per_row = BLOCK // vector_bytes
+    threads = vectors_per_row * (BLOCK // 8)
+    words_per_vector = vector_bytes // 4
+
+    def pack_tile(data, out, N, K, row_tiles, col_tiles, shard_rows, rank_stride, row_stride, scales):
+        pdl_entry((col_tiles, row_tiles), threads=threads)
         pdl()
-        tid, cta = txl.thread_id(), txl.cta_id()
-        tile_row, tile_col = cta // cols * BLOCK, cta % cols * BLOCK
-        k_chunk, row_group = tid & 15, tid >> 4
-        row0, col = tile_row + row_group * 8, tile_col + k_chunk * 8
+        tid = txl.thread_id()
+        col_tile, row_tile = txl.cta_id()
+        tile_row, tile_col = row_tile * BLOCK, col_tile * BLOCK
+        col_vector, row_group = tid % vectors_per_row, tid // vectors_per_row
+        row0, col = tile_row + row_group * 8, tile_col + col_vector * vector_bytes
         src = as_i64(row0 // shard_rows) * rank_stride + as_i64(row0 % shard_rows) * row_stride + as_i64(col)
         dst = as_i64(row0) * as_i64(K) + as_i64(col)
+        total = as_i64(N) * as_i64(K)
         smem = txl.smem_pool()
         s_tile = smem.alloc([BLOCK * BLOCK // 4], "uint32")
-        block = [(txl.local_scalar("uint32", init=txl.uint32(0)), txl.local_scalar("uint32", init=txl.uint32(0))) for _ in range(8)]
-        for row in range(8):
-            with txl.if_(txl.And(row0 + row < N, col < K)), txl.then_():
+        words = txl.alloc_local([8 * words_per_vector], "uint32")
+
+        if scales is not None:
+            scale, scale_out, scale_t = scales
+            with txl.if_(tid == 0), txl.then_():
+                word = txl.local_scalar("uint32")
+                offset = 4 * (row_tile * col_tiles + col_tile)
+                txl.ptx.ld.global_.b32(word, scale.ptr_to([offset]))
+                txl.ptx.st.global_.b32(scale_out.ptr_to([offset]), word)
+                txl.ptx.st.global_.b32(scale_t.ptr_to([4 * (col_tile * row_tiles + row_tile)]), word)
+
+        def copy_rows():
+            for row in range(8):
+                i = row * words_per_vector
                 address = data.ptr_to([src + row * row_stride])
-                if load_bytes == 8:
-                    txl.ptx.ld.global_.nc.v2.b32(block[row][0], block[row][1], address)
+                dest = out.ptr_to([dst + row * as_i64(K)])
+                if load_bytes == 16:
+                    txl.ptx.ld.global_.nc.v4.b32(words[i], words[i + 1], words[i + 2], words[i + 3], address)
+                    txl.ptx.st.global_.v4.b32(dest, words[i], words[i + 1], words[i + 2], words[i + 3])
                 else:
-                    txl.ptx.ld.global_.nc.b32(block[row][0], address)
-                    txl.ptx.ld.global_.nc.b32(block[row][1], txl.ptx.addr(address, 4))
-                txl.ptx.st.global_.v2.b32(out.ptr_to([dst + row * as_i64(K)]), block[row][0], block[row][1])
-        store_block_transposed(block, s_tile, k_chunk, row_group)
-        txl.ptx.bar.sync(txl.uint32(1), txl.uint32(THREADS))
-        total = as_i64(N) * as_i64(K)
-        flush_transposed_tile(s_tile, tid, lambda offset: out.ptr_to([total + offset]), tile_col, tile_row, K, N, THREADS)
+                    if load_bytes == 8:
+                        txl.ptx.ld.global_.nc.v2.b32(words[i], words[i + 1], address)
+                    else:
+                        txl.ptx.ld.global_.nc.b32(words[i], address)
+                        txl.ptx.ld.global_.nc.b32(words[i + 1], txl.ptx.addr(address, 4))
+                    txl.ptx.st.global_.v2.b32(dest, words[i], words[i + 1])
+
+        if full_tiles:
+            copy_rows()
+        else:
+            with txl.if_(txl.And(row0 < N, col < K)):
+                with txl.then_():
+                    copy_rows()
+                with txl.else_():
+                    for i in range(8 * words_per_vector):
+                        txl.ptx.mov.b32(words[i], txl.uint32(0))
+
+        # Each half uses the existing swizzled 8x8 byte transpose.
+        for half in range(vector_bytes // 8):
+            block = [(words[row * words_per_vector + 2 * half], words[row * words_per_vector + 2 * half + 1]) for row in range(8)]
+            store_block_transposed(block, s_tile, col_vector * (vector_bytes // 8) + half, row_group)
+        txl.ptx.bar.sync(txl.uint32(1), txl.uint32(threads))
+        flush_transposed_tile(s_tile, tid, lambda offset: out.ptr_to([total + offset]), tile_col, tile_row, K, N, threads)
+
+    if copy_scales:
+        @txl.kernel()
+        def pack_gathered_with_scales(data: tensor_nd(txl.u8, 1), out: tensor_nd(txl.u8, 1), N: txl.int32, K: txl.int32, row_tiles: txl.int32, col_tiles: txl.int32, shard_rows: txl.int32, rank_stride: txl.int64, row_stride: txl.int64, scale: tensor_nd(txl.u8, 1), scale_out: tensor_nd(txl.u8, 1), scale_t: tensor_nd(txl.u8, 1)):
+            pack_tile(data, out, N, K, row_tiles, col_tiles, shard_rows, rank_stride, row_stride, (scale, scale_out, scale_t))
+
+        return compile_kernel(pack_gathered_with_scales)
+
+    @txl.kernel()
+    def pack_gathered(data: tensor_nd(txl.u8, 1), out: tensor_nd(txl.u8, 1), N: txl.int32, K: txl.int32, row_tiles: txl.int32, col_tiles: txl.int32, shard_rows: txl.int32, rank_stride: txl.int64, row_stride: txl.int64):
+        pack_tile(data, out, N, K, row_tiles, col_tiles, shard_rows, rank_stride, row_stride, None)
 
     return compile_kernel(pack_gathered)
 
 
-def fp8_pack_gathered_transpose_sm100(shards, out, N):
+def fp8_pack_gathered_transpose_sm100(shards, out, N, scales):
     """
     Pack the first N rows from rank-major uint8 shards and their transpose into out.
+    Return whether the kernel also copied both scale layouts.
     """
     ranks, shard_rows, K = shards.shape
     rank_stride, row_stride, _ = shards.stride()
@@ -803,12 +850,18 @@ def fp8_pack_gathered_transpose_sm100(shards, out, N):
         weight = out[:N * K].view(N, K)
         weight.copy_(shards.reshape(-1, K)[:N])
         out[N * K:2 * N * K].view(K, N).copy_(weight.T)
-        return
+        return False
     span = (ranks - 1) * rank_stride + (shard_rows - 1) * row_stride + K
     data = shards.as_strided((span,), (1,))
-    cols = cdiv(K, BLOCK)
-    load_bytes = 8 if alignment % 8 == 0 else 4
-    compile_pack_gathered(load_bytes)(data, out, N, K, cols, shard_rows, rank_stride, row_stride, cdiv(N, BLOCK) * cols)
+    if (alignment | K) % 16 == 0:
+        load_bytes = 16
+    else:
+        load_bytes = 8 if alignment % 8 == 0 else 4
+    copy_scales = scales is not None and scales[0].is_contiguous()
+    scale_buffers = tuple(t.view(torch.uint8).view(-1) for t in scales) if copy_scales else ()
+    full_tiles = N % BLOCK == K % BLOCK == 0
+    compile_pack_gathered(load_bytes, full_tiles, copy_scales)(data, out, N, K, cdiv(N, BLOCK), cdiv(K, BLOCK), shard_rows, rank_stride, row_stride, *scale_buffers)
+    return copy_scales
 
 
 # Descriptor table fields (int64) of the shard-amax multi launch: the arguments of fp8_shard_amax
