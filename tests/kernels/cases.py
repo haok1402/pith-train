@@ -379,6 +379,7 @@ FAMILIES = {
     'bf16_expert_slots': dict(shapes=['moe_experts'], kernels=['bf16_expert_group_slots', 'bf16_expert_gather_rows', 'bf16_expert_gather_sum', 'bf16_expert_segment_sum']),
     'causal_conv1d': dict(shapes=['causal_conv1d'], kernels=['causal_conv1d_fwd', 'causal_conv1d_bwd', 'causal_conv1d_empty']),
     'clamped_swiglu': dict(shapes=['moe_experts'], kernels=['clamped_swiglu_fwd', 'clamped_swiglu_bwd']),
+    'delta_matching': dict(shapes=['delta_matching'], kernels=['delta_matching_fwd', 'delta_matching_bwd']),
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
     'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
@@ -401,7 +402,7 @@ shapes it runs and the kernels its tests call.
 """
 FAMILIES["cp_ring"] = dict(shapes=["cp_ring"], kernels=[])
 
-SHAPE_INDEPENDENT = ["fp8_gather_pack_supported", "fp8_wgrad_supported", "fp8_delta_gate_supported", "fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
+SHAPE_INDEPENDENT = ["delta_matching_supported", "fp8_gather_pack_supported", "fp8_wgrad_supported", "fp8_delta_gate_supported", "fp8_fused_experts_supported", "bf16_experts_supported", "gated_delta_rule_pinned_supported", "gated_delta_rule_cp_supported", "tune_kernels", "stage_compile_options"]  # fmt: skip
 
 SM100_ONLY = ["chunk_gdr_cp_fwd_pre", "chunk_gdr_cp_fwd_post", "chunk_gdr_cp_bwd_pre", "chunk_gdr_cp_bwd_post", "chunk_gdr_cp_supported"]  # fmt: skip
 
@@ -718,6 +719,8 @@ def shapes_of(model: Model) -> list[str]:
     shapes = ["dense_gemm", "weight_quant"]
     shapes += ["moe_experts"] if model.experts is not None else []
     shapes += ["attention"] + (["cp_ring"] if model.attention.supports_cp else [])
+    if model.model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+        shapes += ["delta_matching"]
     shapes += ["gated_delta_rule", "causal_conv1d"] if model.linear_attention is not None else []
     shapes += ["cross_entropy"] + (["swiglu_dense"] if model.swiglu_widths else [])
     return shapes + ["pointwise_layers"]
@@ -734,6 +737,12 @@ def model_cases(model: Model) -> list[dict]:
     for shape in shapes_of(model):
         if shape == "gated_delta_rule":
             per_shape["gated_delta_rule"], per_shape["causal_conv1d"] = gdn_cases(model, meshes)
+        elif shape == "delta_matching":
+            per_shape[shape] = OrderedDict(
+                (label, case)
+                for label, case in per_shape["attention"].items()
+                if case["axes"]["kind"] == "dense"
+            )
         elif shape != "causal_conv1d":
             per_shape[shape] = GENERATORS[shape](model, meshes)
     cases = []

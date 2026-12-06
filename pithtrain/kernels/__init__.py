@@ -7,6 +7,7 @@ from pithtrain.kernels.bf16_expert_slots import bf16_expert_gather_rows, bf16_ex
 from pithtrain.kernels.bf16_expert_support import bf16_experts_supported
 from pithtrain.kernels.causal_conv1d import causal_conv1d_bwd, causal_conv1d_fwd, causal_conv1d_empty
 from pithtrain.kernels.clamped_swiglu import clamped_swiglu_bwd, clamped_swiglu_fwd
+from pithtrain.kernels.delta_matching import delta_matching_bwd, delta_matching_fwd, delta_matching_supported
 from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
 from pithtrain.kernels.fp8_clamped_swiglu_quant import fp8_clamped_swiglu_bwd, fp8_clamped_swiglu_kmajor, fp8_clamped_swiglu_rowwise
@@ -29,6 +30,11 @@ from pithtrain.kernels.token_scatter import scatter_by_expert
 from pithtrain.kernels.tuning import tune_kernels
 
 __all__ = []
+
+# FP8 attention
+__all__.append("delta_matching_fwd")
+__all__.append("delta_matching_bwd")
+__all__.append("delta_matching_supported")
 
 # FP8 dense GEMMs and activation quantization
 __all__.append("act_scale_like")

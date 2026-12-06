@@ -17,6 +17,7 @@ from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, training
+from pithtrain.kernels import delta_matching_supported
 from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
@@ -229,12 +230,18 @@ class TrainingCfg(SlottedDefault):
     """
 
     fp8: bool = False
+    """
+    Train the linear layers in FP8 through DeepGEMM with 128-element block scaling.
+    """
+
+    fp8_attention: bool = False
+    """
+    Use causal Delta-Matching for Qwen3.5 full attention on SM90 at CP=1.
+    """
+
     fp8_shard_cache_bytes: int = 0
     """
     Rank-local byte budget for caching FP8 parameter shards in direct FSDP2.
-    """
-    """
-    Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
 
     init_std: float = 0.02
@@ -361,7 +368,14 @@ def setup_model(cfg: TrainingCfg) -> None:
     assert len(layout) == stage_count and sum(layout) == num_layers, layout
     assert all(abs(a - b) <= 1 for a, b in zip(layout, reversed(layout))), layout
     training.pp_layout = layout
+    if cfg.fp8_attention and (
+        model_type not in ("qwen3_5_text", "qwen3_5_moe_text")
+        or cp_size != 1
+        or not delta_matching_supported()
+    ):
+        raise ValueError("FP8 Delta-Matching attention requires Qwen3.5 on SM90 with CP=1")
     training.fp8 = cfg.fp8
+    training.fp8_attention = cfg.fp8_attention
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 

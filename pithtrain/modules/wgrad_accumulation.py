@@ -1,7 +1,7 @@
 """
 Weight-gradient accumulation into a layer-owned fp32 buffer.
 
-BF16Linear, GroupedLinear and FP8GroupedLinear add their weight gradient straight into the fp32
+The linear and grouped linear layers add their weight gradient straight into the fp32
 main_grad buffer instead of writing a bf16 gradient per micro-batch that autograd then adds into the
 fp32 .grad of FSDP2: the GEMM accumulates in fp32, so no gradient of a micro-batch is rounded to
 bf16 and no bf16 temporary is allocated. setup_model enables it on FSDP parameter groups.
@@ -71,9 +71,7 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 owner = info.module
                 if info.param_name != "weight":
                     continue
-                linear_types = (BF16Linear, GroupedLinear, FP8GroupedLinear)
-                if lazy:
-                    linear_types += (FP8Linear,)
+                linear_types = (BF16Linear, FP8Linear, GroupedLinear, FP8GroupedLinear)
                 if not isinstance(owner, (*linear_types, EmbeddingWithMainGrad)):
                     continue
                 if lazy:
@@ -139,7 +137,7 @@ def _attach_main_grads(
             if param.grad is not None:
                 main_grad.add_(param.grad)
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.
-            if lazy and isinstance(fsdp_param._module_info.module, FP8Linear):
+            if isinstance(fsdp_param._module_info.module, FP8Linear):
                 param.grad_dtype = None
             param.grad = main_grad.contiguous()
         orig_post_backward(*args)

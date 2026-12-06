@@ -306,6 +306,22 @@ def flash_attn_memoize_flops(axes: dict) -> int:
     return 2 * axes["Hq"] * pairs * (axes["D"] + axes["Dv"])
 
 
+def delta_matching_ops(axes: dict, gen: torch.Generator) -> dict:
+    from pithtrain.kernels import delta_matching_bwd, delta_matching_fwd
+
+    batch, sequence, dim = axes["B"], axes["Sq"], axes["D"]
+    q = randn(batch, sequence, axes["Hq"], dim, gen=gen)
+    k = randn(batch, sequence, axes["Hkv"], dim, gen=gen)
+    v = randn(batch, sequence, axes["Hkv"], dim, gen=gen)
+    out, *state = delta_matching_fwd(q, k, v, dim**-0.5)
+    grad = torch.randn_like(out)
+    work = flash_attn_memoize_flops(axes)
+    return {
+        "delta_matching_fwd": Op(lambda: delta_matching_fwd(q, k, v, dim**-0.5), work),
+        "delta_matching_bwd": Op(lambda: delta_matching_bwd(grad, state), int(2.5 * work)),
+    }
+
+
 def gated_delta_rule_pinned_ops(axes: dict, gen: torch.Generator) -> dict:
     from pithtrain.kernels import (
         chunk_gdr_bwd_pinned,
@@ -376,6 +392,7 @@ OPS = dict(
     bf16_expert_gemm=bf16_expert_gemm_ops,
     fp8_weight_quant=fp8_weight_quant_ops,
     flash_attn_memoize=flash_attn_memoize_ops,
+    delta_matching=delta_matching_ops,
     gated_delta_rule_pinned=gated_delta_rule_pinned_ops,
     causal_conv1d=causal_conv1d_ops,
     log_prob=log_prob_ops,
