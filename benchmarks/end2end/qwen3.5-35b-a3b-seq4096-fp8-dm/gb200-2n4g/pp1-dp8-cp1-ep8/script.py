@@ -4,6 +4,8 @@ Benchmark Qwen3.5-35B-A3B with FP8 and Delta-Matching at 4K tokens on two 4-GPU 
 
 from pathlib import Path
 
+from torch._functorch import config as functorch_config
+
 from pithtrain.modules.training import make_constant_scheduler, make_muon_optimizer
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
@@ -21,7 +23,7 @@ training.optimizer = make_muon_optimizer
 training.scheduler = make_constant_scheduler
 training.lr = 3.0e-4
 training.max_steps = 12
-training.micro_batch_size = 2
+training.micro_batch_size = 4
 training.global_batch_size = 512
 training.sequence_length = 4096
 training.moe_load_balance_type = "global-batch"
@@ -31,4 +33,5 @@ training.fp8_attention = True
 training.benchmark = True
 
 if __name__ == "__main__":
-    launch(cfg)
+    with functorch_config.patch(activation_memory_budget=0.5):
+        launch(cfg)
