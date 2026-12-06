@@ -368,35 +368,34 @@ and weight scales and packing (65 ms). The 9B FP8 ring profile spent 230 ms more
 in attention and about 330 ms more in active CP NCCL than head exchange. GPU
 idle differed by 32 ms per rank. These are kernel times in the full recipes.
 
-### Delta-Matching backward opportunities on SM90
+### General FP8 training fusion priorities on SM90
 
-Delta-Matching recomputes the softmax backward correction from the same FP8
-Q/K/V/dO operands used in gradient computation. Conventional FP8 attention
-with the `sum(O * dO)` correction has no corresponding score-tile prepass.
-The direct SM90 path already reduces the matched correction inside its first
-backward pass. The D256 ring path exposes two additional opportunities.
-[Direct matched correction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/core.py#L158),
-[Ring matched correction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_ring.py#L148)
+- **Residual and RMSNorm into linear-input quantization.** Consume BF16
+  residual updates `[M, H]` at hidden widths 1,024–5,120. Keep the current
+  BF16 residual and FP32 RMSNorm arithmetic, then quantize the BF16-rounded
+  normalized activation once for projections that share it. Emit E4M3FN in
+  both the forward 1×128 and transposed 128×128 scale layouts with bitwise
+  matching FP32 scales, and retain the BF16 view for projections that use it.
+  [Decoder stages](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35.py#L159),
+  [linear quantization contract](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/kernels/fp8_rowwise_blockwise_transpose.py#L8)
++- **GDN output RMS reduction, SiLU gate and FP8 quantization.** The existing
+  gate producer already emits both FP8 layouts. On SM90 it reads a separate
+  FP32 inverse-RMS result. Compute the 128-channel reduction in the producer,
+  save the same inverse RMS for backward, and preserve BF16 rounding of the
+  gated activation, the FP8 codes, and both scale layouts.
+  [GDN gate projection](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/operators/linear.py#L376)
++- **FSDP weight gather and operand layout.** The existing all-gather already
+  transports FP8 weights and packs the forward and transposed layouts. On the
+  resharded 27B recipe, profile consuming the gathered forward layout directly
+  and emitting the transposed operand from the same pack as needed. Preserve
+  the E4M3FN bytes, FP32 scales, shard padding, and per-update versioning. The
+  goal is fewer full-weight reads and writes across repeated gathers.
+  [FSDP gather hook](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/modules/fp8_param_gather.py#L132)
 
-- **Fold matched row-stat accumulation into the hop epilogue.** For the 64K
-  D256 ring at CP2/4/8, write the native per-hop numerator and mass reductions
-  directly into persistent FP32 `[B, Hq, Sq]` accumulators. Preserve tile and
-  hop order, causal and rectangular masks, full and back-half row offsets,
-  FP32 per-hop rounding, and the final clamped division. Require bitwise
-  equality to the current matched correction before running the gradient pass.
-  [SM90 partial reductions](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L213)
-- **Reuse the prepass KV packets in the gradient pass.** Keep received E4M3FN
-  K/V codes and FP32 block scales in hop order during the matched correction
-  scan, within a bounded workspace, so D256 gradient computation can reuse
-  them without a second KV rotation. The gradient pass still starts after the
-  matched rows are finalized and still returns dK/dV through the FP32 gradient
-  ring. Require bitwise equality for the matched rows and final BF16 gradients.
-  [Current SM90 ring backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L148)
+### FP8 attention fusion priorities on SM90
 
-### Other FP8 attention fusions on SM90
-
-These producer and gradient fusions also apply to conventional FP8 attention.
-The specifications below use Delta-Matching's formats and rounding contracts.
+These apply to FP8 attention generally. The specifications below use the
+formats and rounding contracts for the attention path in this benchmark.
 
 - **GQA dK/dV backward epilogue.** Fold D256 4:1 and 6:1 head groups before
   writing out BF16 `[B, Sk, Hkv, 256]`. Cover 4K batches, full 64K head exchange,
@@ -427,3 +426,28 @@ The specifications below use Delta-Matching's formats and rounding contracts.
   gate gradient and matched delta identical to the separate production stages.
   [Qwen attention gate](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L300),
   [dO producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L432)
+
+### Delta-Matching backward opportunities on SM90
+
+Delta-Matching recomputes the softmax backward correction from the same FP8
+Q/K/V/dO operands used in gradient computation. Conventional FP8 attention
+with the `sum(O * dO)` correction has no corresponding score-tile prepass.
+The direct SM90 path already reduces the matched correction inside its first
+backward pass. The D256 ring path exposes two additional opportunities.
+[Direct matched correction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/core.py#L158),
+[Ring matched correction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_ring.py#L148)
+
+- **Delta-Matching-specific — accumulate row stats in the hop epilogue.** For the 64K
+  D256 ring at CP2/4/8, write the native per-hop numerator and mass reductions
+  directly into persistent FP32 `[B, Hq, Sq]` accumulators. Preserve tile and
+  hop order, causal and rectangular masks, full and back-half row offsets,
+  FP32 per-hop rounding, and the final clamped division. Require bitwise
+  equality to the current matched correction before running the gradient pass.
+  [SM90 partial reductions](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L213)
+- **Delta-Matching-specific — reuse prepass KV packets in the gradient pass.** Keep received E4M3FN
+  K/V codes and FP32 block scales in hop order during the matched correction
+  scan, within a bounded workspace, so D256 gradient computation can reuse
+  them without a second KV rotation. The gradient pass still starts after the
+  matched rows are finalized and still returns dK/dV through the FP32 gradient
+  ring. Require bitwise equality for the matched rows and final BF16 gradients.
+  [Current SM90 ring backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L148)
