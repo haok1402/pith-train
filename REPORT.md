@@ -1,5 +1,15 @@
 # Dense Qwen3.5 on GB200
 
+FP8+DM throughput speedups over BF16 by model and context.
+
+| Model | 4K | 64K ring | 64K head |
+| --- | ---: | ---: | ---: |
+| 0.8B | Pending | Pending | Pending |
+| 2B | Pending | Pending | Pending |
+| 4B | 1.318× | 1.284× | 1.317× |
+| 9B | 1.371× | 1.308× | 1.348× |
+| 27B | Pending | Pending | Pending |
+
 Both MFUs use the GB200 BF16 dense peak of 2.5 PFLOP/s.
 Throughput averages the two arm medians for steps 7–12.
 Peak memory is the maximum across ranks and the two runs for each precision.
@@ -205,6 +215,18 @@ Pending.
 
 Pending.
 
+## SM100 kernel follow-ups
+
+- **Delta-Matching · D256 operand producers.** For BSHD inputs, reproduce staged Q/K RMSNorm
+  and 64-channel partial RoPE followed by E4M3 quantization. The dO producer must also return
+  the same BF16 gate gradient. Check FP8 bytes and FP32 per-32-token scales against the
+  staged Qwen operations followed by `quant_qkv` and `quant_do_delta`.
+- **Delta-Matching · D256 ring scale and merge kernels.** Pass0, KV2 and dQ should consume the
+  native int32 K/V scale words `[B, Hkv, L/64]` for 4,096–32,768-token panels. Match
+  `unpack_kv_scales` and the existing attention kernels bitwise. Fuse selected-row updates
+  to FP32 output and natural-log LSE, with BF16 partial output and FP32 partial LSE, against
+  `combine_partial` for both square and rectangular blocks. KV2 already folds 4:1 and 6:1 GQA.
+
 ## Fusion and quantization findings
 
 ### General FP8 training
@@ -235,15 +257,3 @@ Pending.
   For head exchange, measure the cost of redistributing Q/K/V against the attention work it
   avoids. Compare both with the context length and CP degree held fixed. Fold GQA gradients
   inside the backward kernel when the KV group is local.
-
-### SM100 kernel follow-ups
-
-- **Delta-Matching · D256 operand producers.** For BSHD inputs, reproduce staged Q/K RMSNorm
-  and 64-channel partial RoPE followed by E4M3 quantization. The dO producer must also return
-  the same BF16 gate gradient. Check FP8 bytes and FP32 per-32-token scales against the
-  staged Qwen operations followed by `quant_qkv` and `quant_do_delta`.
-- **Delta-Matching · D256 ring scale and merge kernels.** Pass0, KV2 and dQ should consume the
-  native int32 K/V scale words `[B, Hkv, L/64]` for 4,096–32,768-token panels. Match
-  `unpack_kv_scales` and the existing attention kernels bitwise. Fuse selected-row updates
-  to FP32 output and natural-log LSE, with BF16 partial output and FP32 partial LSE, against
-  `combine_partial` for both square and rectangular blocks. KV2 already folds 4:1 and 6:1 GQA.
