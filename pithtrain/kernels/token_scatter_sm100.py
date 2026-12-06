@@ -521,7 +521,7 @@ def build(row_bytes: int, vec: int, cfg, instr: bool = False):
             regs = txl.alloc_local((CHUNK_BATCH * num_regs,), reg_type)
             zero_regs = txl.alloc_local((num_regs,), reg_type)
             for reg_idx in range(num_regs):
-                txl.assign(zero_regs[reg_idx], txl.cast(0, reg_type))
+                txl.assign(zero_regs[reg_idx], txl.Cast(reg_type, 0))
 
             def copy_row(src_base, dst_base):
                 for batch_start in range(0, lane_iters, CHUNK_BATCH):

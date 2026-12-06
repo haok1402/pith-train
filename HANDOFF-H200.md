@@ -45,7 +45,6 @@ The WIP commit preserves the actual tuning matrices, three submitted final matri
 
 ## Known issues
 
-- FA4 NaN is a reported concern. No nonfinite loss or gradient norm was found in these H200 logs at handoff. Keep the released FA4 baseline and check finite losses, gradient norms and paired loss gaps before using results. FA4 CuTe `AuxData` warnings and shutdown `nanobind` messages occurred in successful jobs.
 - Slurm warned that both account and project are close to the stale-data submission threshold. The SM90 extension initially hit `Errno 122` writing generated sources under `~/.cache/pithtrain`. Commit `d34d100` makes it honor `XDG_CACHE_HOME`, with the same default path. The launch script keeps caches and TMPDIR in a unique `/dev/shm` directory and removes it on normal job exit. Leave shared quota cleanup to the owner.
 - The first tuning launcher passed the recipe file as stdin to `srun`. Those jobs ran only their first BF16 candidate. The continuation jobs use `--input=none` and rerun the remaining matrix.
 - 4B microbatch 8 without recompute and 27B microbatch 2 with replay 52 and a 4096-token head chunk OOMed. Dense D256 GQA ratios are 4:1 and 6:1. The external fold at `2702edd` targets 8:1 and 16:1. These runs use the existing PithTrain SM90 Delta-Matching implementation.

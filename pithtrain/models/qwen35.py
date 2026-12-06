@@ -21,6 +21,7 @@ from pithtrain.operators.cp_sequence import (
     zigzag_to_contiguous,
 )
 from pithtrain.operators.cross_entropy import chunked_linear_cross_entropy
+from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.operators.linear import (
@@ -33,6 +34,21 @@ from pithtrain.operators.linear import (
 from pithtrain.operators.silu_mul import silu_mul
 
 __all__ = ["Qwen35TextModel", "Qwen35TextStage"]
+
+
+class Qwen35Attention(Qwen35MoeAttention):
+    """
+    Apply gated causal attention with optional FP8 Delta-Matching.
+    """
+
+    def attend(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None
+    ) -> torch.Tensor:
+        if not training.fp8_attention:
+            return super().attend(q, k, v, cu_seqlens)
+        if cu_seqlens is not None:
+            raise ValueError("Delta-Matching requires unpacked input")
+        return delta_matching_attn_func(q, k, v)
 
 
 class Qwen35MLP(nn.Module):
@@ -103,7 +119,7 @@ class Qwen35DecoderLayer(nn.Module):
         if self.is_linear:
             self.linear_attn = Qwen35MoeGatedDeltaNet(config, layer_idx)
         elif self.layer_type == "full_attention":
-            self.self_attn = Qwen35MoeAttention(config)
+            self.self_attn = Qwen35Attention(config)
         else:
             raise ValueError(f"Unsupported Qwen3.5 layer type: {self.layer_type}")
         self.mlp = Qwen35MLP(config)

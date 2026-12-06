@@ -31,7 +31,7 @@ Whether layers are built for FP8 compute, False for BF16.
 
 fp8_attention: bool = False
 """
-Whether Qwen3.5 full attention uses Delta-Matching.
+Whether dense Qwen3.5 full attention uses Delta-Matching.
 """
 
 cp_mode: Literal["ring", "head"] = "ring"
