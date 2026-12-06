@@ -1,5 +1,5 @@
 """
-Benchmark Qwen3.5-122B-A10B at 4K tokens on four 4-GPU GB200 nodes.
+Benchmark Qwen3.5-122B-A10B at 4K tokens on five 4-GPU GB200 nodes.
 """
 
 from pathlib import Path
@@ -11,7 +11,7 @@ cfg = PretrainLMCfg()
 cfg.dataset = Path("/synthetic")
 
 distributed = cfg.distributed
-distributed.pipeline_parallel_size = 4
+distributed.pipeline_parallel_size = 5
 distributed.context_parallel_size = 1
 distributed.expert_parallel_size = 4
 
@@ -22,8 +22,9 @@ training.scheduler = make_constant_scheduler
 training.lr = 3.0e-4
 training.max_steps = 12
 training.micro_batch_size = 1
-training.global_batch_size = 256
+training.global_batch_size = 320
 training.sequence_length = 4096
+training.pp_layout = (4, 5, 5, 5, 5, 5, 5, 5, 5, 4)
 training.moe_load_balance_type = "global-batch"
 training.moe_load_balance_coef = 1e-3
 training.fp8 = False
