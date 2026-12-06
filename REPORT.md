@@ -1,5 +1,7 @@
 # Dense Qwen3.5 on H200
 
+The table below compares throughput across model sizes and contexts using FP8+DM speedups over BF16.
+
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
 | 0.8B | 1.132× | 1.196× | 1.218× |
@@ -7,8 +9,6 @@
 | 4B | 1.300× | 1.275× | 1.330× |
 | 9B | 1.345× | 1.322× | 1.364× |
 | 27B | 1.314× | 1.422× | 1.421× |
-
-The table shows FP8+DM throughput relative to BF16.
 
 Both MFUs use the H200 BF16 dense peak of 0.99 PFLOP/s.
 Throughput averages the two arm medians for steps 7–12.
