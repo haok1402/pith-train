@@ -1,7 +1,4 @@
-"""
-All-to-all collectives for the expert-parallel dispatch and combine, without autograd: callers
-implement the backward themselves.
-"""
+"""All-to-all collectives for expert-parallel dispatch and combine."""
 
 import functools
 from typing import List, Tuple
@@ -10,7 +7,13 @@ import torch
 import torch.autograd
 import torch.distributed
 
-__all__ = ["all_to_all_async", "all_to_all_output", "all_to_all_sync", "direct_all_to_all"]
+__all__ = [
+    "all_to_all_async",
+    "all_to_all_autograd",
+    "all_to_all_output",
+    "all_to_all_sync",
+    "direct_all_to_all",
+]
 
 all_to_all_single_eager = torch.compiler.disable(torch.distributed.all_to_all_single)
 
@@ -117,3 +120,25 @@ def direct_all_to_all(
     output, comm_work = all_to_all_async(x, output_split_sizes, input_split_sizes, group)
     output.comm_work = comm_work
     return output
+
+
+class AllToAll(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, output_splits, input_splits, group):
+        ctx.output_splits, ctx.input_splits, ctx.group = output_splits, input_splits, group
+        output, work = all_to_all_async(x, output_splits, input_splits, group)
+        work.wait()
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        output, work = all_to_all_async(
+            grad.contiguous(), ctx.input_splits, ctx.output_splits, ctx.group
+        )
+        work.wait()
+        return output, None, None, None
+
+
+def all_to_all_autograd(x, output_splits, input_splits, group):
+    """Exchange rows and reverse the exchange on the output gradient."""
+    return AllToAll.apply(x, output_splits, input_splits, group)

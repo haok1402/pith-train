@@ -21,6 +21,7 @@ from pithtrain.modules.load_balance import (
     MoELoadBalanceLossTracker,
     replay_indices,
 )
+from pithtrain.operators.all_to_all import all_to_all_autograd
 from pithtrain.operators.causal_conv1d import causal_conv1d
 from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_ring import cp_ring
@@ -50,7 +51,7 @@ from pithtrain.operators.token_scatter import (
 from pithtrain.pipeline.execution import ChunkRecord, model_forward
 from pithtrain.pipeline.layout import layer_ids
 
-__all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"]
+__all__ = ["Qwen35MoeGatedDeltaNet", "Qwen35MoeTextModel", "Qwen35MoeTextStage", "Qwen35MoeTopKRouter"]
 
 
 def document_positions(cu_seqlens: torch.Tensor, S: int) -> torch.Tensor:
@@ -722,6 +723,46 @@ class Qwen35MoeDecoderLayer(nn.Module):
         if self.to_zigzag:
             hidden_states = contiguous_to_zigzag(hidden_states, distributed.cp_group)
         return hidden_states
+
+    def forward(
+        self, hidden_states: torch.Tensor, rotary_posemb: tuple[torch.Tensor, torch.Tensor]
+    ) -> torch.Tensor:
+        """Run the same staged compute with autograd through the expert exchanges."""
+        tokens, residual, routing = self.forward_stage1(hidden_states, rotary_posemb)
+        group = distributed.ep_group
+        if (dispatch := routing.dispatch_splits) is not None:
+            tokens = all_to_all_autograd(tokens, dispatch.output_splits, dispatch.input_splits, group)
+        outputs = self.forward_stage3(
+            tokens, routing.expert_idxs, routing.expand_idx, routing.expert_counts
+        )
+        if (combine := routing.combine_splits) is not None:
+            outputs = all_to_all_autograd(outputs, combine.input_splits, combine.output_splits, group)
+        return self.forward_stage5(outputs, routing.moe_local_idxs, routing.topk_weight, residual)
+
+
+class Qwen35MoeTextModel(nn.Module):
+    """The full MoE text tower with standard autograd and expert parallelism."""
+
+    def __init__(self, config: Qwen3_5MoeTextConfig) -> None:
+        super().__init__()
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.rotary_emb = Qwen35MoeRotaryEmbedding(config)
+        self.layers = nn.ModuleList(
+            Qwen35MoeDecoderLayer(config, i) for i in range(config.num_hidden_layers)
+        )
+        self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.embed_tokens(tokens)
+        cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
+        full_seq = tokens.size(1) * cp_size
+        position_ids = cp_position_ids(cp_rank, cp_size, full_seq)
+        cos, sin = self.rotary_emb(full_seq)
+        rotary_posemb = cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
+        for layer in self.layers:
+            hidden_states = layer(hidden_states, rotary_posemb)
+        return self.lm_head(self.norm(hidden_states))
 
 
 class Qwen35MoeTextStage(nn.Module):

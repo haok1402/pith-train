@@ -10,7 +10,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.distributed.fsdp import FSDPModule, fully_shard
-from torch.distributed.tensor import DTensor, distribute_tensor
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 from torch.optim import AdamW, Optimizer
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 from transformers import AutoConfig
@@ -21,12 +21,19 @@ from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
-from pithtrain.models.qwen35_moe import Qwen35MoeRotaryEmbedding, Qwen35MoeTextStage
+from pithtrain.models.qwen35_moe import (
+    Qwen35MoeRMSNorm,
+    Qwen35MoeRMSNormGated,
+    Qwen35MoeRotaryEmbedding,
+    Qwen35MoeTextModel,
+    Qwen35MoeTextStage,
+)
 from pithtrain.modules import imbalance
-from pithtrain.modules.fsdp import configure_fsdp, shard_pipeline
+from pithtrain.modules.fp8_param_gather import install_fp8_param_gather, precompute_fp8_param_scales
+from pithtrain.modules.fsdp import configure_fsdp, register_fsdp_forward_method, shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
 from pithtrain.modules.optimizer import Muon
-from pithtrain.modules.wgrad_accumulation import install_wgrad_accumulation
+from pithtrain.modules.wgrad_accumulation import install_side_grads, install_wgrad_accumulation
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
 from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.pipeline import DualPipeV
@@ -269,6 +276,7 @@ class TrainingCfg(SlottedDefault):
     """
 
 
+@torch.no_grad()
 def init_weights(
     model: nn.Module,
     num_layers: int,
@@ -278,8 +286,8 @@ def init_weights(
     pipeline_chunks: bool = True,
 ) -> None:
     """
-    Initialize this rank's V-chunks (an nn.Sequential of two models) in place, before FSDP shards
-    them. Every parameter of 2 or more dims draws from N(0, init_std), except o_proj and down_proj,
+    Initialize either the V-chunks or a full model in place. Every parameter of 2 or more dims
+    draws from N(0, init_std), except o_proj and down_proj,
     which use N(0, init_std / sqrt(2 * num_layers)) with num_layers of the full model. 1D parameters
     stay as they are.
 
@@ -294,15 +302,38 @@ def init_weights(
             continue
         name = chunk_name.split(".", 1)[1] if pipeline_chunks else chunk_name
         std = output_std if "o_proj" in name or "down_proj" in name else init_std
+        local, offset = local_init_target(param)
+        init_device = torch.device("cpu") if isinstance(param, DTensor) else param.device
         # Routed experts are stacked (local experts, ...), the local ones of this EP rank.
         if ".experts." in name and param.dim() == 3:
-            first_expert = distributed.ep_rank * param.shape[0]
-            for local_idx in range(param.shape[0]):
-                generator = weight_generator(seed, name, param.device, first_expert + local_idx)
-                torch.nn.init.normal_(param[local_idx], mean=0.0, std=std, generator=generator)
+            first_expert = distributed.ep_rank * param.shape[0] + offset
+            if local.shape[0] == 0:
+                continue
+            for idx, expert in enumerate(local):
+                generator = weight_generator(seed, name, init_device, first_expert + idx)
+                matrix = torch.empty_like(expert, device=init_device) if expert.device != init_device else expert
+                nn.init.normal_(matrix, mean=0.0, std=std, generator=generator)
+                if matrix is not expert:
+                    expert.copy_(matrix)
         else:
-            generator = weight_generator(seed, name, param.device)
-            torch.nn.init.normal_(param, mean=0.0, std=std, generator=generator)
+            generator = weight_generator(seed, name, init_device)
+            if isinstance(param, DTensor):
+                full = torch.empty(param.shape, device=init_device, dtype=param.dtype)
+                nn.init.normal_(full, mean=0.0, std=std, generator=generator)
+                local.copy_(full.narrow(0, offset, local.shape[0]))
+            else:
+                nn.init.normal_(local, mean=0.0, std=std, generator=generator)
+
+
+def local_init_target(param: torch.Tensor) -> tuple[torch.Tensor, int]:
+    if not isinstance(param, DTensor):
+        return param, 0
+    if param.placements != (Shard(0),):
+        raise ValueError("Training initialization requires a 1D FSDP mesh sharding dim 0")
+    size = param.device_mesh.size()
+    chunk = (param.shape[0] + size - 1) // size
+    offset = min(param.device_mesh.get_local_rank() * chunk, param.shape[0])
+    return param.to_local(), offset
 
 
 def weight_generator(seed: int, name: str, device: torch.device, *index: int) -> torch.Generator:
@@ -331,6 +362,54 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
             param.to_local().copy_(shard.to_local())
         else:
             param.copy_(weight)
+
+
+@torch.no_grad()
+def init_qwen35_moe_vectors(model: nn.Module, seed: int, *, pipeline_chunks: bool) -> None:
+    """Initialize MoE norms, biases, and DeltaNet decay independently of the sharding layout."""
+    modules = dict(model.named_modules())
+    for name, param in model.named_parameters():
+        if param.ndim != 1:
+            continue
+        path, _, leaf = name.rpartition(".")
+        owner = modules[path]
+        canonical = name.split(".", 1)[1] if pipeline_chunks else name
+        local, offset = local_init_target(param)
+        if leaf == "dt_bias" or isinstance(owner, Qwen35MoeRMSNormGated):
+            local.fill_(1)
+        elif isinstance(owner, Qwen35MoeRMSNorm):
+            local.zero_()
+        else:
+            values = torch.empty(param.shape, dtype=param.dtype, device="cpu")
+            generator = weight_generator(seed, canonical, values.device)
+            if leaf == "A_log":
+                values.uniform_(0, 16, generator=generator).log_()
+            elif leaf == "bias" and isinstance(owner, nn.Linear):
+                bound = owner.in_features**-0.5
+                values.uniform_(-bound, bound, generator=generator)
+            else:
+                raise ValueError(f"No initializer for {canonical}")
+            local.copy_(values.narrow(0, offset, local.shape[0]))
+
+
+def setup_moe_routing(layers, cfg: TrainingCfg, group: torch.distributed.ProcessGroup) -> None:
+    for idx, layer in layers:
+        gate = getattr(layer.mlp, "gate", None) or getattr(layer.mlp, "router", None)
+        if gate is None:
+            continue
+        if cfg.moe_load_balance_coef > 0:
+            loss_fn = make_load_balance_loss_fn(
+                cfg.moe_load_balance_type,
+                cfg.moe_load_balance_coef,
+                group,
+                sequence_length=cfg.sequence_length // distributed.cp_size,
+                cp_group=distributed.cp_group,
+            )
+            if hasattr(loss_fn, "init_buffers"):
+                loss_fn.init_buffers(gate.num_experts, gate.weight.device)
+            gate.load_balance_loss_fn = loss_fn
+        if cfg.benchmark and hasattr(gate, "router_replay"):
+            gate.router_replay = imbalance.replay(gate.num_experts, int(idx))
 
 
 def setup_model(cfg: TrainingCfg) -> None:
@@ -366,7 +445,11 @@ def setup_model(cfg: TrainingCfg) -> None:
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
-    if model_type == "qwen3_5_text" and distributed.pp_size == 1:
+    direct_dense = model_type == "qwen3_5_text" and distributed.pp_size == 1
+    direct_moe = model_type == "qwen3_5_moe_text" and cfg.prepare is not None
+    if direct_moe and distributed.pp_size != 1:
+        raise ValueError("Qwen3.5 MoE training.prepare requires pipeline_parallel_size=1")
+    if direct_dense or direct_moe:
         if cfg.prepare is None:
             raise ValueError(
                 "training.prepare=None. Call fully_shard in the recipe's prepare(model). "
@@ -375,7 +458,7 @@ def setup_model(cfg: TrainingCfg) -> None:
         # The HF loader fills every parameter shard when there is no resumable DCP location.
         from_hf = cfg.hf_import_path is not None and cfg.save_location is None
         with torch.device("meta"):
-            model = Qwen35TextModel(module_config)
+            model = (Qwen35MoeTextModel if direct_moe else Qwen35TextModel)(module_config)
         cfg.prepare(model)
         if module_config.tie_word_embeddings:
             embed, head = model.embed_tokens, model.lm_head
@@ -387,9 +470,27 @@ def setup_model(cfg: TrainingCfg) -> None:
         training.defer_gradient_sync = configure_fsdp(model)
         model.to_empty(device=distributed.device)
         model.rotary_emb = Qwen35MoeRotaryEmbedding(module_config).to(distributed.device)
-        if not from_hf:
-            init_dense_weights(model, module_config, cfg)
-        install_wgrad_accumulation(model, lazy=True)
+        if direct_moe:
+            for layer in model.layers:
+                experts = layer.mlp.experts
+                if not isinstance(experts, FSDPModule):
+                    raise ValueError("training.prepare must fully_shard each MoE experts module")
+                register_fsdp_forward_method(experts, "forward_from_tokens")
+            if not from_hf:
+                init_weights(model, num_layers, cfg.init_std, cfg.seed, pipeline_chunks=False)
+                init_qwen35_moe_vectors(model, cfg.seed, pipeline_chunks=False)
+            if cfg.fp8:
+                install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
+                if not from_hf:
+                    precompute_fp8_param_scales()
+            install_wgrad_accumulation(model)
+            install_side_grads(model)
+            attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
+            setup_moe_routing(enumerate(model.layers), cfg, attn_mesh.get_group())
+        else:
+            if not from_hf:
+                init_dense_weights(model, module_config, cfg)
+            install_wgrad_accumulation(model, lazy=True)
         training.model = model
         return
 
@@ -397,6 +498,8 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError("DualPipeV cannot tie word embeddings; use pipeline_parallel_size=1")
     modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
+    if model_type == "qwen3_5_moe_text":
+        init_qwen35_moe_vectors(modules, cfg.seed, pipeline_chunks=True)
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
 
@@ -404,30 +507,8 @@ def setup_model(cfg: TrainingCfg) -> None:
     if hasattr(modules[0], "rotary_emb") and hasattr(modules[1], "rotary_emb"):
         modules[1].rotary_emb = modules[0].rotary_emb
 
-    local_seq_len = cfg.sequence_length // cp_size
-
-    if cfg.moe_load_balance_coef > 0:
-        lb_group = attn_mesh.get_group()
-        for i in range(2):
-            for layer in modules[i].layers.values():
-                gate = getattr(layer.mlp, "gate", None) or getattr(layer.mlp, "router", None)
-                if gate is not None:
-                    loss_fn = make_load_balance_loss_fn(
-                        cfg.moe_load_balance_type,
-                        cfg.moe_load_balance_coef,
-                        lb_group,
-                        sequence_length=local_seq_len,
-                        cp_group=distributed.cp_group,
-                    )
-                    if hasattr(loss_fn, "init_buffers"):
-                        loss_fn.init_buffers(gate.num_experts, gate.weight.device)
-                    gate.load_balance_loss_fn = loss_fn
-
-    if cfg.benchmark:
-        for name, module in modules.named_modules():
-            if hasattr(module, "router_replay"):
-                layer = int(name.split("layers.")[1].split(".")[0])
-                module.router_replay = imbalance.replay(module.num_experts, layer)
+    for stage in modules:
+        setup_moe_routing(stage.layers.items(), cfg, attn_mesh.get_group())
 
     training.model = DualPipeV(modules)
 

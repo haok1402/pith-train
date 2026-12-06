@@ -209,15 +209,17 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     else:
         losses, counts = [], []
         batches = get_batch_tensors(cfg, dataset, step, device)
-        for index, (tokens, labels) in enumerate(batches, start=1):
+        for index, (tokens, labels) in enumerate(batches):
             if training.defer_gradient_sync:
-                last = index == len(batches)
+                last = index == len(batches) - 1
                 model.set_reshard_after_backward(last)
                 model.set_requires_gradient_sync(last)
+            training.current_microbatch = index
             loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())
+        training.current_microbatch = None
 
         totals = torch.stack((torch.stack(losses).sum(), torch.stack(counts).sum()))
         group = None

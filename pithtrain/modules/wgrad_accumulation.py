@@ -190,10 +190,13 @@ def install_side_grads(model: nn.Module) -> None:
     Keep .grad of each FSDP2 parameter empty while the step accumulates, after the main_grad
     installs (its post_backward has to run before theirs).
     """
+    seen_groups = set()
     for module in model.modules():
         if isinstance(module, FSDPModule):
             for group in fully_shard.state(module)._fsdp_param_groups:
-                attach_side_grads(group)
+                if group not in seen_groups:
+                    attach_side_grads(group)
+                    seen_groups.add(group)
 
 
 def attach_side_grads(group: FSDPParamGroup) -> None:

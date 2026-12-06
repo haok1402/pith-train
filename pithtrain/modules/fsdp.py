@@ -244,9 +244,9 @@ def configure_fsdp(model: nn.Module) -> bool:
             module.set_gradient_divide_factor(1.0)
     groups = [
         group
-        for layer in model.layers
-        if isinstance(layer, FSDPModule)
-        for group in fully_shard.state(layer)._fsdp_param_groups
+        for module in model.layers.modules()
+        if isinstance(module, FSDPModule)
+        for group in fully_shard.state(module)._fsdp_param_groups
     ]
     root = fully_shard.state(model)
     groups = groups or (() if root._auto_reshard_after_forward else root._fsdp_param_groups)
