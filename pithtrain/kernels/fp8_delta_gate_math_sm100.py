@@ -2,10 +2,13 @@
 FP32 DeltaNet gate arithmetic shared by the SM100 activation and gradient quantizers.
 """
 
+import functools
+
+import torch
 import tirx_kernels.tirx_lite as txl
 import tvm_tirx
 
-__all__ = ["DELTA_GATE_TARGET", "delta_gate_chunk", "delta_gate_inverse_rms", "delta_gate_load", "delta_gate_load_rms", "delta_gate_load_weight"]
+__all__ = ["DELTA_GATE_TARGET", "delta_gate_chunk", "delta_gate_inverse_rms", "delta_gate_load", "delta_gate_load_rms", "delta_gate_load_weight", "delta_gate_table"]
 
 
 # PyTorch SiLU uses expf, so keep NVCC from substituting its fast approximation.
@@ -68,28 +71,84 @@ def delta_gate_inverse_rms(lo, hi, eps):
     return rms
 
 
-def gate_value(value, gate, weight, inverse_rms, grad):
+def gate_terms(gate, backward):
     one = txl.float32(1.0)
-    normalized = mul_rn(mul_rn(value, inverse_rms), weight)
     denominator = one + txl.call_pure_extern("expf", -gate, ty=txl.float32)
     quotient = txl.local_scalar("float32")
-    if grad is None:
+    if not backward:
         txl.ptx.div.rn.f32(quotient, gate, denominator)
-        return mul_rn(normalized, quotient)
+        return (quotient,)
     txl.ptx.div.rn.f32(quotient, one, denominator)
     factor = txl.local_scalar("float32")
     txl.ptx.fma.rn.f32(factor, gate, one - quotient, one)
-    return mul_rn(mul_rn(mul_rn(grad, normalized), quotient), factor)
+    return quotient, factor
 
 
-def delta_gate_chunk(out, x_words, gate_words, weight, inverse_rms, grad_words=None):
+GATE_VALUES = 1 << 16
+TABLE_THREADS = 256
+
+
+@functools.cache
+def gate_table_kernel(backward):
+    columns = 2 if backward else 1
+
+    @txl.kernel()
+    def fp8_delta_gate_table(table: txl.Tensor((columns * GATE_VALUES,), txl.f32)):
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=GATE_VALUES // TABLE_THREADS, block=TABLE_THREADS))
+        code = txl.cta_id() * TABLE_THREADS + txl.thread_id()
+        gate = txl.reinterpret(txl.cast(code, "uint32") << txl.uint32(16), ty="float32")
+        terms = gate_terms(gate, backward)
+        for i in range(columns):
+            txl.ptx.st.global_.f32(table.ptr_to([columns * code + i]), terms[i])
+
+    executable = fp8_delta_gate_table.compile(DELTA_GATE_TARGET)
+    return executable, executable["main"]
+
+
+def delta_gate_table(device, backward):
+    """
+    Precompute the exact FP32 SiLU terms for every possible BF16 gate.
+    """
+    table = torch.empty(((2 if backward else 1) * GATE_VALUES,), dtype=torch.float32, device=device)
+    gate_table_kernel(backward)[1](table)
+    return table
+
+
+def load_gate_terms(table, code, backward):
+    if not backward:
+        value = txl.local_scalar("float32")
+        txl.ptx.ld.global_.f32(value, table.ptr_to([code]))
+        return (value,)
+    sigmoid, factor = txl.local_scalar("uint32"), txl.local_scalar("uint32")
+    txl.ptx.ld.global_.v2.b32(sigmoid, factor, table.ptr_to([2 * code]))
+    return txl.reinterpret(sigmoid, ty="float32"), txl.reinterpret(factor, ty="float32")
+
+
+def mul_pair(left, right):
+    result = txl.local_scalar("uint64")
+    txl.ptx.mul.rn.f32x2(result, left, right)
+    return result
+
+
+def delta_gate_chunk(out, x_words, gate_words, weight, inverse_rms, table, grad_words=None):
     """
     Compute and BF16-round eight values before either FP8 reduction reads them.
     """
+    backward = grad_words is not None
+    pair = txl.cuda.make_float2
+    if backward:
+        rms_pair = pair(inverse_rms, inverse_rms)
     for idx in range(4):
         x_lo, x_hi = widen_word(x_words[idx])
-        z_lo, z_hi = widen_word(gate_words[idx])
         weight_lo, weight_hi = weight[2 * idx], weight[2 * idx + 1]
-        grad_lo, grad_hi = (None, None) if grad_words is None else widen_word(grad_words[idx])
-        lo, hi = gate_value(x_lo, z_lo, weight_lo, inverse_rms, grad_lo), gate_value(x_hi, z_hi, weight_hi, inverse_rms, grad_hi)
+        code_lo, code_hi = gate_words[idx] & txl.uint32(0xFFFF), gate_words[idx] >> txl.uint32(16)
+        gate_lo, gate_hi = load_gate_terms(table, code_lo, backward), load_gate_terms(table, code_hi, backward)
+        if backward:
+            values = mul_pair(mul_pair(pair(x_lo, x_hi), rms_pair), pair(weight_lo, weight_hi))
+            values = mul_pair(pair(*widen_word(grad_words[idx])), values)
+            values = mul_pair(mul_pair(values, pair(gate_lo[0], gate_hi[0])), pair(gate_lo[1], gate_hi[1]))
+            lo, hi = txl.cuda.float2_x(values), txl.cuda.float2_y(values)
+        else:
+            lo = mul_rn(mul_rn(mul_rn(x_lo, inverse_rms), weight_lo), gate_lo[0])
+            hi = mul_rn(mul_rn(mul_rn(x_hi, inverse_rms), weight_hi), gate_hi[0])
         txl.ptx.cvt.rn.bf16x2.f32(out[idx], hi, lo)

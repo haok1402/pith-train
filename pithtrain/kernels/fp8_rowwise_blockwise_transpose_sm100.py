@@ -12,11 +12,12 @@ generic scalar kernel.
 import functools
 
 import torch
+from tvm_ffi import use_torch_stream
 import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
-from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight
+from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight, delta_gate_table
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
@@ -626,12 +627,12 @@ def delta_gate_kernel(weight_dtype, compute_inverse_rms):
     """
 
     @txl.kernel()
-    def fp8_quant_delta_gate_tile(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), M: txl.int32, K: txl.int32, eps: txl.float32):
+    def fp8_quant_delta_gate_tile(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype, data_alignment=16), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), table: txl.Tensor((txl.int64(),), txl.f32), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), M: txl.int32, K: txl.int32, eps: txl.float32):
         out_map, out_t_map = txl.stack_alloca("tensormap", 1), txl.stack_alloca("tensormap", 1)
         txl.cu_tensor_map_encode_tiled(out_map, "uint8", 2, out.data, K, M, K, BLOCK, BLOCK, 1, 1, 0, 0, 2, 0)
         txl.cu_tensor_map_encode_tiled(out_t_map, "uint8", 2, out_t.data, M, K, M, BLOCK, BLOCK, 1, 1, 0, 3, 2, 0)
         row_blocks, col_blocks = M >> 7, K >> 7
-        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=row_blocks * col_blocks, block=FAST_THREADS), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=2))
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=row_blocks * col_blocks, block=FAST_THREADS), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=3))
         tidx, warp, tile_idx = txl.thread_id(), txl.warp_id(), txl.cta_id()
         lane = tidx & 31
         smem = txl.smem_pool()
@@ -652,7 +653,7 @@ def delta_gate_kernel(weight_dtype, compute_inverse_rms):
                 for half, words in enumerate((x_lo, x_hi)):
                     z_words = delta_gate_load(gate, offset + 64 * half)
                     base = half * 16 + quad_row * 4
-                    delta_gate_chunk([regs.data[base + i] for i in range(4)], words, z_words, weights[half], rms)
+                    delta_gate_chunk([regs.data[base + i] for i in range(4)], words, z_words, weights[half], rms, table)
 
         quantize_tiles(x, txl.cast(K, "int64"), None, s_rows, s_tile_t, s_amax, None, txl.int32(0), txl.int32(0), tile_idx, None, out_map, out_t_map, out_scale, out_t_scale, M, K, row_blocks, col_blocks, tile_idx + 1, tidx, lane, warp, is_oneshot=True, load_gated_tile=load_gated_tile)
 
@@ -677,5 +678,7 @@ def fp8_quant_delta_gate_sm100(x, weight, inverse_rms, gate, eps):
     out_t = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
     scale_t = torch.empty((K // BLOCK, M // BLOCK), dtype=torch.float32, device=device)
     rms_arg = x.view(torch.float32).flatten() if inverse_rms is None else inverse_rms.flatten()
-    delta_gate_kernel(TIRX_DTYPE[weight.dtype], inverse_rms is None)(x.flatten(), gate.flatten(), weight, rms_arg, out.view(torch.uint8).flatten(), scale.flatten(), out_t.view(torch.uint8).flatten(), scale_t.flatten(), M, K, eps)
+    with use_torch_stream():
+        table = delta_gate_table(device, backward=False)
+        delta_gate_kernel(TIRX_DTYPE[weight.dtype], inverse_rms is None)(x.flatten(), gate.flatten(), weight, rms_arg, table, out.view(torch.uint8).flatten(), scale.flatten(), out_t.view(torch.uint8).flatten(), scale_t.flatten(), M, K, eps)
     return out, scale.T, out_t, scale_t
