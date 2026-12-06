@@ -69,8 +69,8 @@ if __name__ == "__main__":
     cfg = make_recipe(
         "qwen3.5-35b-a3b",
         ep=4,
-        microbatch=1,
+        microbatch=2,
         fp8=False,
-        prepare_model=partial(prepare, reshard_after_forward=False),
+        prepare_model=partial(prepare, layers_per_group=2),
     )
     launch(cfg)
