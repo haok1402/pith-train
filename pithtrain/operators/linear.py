@@ -13,9 +13,11 @@ from pithtrain.contexts.fp8_weight_cache import FP8WeightCacheControl
 from pithtrain.kernels import (
     act_scale_like,
     fp8_channels_as_rows,
+    fp8_dense_scale_packing_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
     fp8_gemm_nt,
+    fp8_pack_dense_activation_scale,
     fp8_quant_act,
     fp8_quant_delta_gate,
     fp8_quant_delta_grad,
@@ -164,19 +166,31 @@ def fp8_quantize_activation(
     The input quantization of fp8_linear_fwd on its own, so projections that share an input
     quantize it once. Returns (input_fp8, scale_input, input_t_fp8, scale_input_t).
     """
-    return fp8_quant_act(input_2d)
+    fp8, scale, transposed, scale_t = fp8_quant_act(input_2d)
+    if fp8_dense_scale_packing_supported():
+        scale = fp8_pack_dense_activation_scale(scale)
+    return fp8, scale, transposed, scale_t
 
 
-@fp8_quantize_activation.register_fake
-def _(input_2d):
+def quantized_activation_metadata(input_2d, packed=False):
     M, K = input_2d.shape
     device = input_2d.device
     input_fp8 = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device)
-    scale_input = act_scale_like(M, (K + 127) // 128, device)
+    if packed:
+        scale_input = torch.empty_strided(
+            (M, (K + 511) // 512), (1, (M + 3) // 4 * 4), dtype=torch.int32, device=device
+        )
+    else:
+        scale_input = act_scale_like(M, (K + 127) // 128, device)
     input_t_fp8 = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
     size = ((K + 127) // 128, (M + 127) // 128)
     scale_input_t = torch.empty(size, dtype=torch.float32, device=device)
     return input_fp8, scale_input, input_t_fp8, scale_input_t
+
+
+@fp8_quantize_activation.register_fake
+def _(input_2d):
+    return quantized_activation_metadata(input_2d, fp8_dense_scale_packing_supported())
 
 
 @torch.library.custom_op("pithtrain::fp8_quantize_delta_gate", mutates_args=())
@@ -188,7 +202,7 @@ def fp8_quantize_delta_gate(
 
 @fp8_quantize_delta_gate.register_fake
 def _(value, gate, norm_weight, inv_rms):
-    return fp8_quantize_activation(value)
+    return quantized_activation_metadata(value)
 
 
 @torch.library.custom_op("pithtrain::fp8_linear_fwd_prequantized", mutates_args=())
