@@ -193,8 +193,8 @@ def large_scatter_inputs(H: int, G: int, m: int):
         "fp8_scatter_quant",
         keep=lambda c: (
             c["model"] in ("qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
-            and c["axes"]["ep"] in (4, 8)
-            and c["axes"]["T"] == 4096
+            and c["axes"]["ep"] in (4, 8, 16)
+            and any(mesh.startswith("ctx4k-cp1-") for mesh in c["meshes"])
             and c["axes"]["routing"] == "lognormal"
         ),
     ),
@@ -203,7 +203,7 @@ def test_dispatch_payload(case):
     axes = case["axes"]
     groups, hidden = axes["G"], axes["hidden"]
     if not fp8_dispatch_supported(hidden):
-        pytest.skip("requires the SM90 dispatch packer")
+        pytest.skip("requires an aligned packed dispatch layout")
     rng = torch.Generator(device="cuda").manual_seed(seed_of(case))
     inp = stage3_input(case, rng)
     expert_idxs, expand = inp["expert_idxs"], inp["expand_idx"]
@@ -212,6 +212,8 @@ def test_dispatch_payload(case):
     wire = pack_fp8_dispatch(source, gather)
     prequantized, prequantized_scales, *_ = fp8_quant_act(source)
     assert torch.equal(wire, pack_fp8_dispatch(prequantized, gather, prequantized_scales))
+    prequantized, packed_scales, *_ = fp8_quant_act(source, packed=True)
+    assert torch.equal(wire, pack_fp8_dispatch(prequantized, gather, packed_scales))
     codes, scales = fp8_quant_grad_reference(source[gather])
     assert_fp8_equal(wire[:, :hidden].contiguous().view(torch.float8_e4m3fn), codes, "packed")
     sent_scales = (wire[:, hidden:].to(torch.int32) << 23).view(torch.float32)
@@ -229,15 +231,18 @@ def test_dispatch_payload(case):
     )
     assert_scale_equal(row_scales[reverse], scales[expand], "received scales")
     decoded = (codes.float().unflatten(1, (-1, BLOCK)) * scales.unsqueeze(-1)).flatten(1).bfloat16()
-    decoded_quant, decoded_reverse, *_ = scatter_quant(
-        decoded, *args, group_counts=inp["group_counts"]
-    )
-    assert torch.equal(reverse, decoded_reverse)
     check_layout(offsets, sizes_tensor, sizes, axes["group_sizes"])
     expected_slots = torch.full_like(slots, -1)
     expected_slots[reverse] = torch.arange(expert_idxs.numel(), device=slots.device, dtype=slots.dtype)
     assert torch.equal(slots, expected_slots)
-    assert torch.equal(group_ids, fp8_group_indices(offsets, slots.numel()))
+    expected_groups = fp8_group_indices(offsets, slots.numel())
+    if expected_groups is None:
+        assert group_ids is None
+    else:
+        assert torch.equal(group_ids, expected_groups)
+    grouped_decoded = decoded.new_zeros((slots.numel(), hidden))
+    grouped_decoded.index_copy_(0, reverse, decoded[expand])
+    decoded_quant = fp8_quant_grouped(grouped_decoded, offsets)
     assert_fp8_equal(kmajor, decoded_quant[2], "decoded K-major codes")
     assert_scale_equal(kmajor_scales, decoded_quant[3], "decoded K-major scales")
 

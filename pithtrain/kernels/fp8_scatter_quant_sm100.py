@@ -33,9 +33,12 @@ import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
+from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm100 import fp8_quant_act_sm100
+from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_bytes
+
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["scatter_quant_sm100"]
+__all__ = ["pack_fp8_dispatch_sm100", "scatter_quant_sm100"]
 
 
 def max_fmaxf(a, b):
@@ -86,6 +89,62 @@ MAX_CACHE_STEPS = 16  # count-pass steps cached in the idle stage ring: warps x 
 COUNT_WARPS = 32
 PREFETCH_UNITS = 2048  # 16-byte units per L2 prefetch (32 KiB)
 PREFETCH_CAP_BYTES = 0 << 20  # bytes of `gathered` warmed into L2 at entry (more only evicts itself)
+
+
+@functools.cache
+def dispatch_pack_kernel(width, packed_scales):
+    """
+    Gather one indexed FP8 row per warp, including its E8M0 bytes.
+    """
+    blocks, warps = width // BLOCK, 4
+    wire_width = width + blocks
+
+    @txl.kernel()
+    def pack_dispatch(source: txl.Tensor((txl.int64(),), txl.u8), indices: txl.Tensor((txl.int64(),), txl.i64), scales: txl.Tensor((txl.int64(),), txl.u8), output: txl.Tensor((txl.int64(),), txl.u8), rows: txl.int32, scale_stride: txl.int64):
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=((rows + warps - 1) // warps,), block=warps * 32))
+        tid = txl.thread_id()
+        lane, dst = tid % 32, txl.cta_id() * warps + tid // 32
+        with txl.if_(dst < rows), txl.then_():
+            src = txl.local_scalar("int64")
+            txl.ptx.ld.global_.s64(src, indices.ptr_to([dst]))
+            dst_offset = txl.cast(dst, "int64") * wire_width
+            lo, hi = txl.local_scalar("uint32"), txl.local_scalar("uint32")
+            for chunk in range(width // 256):
+                col = chunk * 256 + lane * 8
+                txl.ptx.ld.global_.v2.b32(lo, hi, source.ptr_to([src * width + col]))
+                txl.ptx.st.global_.v2.b32(output.ptr_to([dst_offset + col]), lo, hi)
+            for group in range((blocks + 31) // 32):
+                block = group * 32 + lane
+                with txl.if_(block < blocks), txl.then_():
+                    exponent = txl.local_scalar("uint32")
+                    if packed_scales:
+                        offset = (txl.cast(block // 4, "int64") * scale_stride + src) * 4 + block % 4
+                        txl.ptx.ld.global_.u8(exponent, scales.ptr_to([offset]))
+                    else:
+                        txl.ptx.ld.global_.b32(exponent, scales.ptr_to([(src + block * scale_stride) * 4]))
+                        txl.assign(exponent, txl.shift_right(exponent, txl.uint32(23)))
+                    txl.ptx.st.global_.b8(output.ptr_to([dst_offset + width + block]), exponent)
+
+    return entry_function(pack_dispatch.compile(TARGET))
+
+
+def pack_fp8_dispatch_sm100(source, indices, scales=None):
+    """
+    Pack contiguous E4M3 codes and E8M0 scales for indexed rows into a uint8 transport tensor.
+    """
+    m, width = source.shape
+    rows, blocks = indices.numel(), width // BLOCK
+    padded_rows = (rows + 1023) // 1024 * 1024
+    output = torch.empty((padded_rows, width + blocks), dtype=torch.uint8, device=source.device)[:rows]
+    if rows == 0:
+        return output
+    if scales is None:
+        source, scales, _, _ = fp8_quant_act_sm100(source, packed=True)
+    packed = scales.dtype == torch.int32
+    stride = scales.stride(1)
+    storage = packed_scale_bytes(scales) if packed else scales.as_strided((m + (blocks - 1) * stride,), (1,)).view(torch.uint8)
+    dispatch_pack_kernel(width, packed)(source.view(torch.uint8).flatten(), indices, storage, output.flatten(), rows, stride)
+    return output
 
 
 def pad_to_block(x):
@@ -161,11 +220,11 @@ def count_kernel(group_bound):
 
 
 @functools.cache
-def fused_kernel(N, group_bound, wide, is_large, cache_static, save_route):
+def fused_kernel(N, group_bound, wide, is_large, cache_static, save_route, packed_payload):
     """
     The compiled cooperative kernel for one compile-time configuration.
     """
-    prim_func = fused_traced(N, group_bound, wide, is_large, cache_static, save_route).func  # cooperative launch: LaunchConfig(cooperative=True)
+    prim_func = fused_traced(N, group_bound, wide, is_large, cache_static, save_route, packed_payload).func  # cooperative launch: LaunchConfig(cooperative=True)
     return entry_function(tvm_tirx.tirx.compile(tvm_tirx.IRModule({"main": prim_func}), target=TARGET, pipeline="tirx"))
 
 
@@ -204,7 +263,7 @@ class TailTask:
 
 
 @functools.cache
-def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
+def fused_traced(N, group_bound, wide, is_large, cache_static, save_route, packed_payload):
     """
     The traced cooperative kernel: count, rank, then stream (module docstring).
     """
@@ -226,7 +285,7 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
     num_tile_cols = N // TILE_N if has_tail64 else (num_scale_cols + blocks_per_insn - 1) // blocks_per_insn
     num_dynamic_cols = max(1, num_tile_cols // 2)  # last tile columns handed out dynamically (tail balancing across SMs)
     num_static_cols = num_tile_cols - num_dynamic_cols  # first tile columns assigned statically
-    row_words = N // 2  # words per bf16 row
+    row_words = (N + num_scale_cols) // 4 if packed_payload else N // 2
     groups_per_lane = group_bound // 32
     stage_words = rows_per_lane * THREADS * words_per_lane
     # during the sort the idle stage ring holds the per-warp histograms (at its tail) and the step cache
@@ -532,19 +591,23 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
         def stage_ptr(stage_idx, j):
             return s_stage.ptr_to([((stage_idx * rows_per_lane + j) * THREADS + tidx) * words_per_lane])
 
+        def packed_exp_ptr(stage_idx, j):
+            return txl.ptx.addr(stage_ptr(stage_idx, j), lane_elems)
+
         use_col_check = not (N % TILE_N == 0 or has_tail64)  # else every stream tile column lies inside N
 
         def issue_tile(slot_list, list_start, tile_col, stage_idx, global_slots=False):
             col = tile_col * TILE_N + col_sub * BLOCK + col_lane * lane_elems
+            col_words = col // (4 if packed_payload else 2)
             for j in range(rows_per_lane):
                 if global_slots:
                     txl.ptx.ld.global_.b32(row_sources[j], slot_list.ptr_to([list_start + local_row(j)]))
                 else:
                     txl.ptx.ld.shared.s32(row_sources[j], slot_list.ptr_to([list_start + local_row(j)]))
             if is_large:
-                col_word = txl.local_scalar("int64", init=txl.cast(col // 2, "int64"))
+                col_word = txl.local_scalar("int64", init=txl.cast(col_words, "int64"))
             else:  # word index fits int32: padding rows (-1) stay negative, as 0 <= col/2 < N/2
-                col_word = txl.local_scalar("int32", init=col // 2)
+                col_word = txl.local_scalar("int32", init=col_words)
             for j in range(rows_per_lane):
                 if is_large:
                     skip = row_sources[j] < 0 if not use_col_check else txl.Or(row_sources[j] < 0, col >= N)
@@ -553,7 +616,13 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
                     word_idx = txl.local_scalar("int32", init=row_sources[j] + col_word)
                     skip = row_sources[j] < 0 if not use_col_check else txl.Or(row_sources[j] < 0, col >= N)
                     word_offset = txl.cast(word_idx, "int64")
-                txl.ptx[copy_insn](stage_ptr(stage_idx, j), gathered.ptr_to([word_offset]), copy_bytes, txl.ptx.pred(skip))
+                if packed_payload:
+                    scale_col = tile_col * blocks_per_insn + col_sub
+                    exp_word = word_offset - txl.cast(col_words, "int64") + N // 4 + scale_col // 4
+                    txl.ptx["cp.async.ca.shared.global"](stage_ptr(stage_idx, j), gathered.ptr_to([word_offset]), lane_elems, txl.ptx.pred(skip))
+                    txl.ptx["cp.async.ca.shared.global"](packed_exp_ptr(stage_idx, j), gathered.ptr_to([exp_word]), 4, txl.ptx.pred(skip))
+                else:
+                    txl.ptx[copy_insn](stage_ptr(stage_idx, j), gathered.ptr_to([word_offset]), copy_bytes, txl.ptx.pred(skip))
 
         # column-outer order over the static tiles: every CTA sweeps the column tiles at about the
         # same pace, so the slots of a token (same gathered row, different row blocks) read each
@@ -661,6 +730,31 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
                 with txl.if_(tidx == THREADS - 1), txl.then_():
                     issue_claim()
 
+        def load_packed_tile_words(stage_idx, row_start, col, scale_col):
+            values = txl.alloc_local([lane_elems // 4], "uint32")
+            exp_word, exponent = txl.local_scalar("uint32"), txl.local_scalar("uint32")
+            code_pair, decoded = txl.local_scalar("uint16"), txl.local_scalar("uint32")
+            for j in range(rows_per_lane):
+                row = row_start + local_row(j)
+                txl.ptx.ld.shared.u32(exp_word, packed_exp_ptr(stage_idx, j))
+                exp = txl.bitwise_and(txl.shift_right(exp_word, txl.cast((scale_col % 4) * 8, "uint32")), txl.uint32(255))
+                # cp.async zero-fills padding, whose all-zero block uses the minimum scale.
+                txl.assign(exponent, txl.max(exp, txl.uint32(105)))
+                scale_bits = txl.shift_left(exponent, txl.uint32(7))
+                scale_pair_bits = scale_bits | txl.shift_left(scale_bits, txl.uint32(16))
+                if lane_elems == 8:
+                    txl.ptx.ld.shared.v2.b32(values[0], values[1], stage_ptr(stage_idx, j))
+                    txl.ptx.st.global_.v2.b32(x_fp8.ptr_to([txl.cast(row, "int64") * (N // 4) + col // 4]), values[0], values[1])
+                else:
+                    txl.ptx.ld.shared.b32(values[0], stage_ptr(stage_idx, j))
+                    txl.ptx.st.global_.b32(x_fp8.ptr_to([txl.cast(row, "int64") * (N // 4) + col // 4]), values[0])
+                with txl.if_(col_lane == 0), txl.then_():
+                    txl.ptx.st.global_.f32(x_scale.ptr_to([scale_col * (num_row_blocks * BLOCK) + row]), txl.reinterpret(txl.shift_left(exponent, txl.uint32(23)), ty="float32"))
+                for k in range(words_per_lane):
+                    txl.assign(code_pair, txl.cast(txl.shift_right(values[k // 2], txl.uint32((k % 2) * 16)), "uint16"))
+                    txl.ptx["cvt.rn.bf16x2.e4m3x2"](decoded, code_pair)
+                    txl.ptx.mul.rn.bf16x2(words[j * words_per_lane + k], decoded, scale_pair_bits)
+
         def load_tile_words(stage_idx):
             for j in range(rows_per_lane):
                 if words_per_lane == 4:
@@ -678,10 +772,11 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
             for j in range(1, rows_per_lane):
                 for k in range(words_per_lane):
                     txl.ptx[MAX_ABS](col_max[k], col_max[k], words[j * words_per_lane + k])
-            for j in range(rows_per_lane):
-                txl.assign(row_max[j], words[j * words_per_lane])
-                for k in range(1, words_per_lane):
-                    txl.ptx[MAX_ABS](row_max[j], row_max[j], words[j * words_per_lane + k])
+            if not packed_payload:
+                for j in range(rows_per_lane):
+                    txl.assign(row_max[j], words[j * words_per_lane])
+                    for k in range(1, words_per_lane):
+                        txl.ptx[MAX_ABS](row_max[j], row_max[j], words[j * words_per_lane + k])
 
         def reduce_row_amax():
             """
@@ -762,6 +857,8 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
                 )
 
         def quantize(out, rcp_of, tile_col, col_ok):
+            if packed_payload and out is x_fp8:
+                return
             # N not a multiple of the tile width: only the last tile column needs per-row column
             # checks; full tiles take the unchecked copy of the pass (tile-uniform branch)
             if N % TILE_N == 0:
@@ -1054,23 +1151,26 @@ def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
             issue_nth(tile_ordinal + STAGES - 1, (tile_ordinal + STAGES - 1) % STAGES)
             txl.ptx.cp.async_.commit_group()
             txl.ptx.cp.async_.wait_group(STAGES - 1)
-            load_tile_words(tile_ordinal % STAGES)
-
             col = txl.local_scalar("int32", init=tile_col * TILE_N + col_sub * BLOCK + col_lane * lane_elems)
             scale_col = tile_col * blocks_per_insn + col_sub  # this lane's 128-column scale block
             col_ok = col < N
+            if packed_payload:
+                load_packed_tile_words(tile_ordinal % STAGES, row_start, col, scale_col)
+            else:
+                load_tile_words(tile_ordinal % STAGES)
             reduce_lane_maxima()
-            row_sel = reduce_row_amax()
-            amax_bits = txl.bitwise_and(row_max[0], txl.uint32(0x7FFF7FFF))
-            amax = max_fmaxf(bf16_lo(amax_bits), bf16_hi(amax_bits))
-            cvt_e8m0_pair(scale_pair, txl.float32(0.0), amax)
-            txl.assign(row_exp, txl.bitwise_and(txl.cast(scale_pair, "uint32"), txl.uint32(0xFF)))
             lane_row_start = row_start + warp * rows_per_warp + row_sub
-            with txl.if_(txl.And((lane & (lanes_per_row // rows_per_lane - 1)) == 0, scale_col < num_scale_cols)), txl.then_():
-                txl.ptx.st.global_.f32(
-                    x_scale.ptr_to([scale_col * (num_row_blocks * BLOCK) + lane_row_start + row_sel * rows_per_insn]),
-                    txl.reinterpret(txl.shift_left(row_exp, txl.uint32(23)), ty="float32"),
-                )
+            if not packed_payload:
+                row_sel = reduce_row_amax()
+                amax_bits = txl.bitwise_and(row_max[0], txl.uint32(0x7FFF7FFF))
+                amax = max_fmaxf(bf16_lo(amax_bits), bf16_hi(amax_bits))
+                cvt_e8m0_pair(scale_pair, txl.float32(0.0), amax)
+                txl.assign(row_exp, txl.bitwise_and(txl.cast(scale_pair, "uint32"), txl.uint32(0xFF)))
+                with txl.if_(txl.And((lane & (lanes_per_row // rows_per_lane - 1)) == 0, scale_col < num_scale_cols)), txl.then_():
+                    txl.ptx.st.global_.f32(
+                        x_scale.ptr_to([scale_col * (num_row_blocks * BLOCK) + lane_row_start + row_sel * rows_per_insn]),
+                        txl.reinterpret(txl.shift_left(row_exp, txl.uint32(23)), ty="float32"),
+                    )
             partial_base = store_col_partials()
 
             # named barriers: warps num_fold_warps.. hand their column partials to the fold warps
@@ -1187,7 +1287,10 @@ def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padd
     assert padding_alignment == 128, "the per-channel FP8 layout needs 128-row groups"
     device = gathered.device
     m = expert_idxs.shape[0]
-    N = gathered.shape[1]
+    packed_payload = gathered.dtype == torch.uint8
+    N = gathered.shape[1] // (BLOCK + 1) * BLOCK if packed_payload else gathered.shape[1]
+    if packed_payload and (N <= 0 or N % 1024 or gathered.shape[1] != N + N // BLOCK):
+        raise ValueError("packed FP8 dispatch needs complete, 1024-channel-aligned payload rows")
     if m == 0:
         result = empty_outputs(N, device)
         return (*result, torch.empty(0, dtype=torch.int32, device=device)) if save_route else result
@@ -1232,8 +1335,8 @@ def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padd
     args = [
         gathered.view(-1).view(torch.int32), experts, expand, offs, ks_t, reverse,
         x_fp8.view(-1).view(torch.int32), x_scale_t.view(-1), x_ch.view(-1).view(torch.int32), x_ch_scale.view(-1),
-        ws, src_of_row, grouped_slots, m, num_groups, ntiles, int(expand_idx is None), num_ctas, min(gathered.numel() * 2, PREFETCH_CAP_BYTES) // 16,
+        ws, src_of_row, grouped_slots, m, num_groups, ntiles, int(expand_idx is None), num_ctas, min(gathered.nbytes, PREFETCH_CAP_BYTES) // 16,
     ] + group_counts + [0] * (group_bound - num_groups)
-    fused_kernel(N, group_bound, wide, gathered.numel() // 2 >= 2**31 - 1, cache_static, save_route)(*args)
+    fused_kernel(N, group_bound, wide, gathered.nbytes // 4 >= 2**31 - 1, cache_static, save_route, packed_payload)(*args)
     result = (x_fp8, x_scale, x_ch, x_ch_scale), reverse, offs, ks, ks_t
     return (*result, grouped_slots) if save_route else result

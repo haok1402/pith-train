@@ -9,21 +9,28 @@ __all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_quant_grad", "fp8_dispatch_s
 
 def fp8_dispatch_supported(hidden_size: int) -> bool:
     """
-    Whether SM90 can dispatch E4M3 blocks and byte scales with aligned wire rows.
+    Whether the accelerator can dispatch E4M3 blocks and byte scales with aligned wire rows.
     """
-    return ARCH_MAJOR == 9 and hidden_size % 1024 == 0
+    return ARCH_MAJOR in (9, 10) and hidden_size > 0 and hidden_size % 1024 == 0
 
 
 def pack_fp8_dispatch(source: torch.Tensor, indices: torch.Tensor, scales: torch.Tensor | None = None) -> torch.Tensor:
     """
-    Gather contiguous BF16 (tokens, hidden) rows on SM90 using int64 indices.
+    Gather contiguous BF16 (tokens, hidden) rows using contiguous int64 indices.
     The uint8 (rows, hidden + hidden / 128) payload stores E4M3 codes followed by
     one E8M0 scale exponent per 128 consecutive channels. Source values are finite. When scales
-    are supplied, source is contiguous E4M3 and scales are the MN-major fp32 rowwise operands
-    from fp8_quant_act. In that case gather their bytes and exponents directly.
+    are supplied, source is contiguous E4M3 and scales are the MN-major rowwise operands from
+    fp8_quant_act (FP32, or packed int32 on SM100). Gather their bytes and exponents directly.
     """
-    from pithtrain.kernels.fp8_scatter_quant_sm90 import pack_fp8_dispatch_sm90
-    return pack_fp8_dispatch_sm90(source, indices, scales)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_scatter_quant_sm90 import pack_fp8_dispatch_sm90
+            return pack_fp8_dispatch_sm90(source, indices, scales)
+        case 10:
+            from pithtrain.kernels.fp8_scatter_quant_sm100 import pack_fp8_dispatch_sm100
+            return pack_fp8_dispatch_sm100(source, indices, scales)
+        case _:
+            raise NotImplementedError(f"Packed FP8 dispatch requires SM90 or SM100, got {ARCH_MAJOR}.x")
 
 
 def fp8_dispatch_input_grad(grad: torch.Tensor, rows: torch.Tensor, expand: torch.Tensor, num_src_rows: int) -> torch.Tensor:
@@ -69,12 +76,19 @@ def fp8_scatter_dispatch_with_route(gathered: torch.Tensor, expert_idxs: torch.T
 
 def fp8_scatter_packed_dispatch(packed: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: torch.Tensor | None, group_counts: list[int] | None) -> tuple:
     """
-    SM90 scatter_quant for uint8 packed dispatch, with two additional contiguous int32 vectors
-    of length M. The first maps a grouped row to its original slot, or -1 for a padding row.
-    The second gives the DeepGEMM expert ID of every grouped row, including padding.
+    Scatter and quantize uint8 packed dispatch. Also return the contiguous int32 slot map of
+    length M (-1 for padding) and, on SM90, the int32 expert ID of every grouped row. SM100
+    returns None for the expert IDs.
     """
-    from pithtrain.kernels.fp8_scatter_quant_sm90 import scatter_quant_sm90
-    return scatter_quant_sm90(packed, expert_idxs, num_groups, expand_idx, group_counts=group_counts, save_route=True)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_scatter_quant_sm90 import scatter_quant_sm90
+            return scatter_quant_sm90(packed, expert_idxs, num_groups, expand_idx, group_counts=group_counts, save_route=True)
+        case 10:
+            from pithtrain.kernels.fp8_scatter_quant_sm100 import scatter_quant_sm100
+            return (*scatter_quant_sm100(packed, expert_idxs, num_groups, expand_idx, group_counts=group_counts, save_route=True), None)
+        case _:
+            raise NotImplementedError(f"Packed FP8 dispatch requires SM90 or SM100, got {ARCH_MAJOR}.x")
 
 
 def fp8_dispatch_quant_grad(grad: torch.Tensor, slots: torch.Tensor, offsets: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -103,7 +117,7 @@ def scatter_quant(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups:
     - gathered: bf16 (m_src, N) received (deduplicated) tokens. expert_idxs: int64 (m,), the
       local expert (< num_groups) of each token slot. expand_idx: int64 (m,), the row of gathered
       of each slot, or None for the identity (then m_src must equal m, else ValueError). Inputs
-      are not modified. SM90 also accepts pack_fp8_dispatch's uint8 payload. Its rowwise bytes
+      are not modified. Both devices also accept pack_fp8_dispatch's uint8 payload. Its rowwise bytes
       and scales are carried through directly, and its K-major operand is quantized from the
       decoded values for weight gradients.
     - padding_alignment must be 128. group_counts: the true per-expert slot counts on the host, if
