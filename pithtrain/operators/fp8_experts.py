@@ -27,6 +27,7 @@ from pithtrain.kernels import (
     fp8_silu_mul_bwd,
     fp8_silu_mul_fwd,
     fp8_silu_mul_gu_bwd,
+    fp8_silu_mul_gu_bwd_wgrad,
     fp8_silu_mul_gu_fwd,
     group_bias_add,
     k_grouped_fp8_gemm,
@@ -320,9 +321,15 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         dh = fp8_grouped_gemm(
             (dy_fp8, dy_scale), (w_down_t, w_down_scale_t), inter, grouped_mm_offs, group_indices
         )
-        _, _, h_kmajor, h_kmajor_scale = fp8_silu_mul_gu_fwd(
-            gate_up, grouped_mm_offs, layout="kmajor"
-        )
+        if slot_experts is None:
+            _, _, h_kmajor, h_kmajor_scale = fp8_silu_mul_gu_fwd(
+                gate_up, grouped_mm_offs, layout="kmajor"
+            )
+            dgu_quant = None
+        else:
+            dgu_quant, (h_kmajor, h_kmajor_scale) = fp8_silu_mul_gu_bwd_wgrad(
+                dh, gate_up, grouped_mm_offs
+            )
         fp8_grouped_wgrad(
             (dy_kmajor, dy_kmajor_scale),
             (h_kmajor, h_kmajor_scale),
@@ -331,7 +338,8 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
             w_down,
             tuple(w_down.shape),
         )
-        dgu_quant = fp8_silu_mul_gu_bwd(dh, gate_up, grouped_mm_offs)
+        if dgu_quant is None:
+            dgu_quant = fp8_silu_mul_gu_bwd(dh, gate_up, grouped_mm_offs)
         del dh
         dx = fp8_grouped_gemm(
             dgu_quant[:2], (w_gate_up_t, w_gate_up_scale_t), hidden, grouped_mm_offs, group_indices

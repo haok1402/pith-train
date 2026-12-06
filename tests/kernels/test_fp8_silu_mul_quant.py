@@ -5,7 +5,12 @@ The fused SiLU-mul + FP8 quantizations at the fp8_silu_mul_quant cases, against 
 import pytest
 import torch
 
-from pithtrain.kernels import fp8_silu_mul_gu_fwd
+from pithtrain.kernels import (
+    fp8_dispatch_supported,
+    fp8_silu_mul_gu_bwd,
+    fp8_silu_mul_gu_bwd_wgrad,
+    fp8_silu_mul_gu_fwd,
+)
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import (
     FP8,
@@ -60,3 +65,13 @@ def test_swiglu_single_layout(case):
     assert_scale_equal(rowwise[1], both[1], "rowwise scales")
     assert_fp8_equal(kmajor[2], both[2], "K-major")
     assert_scale_equal(kmajor[3], both[3], "K-major scales")
+
+    if fp8_dispatch_supported(axes["hidden"]):
+        dh = randn(rng, axes["fp8_rows"], axes["inter"])
+        grads = fp8_silu_mul_gu_bwd(dh, gu, offsets)
+        fused_grads, fused_h = fp8_silu_mul_gu_bwd_wgrad(dh, gu, offsets)
+        for i in (0, 2):
+            assert_fp8_equal(fused_grads[i], grads[i], "SwiGLU gradient")
+            assert_scale_equal(fused_grads[i + 1], grads[i + 1], "SwiGLU gradient scales")
+        assert_fp8_equal(fused_h[0], kmajor[2], "SwiGLU wgrad activation")
+        assert_scale_equal(fused_h[1], kmajor[3], "SwiGLU wgrad scales")
