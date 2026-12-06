@@ -59,6 +59,8 @@ def fp8_quant_delta_gate(x: torch.Tensor, weight: torch.Tensor, inverse_rms: tor
             assert x.shape == gate.shape and x.ndim in (2, 3) and x.dtype == gate.dtype == torch.bfloat16
             assert x.is_contiguous() and gate.is_contiguous() and weight.shape == (128,) and weight.is_contiguous()
             assert (x.ndim == 2 or x.shape[-1] == 128) and x.shape[-1] % 128 == 0
+            assert weight.dtype in (torch.float32, torch.bfloat16)
+            assert inverse_rms is None or (inverse_rms.dtype == torch.float32 and inverse_rms.numel() == x.numel() // 128)
             return fp8_quant_delta_gate_sm100(x.flatten(1), weight, inverse_rms, gate.flatten(1), eps)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")

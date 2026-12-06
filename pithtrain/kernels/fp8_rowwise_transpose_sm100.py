@@ -16,11 +16,12 @@ strides) takes a scalar generic kernel.
 import functools
 
 import torch
+from tvm_ffi import use_torch_stream
 import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
-from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight
+from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight, delta_gate_table
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
@@ -611,8 +612,8 @@ def delta_grad_kernel(weight_dtype, compute_inverse_rms):
     """
 
     @txl.kernel()
-    def fp8_quant_delta_grad_tile(grad: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), out_tok: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_tok: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_t: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1), M: txl.int32, N: txl.int32, eps: txl.float32):
-        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=(N >> 7) * (M >> 7), block=THREADS), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=2))
+    def fp8_quant_delta_grad_tile(grad: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype, data_alignment=16), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), table: txl.Tensor((txl.int64(),), txl.f32), out_tok: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_tok: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_t: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1), M: txl.int32, N: txl.int32, eps: txl.float32):
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=(N >> 7) * (M >> 7), block=THREADS), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=4))
         bx, warp, lane = txl.cta_id(), txl.warp_id(), txl.lane_id()
         col_blocks = N >> 7
         tile_row_idx, tile_col_idx = txl.truncdiv(bx, col_blocks), txl.truncmod(bx, col_blocks)
@@ -636,7 +637,7 @@ def delta_grad_kernel(weight_dtype, compute_inverse_rms):
             for half, x_words in enumerate((x_lo, x_hi)):
                 gate_words, grad_words = delta_gate_load(gate, offset + 64 * half), delta_gate_load(grad, offset + 64 * half)
                 base = row_group * 8 + half * 4
-                delta_gate_chunk([words[base + i] for i in range(4)], x_words, gate_words, weights[half], rms, grad_words)
+                delta_gate_chunk([words[base + i] for i in range(4)], x_words, gate_words, weights[half], rms, table, grad_words)
 
         stage_tile(s_tile, words, tile)
         quantize_tile_rows(out_tok, s_row_scale, words, tile)
@@ -666,5 +667,7 @@ def fp8_quant_delta_grad_sm100(grad, x, gate, weight, inverse_rms, eps):
     out_t = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
     scale_t = torch.empty((M // BLOCK, K), dtype=torch.float32, device=device)
     rms_arg = x.view(torch.float32).flatten() if inverse_rms is None else inverse_rms.flatten()
-    delta_grad_kernel(GENERIC_DTYPES[weight.dtype], inverse_rms is None)(grad.flatten(), x.flatten(), gate.flatten(), weight, rms_arg, out.view(torch.uint8).flatten(), scale.view(torch.int32).flatten(), out_t.view(torch.uint8).flatten(), scale_t.view(torch.int32).flatten(), M, K, eps)
+    with use_torch_stream():
+        table = delta_gate_table(device, backward=True)
+        delta_grad_kernel(GENERIC_DTYPES[weight.dtype], inverse_rms is None)(grad.flatten(), x.flatten(), gate.flatten(), weight, rms_arg, table, out.view(torch.uint8).flatten(), scale.view(torch.int32).flatten(), out_t.view(torch.uint8).flatten(), scale_t.view(torch.int32).flatten(), M, K, eps)
     return out, scale.T, out_t, scale_t.T

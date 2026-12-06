@@ -600,6 +600,40 @@ def test_delta_gate_preserves_quantized_gradient() -> None:
             assert torch.equal(got, want)
 
 
+@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
+def test_delta_gate_blackwell(batch, weight_dtype):
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("This case exercises Blackwell's fused RMS and BF16 weight paths")
+
+    generator = torch.Generator(device="cuda").manual_seed(113 + batch)
+    shape = (batch * 4096, 32, BLOCK)
+    value, gate, grad = [
+        torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
+        for _ in range(3)
+    ]
+    weight = torch.randn((BLOCK,), dtype=weight_dtype, device="cuda", generator=generator)
+    eps = 3e-6
+    values = value.float()
+    inverse_rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt()
+    normalized = (values * inverse_rms) * weight.float()
+    forward = (normalized * F.silu(gate.float())).bfloat16().flatten(1)
+    backward = (
+        torch.ops.aten.silu_backward(grad.float() * normalized, gate.float()).bfloat16().flatten(1)
+    )
+    expected_activation = (
+        *fp8_quant_grad_reference(forward),
+        *fp8_quant_weight_reference(forward.T),
+    )
+    expected_gradient = (*fp8_quant_grad_reference(backward), *fp8_quant_grad_reference(backward.T))
+    for rms in (None, inverse_rms):
+        activation = fp8_quant_delta_gate(value, weight, rms, gate, eps=eps)
+        gradient = fp8_quant_delta_grad(grad, value, gate, weight, rms, eps=eps)
+        for result, expected in ((activation, expected_activation), (gradient, expected_gradient)):
+            for got, want in zip(result, expected, strict=True):
+                assert_same_bits(got, want)
+
+
 def test_quantized_swiglu():
     gate = torch.randn((128, 128), dtype=torch.bfloat16, device="cuda")
     up = torch.randn_like(gate)
