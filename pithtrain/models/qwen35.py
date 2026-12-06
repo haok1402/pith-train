@@ -20,6 +20,7 @@ from pithtrain.operators.cp_sequence import (
     cp_position_ids,
     zigzag_to_contiguous,
 )
+from pithtrain.operators.cross_entropy import chunked_linear_cross_entropy
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.operators.linear import (
@@ -219,6 +220,21 @@ class Qwen35TextStage(Qwen35MoeTextStage):
     decoder_layer_class = Qwen35DecoderLayer
 
 
+class Qwen35LMHead(BF16Linear):
+    """
+    Project to vocabulary logits or compute summed cross-entropy in bounded token chunks.
+    """
+
+    def forward(
+        self, hidden: torch.Tensor, labels: torch.Tensor | None = None, chunk_size: int = 0
+    ) -> torch.Tensor:
+        if labels is None:
+            return super().forward(hidden)
+        return chunked_linear_cross_entropy(
+            hidden.flatten(0, -2), self.weight, labels.flatten(), self.main_grad, chunk_size
+        )
+
+
 class Qwen35TextModel(nn.Module):
     """
     The complete dense Qwen3.5 text tower with a standard autograd forward.
@@ -236,13 +252,15 @@ class Qwen35TextModel(nn.Module):
         num_layers = config.num_hidden_layers
         self.layers = nn.ModuleList(Qwen35DecoderLayer(config, i) for i in range(num_layers))
         self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = Qwen35LMHead(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, tokens: torch.Tensor, labels: torch.Tensor | None = None, head_chunk_size: int = 0
+    ) -> torch.Tensor:
         """
-        Return per-token vocabulary logits from a batch of token IDs.
+        Return vocabulary logits, or summed cross-entropy when labels and a chunk size are given.
         """
         hidden_states = self.embed_tokens(tokens)
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
@@ -252,4 +270,7 @@ class Qwen35TextModel(nn.Module):
         rotary_posemb = cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
         for layer in self.layers:
             hidden_states = layer(hidden_states, rotary_posemb)
-        return self.lm_head(self.norm(hidden_states))
+        hidden = self.norm(hidden_states)
+        if labels is None:
+            return self.lm_head(hidden)
+        return self.lm_head(hidden, labels, head_chunk_size)

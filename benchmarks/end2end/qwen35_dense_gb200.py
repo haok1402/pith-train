@@ -1,4 +1,4 @@
-"""Benchmark Qwen3.5 dense on eight GB200s."""
+"""Benchmark Qwen3.5 dense with FSDP2 on GB200."""
 
 import argparse
 from functools import partial
@@ -76,7 +76,18 @@ def enable_gdn_forward_graphs(model):
     model.register_forward_pre_hook(mark_graph_step, prepend=True)
 
 
-def prepare(model, group_size, reshard, replay, profile, cuda_graphs=False):
+def prepare(
+    model,
+    group_size,
+    reshard,
+    replay,
+    profile,
+    cuda_graphs=False,
+    *,
+    recompute=0,
+    keep_gathered=0,
+    forward_prefetch=False,
+):
     if cuda_graphs:
         enable_gdn_forward_graphs(model)
     if replay:
@@ -98,13 +109,23 @@ def prepare(model, group_size, reshard, replay, profile, cuda_graphs=False):
                 preserve_rng_state=False,
                 context_fn=partial(create_selective_checkpoint_contexts, save),
             )
+    for layer in model.layers[:recompute]:
+        layer.forward = partial(
+            checkpoint, layer.forward, use_reentrant=False, preserve_rng_state=False
+        )
     mp = MixedPrecisionPolicy(
         param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False
     )
-    for layers in batched(model.layers, group_size):
-        fully_shard(list(layers), mp_policy=mp, reshard_after_forward=reshard)
+    groups = []
+    for idx, layers in enumerate(batched(model.layers, group_size)):
+        keep = idx * group_size + len(layers) > len(model.layers) - keep_gathered
+        fully_shard(list(layers), mp_policy=mp, reshard_after_forward=reshard and not keep)
+        groups.append(layers[0])
         if cuda_graphs and any(layer.is_linear for layer in layers):
             layers[0].set_keep_unsharded_storage(True, recurse=False)
+    if forward_prefetch:
+        for current, following in zip(groups, groups[1:]):
+            current.set_modules_to_forward_prefetch([following])
     # Put tied parameters in the same FSDP group.
     if model.embed_tokens.weight is model.lm_head.weight:
         fully_shard([model.embed_tokens, model.lm_head], mp_policy=mp, reshard_after_forward=False)
@@ -123,13 +144,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", choices=("0.8b", "2b", "4b", "9b", "27b"))
     parser.add_argument("precision", choices=("bf16", "fp8"))
-    parser.add_argument("microbatch", type=int, choices=(1, 2, 4, 8))
+    parser.add_argument("microbatch", type=int, choices=(1, 2, 4, 8, 16))
     parser.add_argument("group", type=int)
     parser.add_argument("reshard", type=int, choices=(0, 1))
     parser.add_argument("replay", type=int)
+    parser.add_argument(
+        "--recompute", type=int, default=0, help="Checkpoint this many decoder blocks"
+    )
+    parser.add_argument(
+        "--keep-gathered",
+        type=int,
+        default=0,
+        help="Retain the final decoder groups covering this many layers",
+    )
+    parser.add_argument("--forward-prefetch", action="store_true")
+    parser.add_argument("--head-chunk-size", type=int, default=0)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--profile-step", type=int)
     args = parser.parse_args()
+    if args.replay and args.recompute:
+        parser.error("choose attention replay or block recompute")
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
     cfg.distributed.pipeline_parallel_size = 1
@@ -145,7 +179,12 @@ def main():
         reshard=bool(args.reshard),
         replay=args.replay,
         profile=args.profile_step is not None,
-        cuda_graphs=t.fp8 and args.model == "0.8b" and not args.reshard and not args.replay,
+        cuda_graphs=(
+            t.fp8 and args.model == "0.8b" and not (args.reshard or args.replay or args.recompute)
+        ),
+        recompute=args.recompute,
+        keep_gathered=args.keep_gathered,
+        forward_prefetch=args.forward_prefetch,
     )
     t.optimizer = make_adamw_optimizer
     t.scheduler = make_constant_scheduler
@@ -153,6 +192,7 @@ def main():
     t.max_steps = args.steps
     t.micro_batch_size = args.microbatch
     t.global_batch_size = 64
+    t.head_chunk_size = args.head_chunk_size
     t.sequence_length = 4096
     t.benchmark = True
     if args.profile_step is not None:

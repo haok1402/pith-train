@@ -193,7 +193,11 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
                 last = index == len(batches)
                 model.set_reshard_after_backward(last)
                 model.set_requires_gradient_sync(last)
-            loss, detached = objective((model(tokens),), (labels,))
+            if cfg.training.head_chunk_size:
+                loss = model(tokens, labels, cfg.training.head_chunk_size)
+                detached = loss.detach()
+            else:
+                loss, detached = objective((model(tokens),), (labels,))
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())

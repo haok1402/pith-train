@@ -163,6 +163,12 @@ class TrainingCfg(SlottedDefault):
     micro-batches that make it up.
     """
 
+    head_chunk_size: int = 0
+    """
+    Tokens per BF16 output projection and cross-entropy chunk in dense Qwen3.5 at PP=1.
+    Zero uses the full micro-batch logits.
+    """
+
     optimizer: Callable[[TrainingCfg], tuple[Optimizer, ...]]
     """
     Builds the optimizers from this config: make_muon_optimizer, make_adamw_optimizer or your own.
@@ -353,6 +359,11 @@ def setup_model(cfg: TrainingCfg) -> None:
     }.get(model_type)
     if ModelClass is None:
         raise ValueError(f"training.model={cfg.model!s} has unsupported model_type={model_type!r}")
+
+    if cfg.head_chunk_size < 0 or (
+        cfg.head_chunk_size and (model_type != "qwen3_5_text" or distributed.pp_size != 1)
+    ):
+        raise ValueError("head_chunk_size must be nonnegative and requires dense Qwen3.5 at PP=1")
 
     cp_size = distributed.cp_size
     divisor = 2 * cp_size if cfg.cp_mode == "ring" else cp_size
