@@ -28,11 +28,12 @@ from pithtrain.operators.cp_sequence import (
     prepend_conv_state,
     zigzag_to_contiguous,
 )
+from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
+from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp, fusable
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
-from pithtrain.operators.linear import BF16Linear
 from pithtrain.operators.silu_mul import silu_mul
 from pithtrain.operators.token_scatter import (
     padded_index_gather,
@@ -287,7 +288,11 @@ class Qwen35MoeAttention(nn.Module):
         value_states = self.v_proj(hidden_states, quantized_hidden).view(B, S, KV, D)
         query_states, key_states = self.apply_rotary_posemb(query_states, key_states, rotary_posemb)
         q, k, v, scale = query_states, key_states, value_states, self.scaling
-        if distributed.cp_size > 1:
+        if training.fp8_attention:
+            if cu_seqlens is not None:
+                raise ValueError("Delta-Matching attention requires one sequence per sample")
+            attn_output = delta_matching_attn_func(q, k, v)
+        elif distributed.cp_size > 1:
             group = distributed.cp_group
             if training.cp_mode == "head":
                 attn_output = cp_head(q, k, v, scale, group, cu_seqlens)
@@ -324,6 +329,8 @@ class Qwen35MoeMLP(nn.Module):
         """
         Project, gate, and reduce the shared expert input.
         """
+        if training.fp8 and fusable(x):
+            return fp8_swiglu_mlp(self.gate_proj, self.up_proj, self.down_proj, x)
         quantized_x = training.Linear.quantize_input(x)
         gate, up = self.gate_proj(x, quantized_x), self.up_proj(x, quantized_x)
         return self.down_proj(silu_mul(gate, up))
@@ -699,7 +706,7 @@ class Qwen35MoeTextStage(nn.Module):
             self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         if stage_index == stage_count - 1:
             self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+            self.lm_head = training.Linear(config.hidden_size, config.vocab_size, bias=False)
         layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
         ids, cls = layer_ids(layout, stage_index), self.decoder_layer_class
         self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})

@@ -17,6 +17,7 @@ from transformers import AutoConfig
 
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, training
+from pithtrain.kernels import delta_matching_supported
 from pithtrain.models.deepseek_v2 import DeepSeekV2Stage
 from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
@@ -232,6 +233,12 @@ class TrainingCfg(SlottedDefault):
     Train the linear layers in FP8 through DeepGEMM with 128-element block scaling; False is BF16.
     """
 
+    fp8_attention: bool = False
+    """
+    Use matched FP8 causal attention for the full-attention layers of Qwen3.5 MoE at CP=1.
+    Requires the SM100 Delta-Matching package and head dim 256.
+    """
+
     init_std: float = 0.02
 
     nsys_start: Optional[int] = None
@@ -350,6 +357,13 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError(f"sequence_length must be divisible by {divisor} in {cfg.cp_mode} mode")
     module_config.max_position_embeddings = cfg.sequence_length
 
+    if cfg.fp8_attention and (
+        model_type != "qwen3_5_moe_text"
+        or cp_size != 1
+        or not delta_matching_supported(module_config.head_dim, cfg.sequence_length)
+    ):
+        raise ValueError("FP8 attention requires Qwen3.5 MoE, CP=1, and supported SM100 geometry")
+
     training.cp_mode = cfg.cp_mode
     num_layers, stage_count = module_config.num_hidden_layers, 2 * distributed.pp_size
     layout = cfg.pp_layout or split_layers(num_layers, stage_count)
@@ -357,6 +371,7 @@ def setup_model(cfg: TrainingCfg) -> None:
     assert all(abs(a - b) <= 1 for a, b in zip(layout, reversed(layout))), layout
     training.pp_layout = layout
     training.fp8 = cfg.fp8
+    training.fp8_attention = cfg.fp8_attention
     training.Linear = FP8Linear if cfg.fp8 else BF16Linear
     training.GroupedLinear = FP8GroupedLinear if cfg.fp8 else GroupedLinear
 
