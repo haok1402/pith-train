@@ -4,12 +4,15 @@ import argparse
 from functools import partial
 from itertools import batched
 from pathlib import Path
+from types import MethodType
 
 import torch
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
 
+from pithtrain.kernels import stage_compile_options
 from pithtrain.modules.training import make_adamw_optimizer, make_constant_scheduler
+from pithtrain.operators.gated_delta_rule import PreserveGatedDeltaRuleOutput
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
 
@@ -44,7 +47,38 @@ def profiled_optimizer(cfg):
     return optimizers
 
 
-def prepare(model, group_size, reshard, replay, profile):
+def mark_graph_step(_module, _inputs):
+    torch.compiler.cudagraph_mark_step_begin()
+
+
+def enable_gdn_forward_graphs(model, replay):
+    layer_type = type(model.layers[0])
+    stage1 = layer_type.forward_stage1.__wrapped__
+    stage5 = layer_type.forward_stage5.__wrapped__
+
+    @torch.compile(
+        fullgraph=True,
+        options={
+            **stage_compile_options(),
+            "_pre_fusion_custom_pass": PreserveGatedDeltaRuleOutput(),
+            "triton.cudagraphs": True,
+        },
+    )
+    def forward(layer, hidden_states, rotary_posemb, cu_seqlens=None):
+        with torch._dynamo.override_cudagraphs(fwd=True, bwd=False):
+            hidden, residual, _ = stage1(layer, hidden_states, rotary_posemb, cu_seqlens)
+            hidden = layer.forward_stage3(hidden)
+            return stage5(layer, hidden, None, None, residual)
+
+    for layer in model.layers[replay:]:
+        if layer.is_linear:
+            layer.forward = MethodType(forward, layer)
+    model.register_forward_pre_hook(mark_graph_step, prepend=True)
+
+
+def prepare(model, group_size, reshard, replay, profile, cuda_graphs=False):
+    if cuda_graphs:
+        enable_gdn_forward_graphs(model, replay)
     if replay:
         ops = torch.ops.pithtrain
         save = [
@@ -93,6 +127,9 @@ def main():
     parser.add_argument("replay", type=int)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--profile-step", type=int)
+    parser.add_argument(
+        "--cuda-graphs", action="store_true", help="Capture GDN forwards outside activation replay"
+    )
     args = parser.parse_args()
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
@@ -107,6 +144,7 @@ def main():
         reshard=bool(args.reshard),
         replay=args.replay,
         profile=args.profile_step is not None,
+        cuda_graphs=args.cuda_graphs,
     )
     t.optimizer = make_adamw_optimizer
     t.scheduler = make_constant_scheduler
