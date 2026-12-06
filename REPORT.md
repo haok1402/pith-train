@@ -76,24 +76,24 @@ Slurm job `1689459` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 ### 9B
 
-**1.294× speedup** · Max loss gap 0.0049
+**1.345× speedup** · Max loss gap 0.0061
 
 | Metric | BF16 | FP8+DM |
 | --- | ---: | ---: |
-| Tokens/s/GPU | 10,916 | 14,127 |
-| MFU | 53.7% | 69.5% |
-| TFLOP/s/GPU | 531.9 | 688.4 |
-| Peak GiB, allocated / reserved | 111.48 / 119.60 | 110.53 / 124.48 |
+| Tokens/s/GPU | 10,723 | 14,427 |
+| MFU | 52.8% | 71.0% |
+| TFLOP/s/GPU | 522.5 | 703.0 |
+| Peak GiB, allocated / reserved | 111.48 / 119.60 | 114.32 / 121.82 |
 | GPUs | 1×8 | 1×8 |
 | CP degree | 1 | 1 |
 | Decoder recompute | none | none |
 
 - **BF16 recipe** — CP1, microbatch 2, 4-layer FSDP groups, retain decoder groups, recompute none, unchunked head.
-- **FP8+DM recipe** — CP1, microbatch 4, 8-layer FSDP groups, reshard decoder groups except final groups covering 8 layers, recompute none, head chunks 8,192.
+- **FP8+DM recipe** — CP1, microbatch 4, 8-layer FSDP groups, reshard decoder groups except final groups covering 8 layers, recompute none, unchunked head.
 
-Slurm job `1690531` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+Slurm job `1690674` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** — Step 7 in job `1690530` measured 9,611 → 7,837 GPU kernels and host launches per rank. Linear GEMMs fell from 2,003 to 1,195 ms and attention fell from 119 to 83 ms. The BF16 head and CE rose from 303 to 397 ms with chunking. The FP8 recipe spent 208 ms in GDN/conv and 148 ms in quantization, packing and casts. Exposed FSDP fell from 107 to 96 ms and GPU idle fell from 33 to 30 ms.
+- **FP8+DM profile** — Step 7 in job `1690673` recorded 9,611 → 7,841 GPU kernels and host launches per rank with FP8 at microbatch 4. Linear GEMMs fell from 2,009 to 1,203 ms and attention fell from 119 to 82 ms. The unchunked head/CE took 303 ms in FP8, down from 397 ms with 8,192-token chunks. FP8 spent 206 ms in GDN/conv and 148 ms in quantization, packing and casts. GPU idle fell from 31 to 23 ms.
 
 ### 27B
 
