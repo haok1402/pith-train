@@ -7,10 +7,12 @@ import torch
 
 from pithtrain.kernels import (
     fp8_dispatch_input_grad,
+    fp8_dispatch_quant_grad,
     fp8_dispatch_supported,
     fp8_group_indices,
     fp8_quant_act,
     fp8_quant_grouped,
+    fp8_scatter_packed_dispatch,
     pack_fp8_dispatch,
     scatter_quant,
 )
@@ -171,8 +173,8 @@ def test_dispatch_payload(case):
     assert_scale_equal(sent_scales, scales, "packed scales")
 
     args = expert_idxs, groups, expand
-    quantized, reverse, offsets, sizes, sizes_tensor = scatter_quant(
-        wire, *args, group_counts=inp["group_counts"]
+    quantized, reverse, offsets, sizes, sizes_tensor, slots, group_ids = fp8_scatter_packed_dispatch(
+        wire, *args, inp["group_counts"]
     )
     rowwise, row_scales, kmajor, kmajor_scales = quantized
     assert_fp8_equal(
@@ -187,6 +189,10 @@ def test_dispatch_payload(case):
     )
     assert torch.equal(reverse, decoded_reverse)
     check_layout(offsets, sizes_tensor, sizes, axes["group_sizes"])
+    expected_slots = torch.full_like(slots, -1)
+    expected_slots[reverse] = torch.arange(expert_idxs.numel(), device=slots.device, dtype=slots.dtype)
+    assert torch.equal(slots, expected_slots)
+    assert torch.equal(group_ids, fp8_group_indices(offsets, slots.numel()))
     assert_fp8_equal(kmajor, decoded_quant[2], "decoded K-major codes")
     assert_scale_equal(kmajor_scales, decoded_quant[3], "decoded K-major scales")
 
@@ -194,10 +200,7 @@ def test_dispatch_payload(case):
     padded_grad = grad.new_zeros((sum(sizes), hidden))
     padded_grad.index_copy_(0, reverse, grad)
     reference = fp8_quant_grouped(padded_grad, offsets)
-    fused, reverse_grad, *_ = scatter_quant(
-        grad, expert_idxs, groups, group_counts=inp["group_counts"]
-    )
-    assert torch.equal(reverse, reverse_grad)
+    fused = fp8_dispatch_quant_grad(grad, slots, offsets)
     assert_fp8_equal(fused[0], reference[0], "fused gradient rowwise")
     assert_scale_equal(fused[1], reference[1], "fused gradient rowwise scales")
     assert_fp8_equal(fused[2], reference[2], "fused gradient K-major")

@@ -130,14 +130,14 @@ class RowwiseKmajor:
         """
         return [ld_v4(x_base + ((sub_block.row0 + i) * self.N + sub_block.col0) * 2, sub_block.col_ok) for i in range(8)]
 
-    def quantize_tile(self, rows, pid_row, pid_col, tidx, M, bases, s_red, packed_rows=(), packed_scales=()) -> None:
+    def quantize_tile(self, rows, pid_row, pid_col, tidx, M, bases, s_red, packed_rows=(), packed_scales=(), group=None) -> None:
         """
         M is the column stride of the MN-major rowwise scale; s_red is the address of RED_WORDS
         words of shared memory.
         """
         _, offs_base, tok_base, tok_scale_base, kmajor_base, kmajor_scale_base = bases
         sub_block = SubBlock(self.thread_coords(tidx), pid_row, pid_col, self.N)
-        group_start, num_group_rows = self.find_group(offs_base, sub_block)
+        group_start, num_group_rows = self.find_group(offs_base, sub_block) if group is None else group
         row_amax, col_amax = self.reduce_thread_amax(rows, not packed_rows)
         row_amax, col_amax = self.reduce_tile_amax(row_amax, col_amax, sub_block, s_red)
         row_rcp, col_rcp = self.store_scales(row_amax, col_amax, tok_scale_base, kmajor_scale_base, M, sub_block, packed_scales)

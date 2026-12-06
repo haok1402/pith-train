@@ -4,7 +4,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_supported", "pack_fp8_dispatch", "scatter_quant"]
+__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_quant_grad", "fp8_dispatch_supported", "fp8_scatter_packed_dispatch", "pack_fp8_dispatch", "scatter_quant"]
 
 
 def fp8_dispatch_supported(hidden_size: int) -> bool:
@@ -35,6 +35,26 @@ def fp8_dispatch_input_grad(grad: torch.Tensor, rows: torch.Tensor, expand: torc
     """
     from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_input_grad_sm90
     return fp8_dispatch_input_grad_sm90(grad, rows, expand, num_src_rows)
+
+
+def fp8_scatter_packed_dispatch(packed: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: torch.Tensor | None, group_counts: list[int] | None) -> tuple:
+    """
+    SM90 scatter_quant for uint8 packed dispatch, with two additional contiguous int32 vectors
+    of length M. The first maps a grouped row to its original slot, or -1 for a padding row.
+    The second gives the DeepGEMM expert ID of every grouped row, including padding.
+    """
+    from pithtrain.kernels.fp8_scatter_quant_sm90 import scatter_quant_sm90
+    return scatter_quant_sm90(packed, expert_idxs, num_groups, expand_idx, group_counts=group_counts, save_route=True)
+
+
+def fp8_dispatch_quant_grad(grad: torch.Tensor, slots: torch.Tensor, offsets: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """
+    SM90 grouped FP8 quantization of contiguous BF16 (num_slots, hidden) using the saved int32
+    slot map and cumulative expert offsets from fp8_scatter_packed_dispatch. Padding quantizes
+    as zero. Returns the rowwise data and MN-major FP32 scales, then K-major data and scales.
+    """
+    from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_quant_grad_sm90
+    return fp8_dispatch_quant_grad_sm90(grad, slots, offsets)
 
 
 def scatter_quant(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: Optional[torch.Tensor] = None, padding_alignment: int = 128, group_counts: Optional[list[int]] = None) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, list[int], torch.Tensor]:

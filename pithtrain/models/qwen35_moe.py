@@ -33,7 +33,11 @@ from pithtrain.operators.delta_matching import delta_matching_attn_func
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
-from pithtrain.operators.fp8_experts import fp8_scatter_quant, fp8_swiglu_gate_up_experts
+from pithtrain.operators.fp8_experts import (
+    fp8_packed_scatter_quant,
+    fp8_scatter_quant,
+    fp8_swiglu_gate_up_experts,
+)
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
 from pithtrain.operators.linear import BF16Linear, FP8Linear, FP8SwiGLUGateUp
 from pithtrain.operators.silu_mul import silu_mul
@@ -423,17 +427,18 @@ class Qwen35MoeExperts(nn.Module):
             args = (gathered, expert_idxs, expand_idx, self.top_k)
             return bf16_swiglu_experts(self.gate_up_proj, None, self.down_proj, *args), None
         args = (gathered, expert_idxs, self.num_experts, expand_idx, expert_counts)
-        x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(
-            *args, packed=packed
-        )
-        if packed is not None and x.shape[0]:
-            group_indices = precompute_group_indices(offs, x.shape[0])
-            expert_slots = expert_idxs, reverse_shuffle_idxs, expert_counts
-            outs = fp8_swiglu_gate_up_experts(
-                self.gate_up_proj, self.down_proj, x, offs, ks, ks_tensor,
-                group_indices, quantized_input, expert_slots,
-            )  # fmt: skip
-            return outs, None
+        if packed is None:
+            x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(*args)
+        else:
+            x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input, slots, groups = (
+                fp8_packed_scatter_quant(*args, packed)
+            )
+            if x.shape[0]:
+                outs = fp8_swiglu_gate_up_experts(
+                    self.gate_up_proj, self.down_proj, x, offs, ks, ks_tensor,
+                    groups, quantized_input, (reverse_shuffle_idxs, slots),
+                )  # fmt: skip
+                return outs, None
         # self.forward, not self(...): calling the module re-enters FSDP's input cast.
         outs = self.forward(x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quantized_input)
         return outs, reverse_shuffle_idxs
