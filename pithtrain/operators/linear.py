@@ -562,6 +562,74 @@ class FP8SwiGLUInput(torch.autograd.Function):
         return grad_input
 
 
+@torch.library.custom_op("pithtrain::fp8_quantize_swiglu", mutates_args=())
+def fp8_quantize_swiglu(
+    gate: torch.Tensor, up: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return fp8_quant_swiglu(gate, up)
+
+
+@fp8_quantize_swiglu.register_fake
+def _(gate, up):
+    return fp8_quantize_activation(gate)
+
+
+@torch.library.custom_op(
+    "pithtrain::fp8_swiglu_bwd_into",
+    mutates_args=("gate_main_grad", "up_main_grad", "down_main_grad"),
+)
+def fp8_swiglu_bwd_into(
+    grad_output: torch.Tensor,
+    operands: list[torch.Tensor],
+    gate_main_grad: torch.Tensor,
+    up_main_grad: torch.Tensor,
+    down_main_grad: torch.Tensor,
+) -> torch.Tensor:
+    (
+        gate,
+        up,
+        input_t,
+        input_scale_t,
+        weight_gate_t,
+        scale_gate_t,
+        weight_up_t,
+        scale_up_t,
+        weight_down_t,
+        scale_down_t,
+        hidden_t,
+        hidden_scale_t,
+    ) = operands
+    rows, width = gate.shape
+    grad_hidden = _fp8_backward_into_main_grad(
+        grad_output, weight_down_t, scale_down_t, hidden_t, hidden_scale_t, width, down_main_grad
+    )
+    offsets = torch.full((1,), rows, dtype=torch.int32, device=gate.device)
+    grad_gate, grad_up = fp8_silu_mul_bwd(grad_hidden, gate, up, offsets)
+
+    def project(grad, activation, weight_t, scale_t, main_grad):
+        grad_fp8, grad_scale, grad_ch_fp8, grad_ch_scale = grad
+        grad_t = fp8_channels_as_rows(grad_ch_fp8, grad_ch_scale, rows, width)
+        return _fp8_backward_into_main_grad(
+            activation,
+            weight_t,
+            scale_t,
+            input_t,
+            input_scale_t,
+            input_t.shape[0],
+            main_grad,
+            (grad_fp8, grad_scale, *grad_t),
+        )
+
+    grad_x_up = project(grad_up, up, weight_up_t, scale_up_t, up_main_grad)
+    grad_x_gate = project(grad_gate, gate, weight_gate_t, scale_gate_t, gate_main_grad)
+    return grad_x_up + grad_x_gate
+
+
+@fp8_swiglu_bwd_into.register_fake
+def _(grad_output, operands, gate_main_grad, up_main_grad, down_main_grad):
+    return grad_output.new_empty(grad_output.shape)
+
+
 class FP8SwiGLUMainGrad(torch.autograd.Function):
     """
     Compute projection gradients using the rounded SwiGLU adjoints.
@@ -574,7 +642,7 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
         gate_quantized, up_quantized, down_quantized = qweights
         gate = fp8_linear_fwd_prequantized(grad_anchor, gate_weight, *gate_quantized, *quantized_x)
         up = fp8_linear_fwd_prequantized(grad_anchor, up_weight, *up_quantized, *quantized_x)
-        quantized_hidden = fp8_quant_swiglu(gate, up)
+        quantized_hidden = fp8_quantize_swiglu(gate, up)
         ctx.save_for_backward(
             gate,
             up,
@@ -585,7 +653,6 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
             *quantized_hidden[2:],
         )
         ctx.main_grads = main_grads
-        ctx.input_features = grad_anchor.shape[1]
         hidden_fp8, hidden_scale = quantized_hidden[:2]
         ctx.mark_non_differentiable(hidden_fp8, hidden_scale)
         ctx.set_materialize_grads(False)
@@ -593,51 +660,8 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, _grad_hidden_fp8, _grad_hidden_scale):
-        (
-            gate,
-            up,
-            input_t,
-            input_scale_t,
-            weight_gate_t,
-            scale_gate_t,
-            weight_up_t,
-            scale_up_t,
-            weight_down_t,
-            scale_down_t,
-            hidden_t,
-            hidden_scale_t,
-        ) = ctx.saved_tensors
-        gate_main_grad, up_main_grad, down_main_grad = ctx.main_grads
-        M, N = gate.shape
-        grad_hidden = fp8_linear_bwd_into(
-            grad_output,
-            weight_down_t,
-            scale_down_t,
-            hidden_t,
-            hidden_scale_t,
-            N,
-            down_main_grad,
-        )
-        offsets = torch.full((1,), M, dtype=torch.int32, device=gate.device)
-        grad_gate, grad_up = fp8_silu_mul_bwd(grad_hidden, gate, up, offsets)
-
-        def project(grad, activation, weight_t, scale_t, main_grad):
-            grad_fp8, grad_scale, grad_ch_fp8, grad_ch_scale = grad
-            grad_t = fp8_channels_as_rows(grad_ch_fp8, grad_ch_scale, M, N)
-            return _fp8_backward_into_main_grad(
-                activation,
-                weight_t,
-                scale_t,
-                input_t,
-                input_scale_t,
-                ctx.input_features,
-                main_grad,
-                (grad_fp8, grad_scale, *grad_t),
-            )
-
-        grad_x_up = project(grad_up, up, weight_up_t, scale_up_t, up_main_grad)
-        grad_x_gate = project(grad_gate, gate, weight_gate_t, scale_gate_t, gate_main_grad)
-        return grad_x_up + grad_x_gate, None, None, None, None, None, None
+        grad_input = fp8_swiglu_bwd_into(grad_output, list(ctx.saved_tensors), *ctx.main_grads)
+        return grad_input, None, None, None, None, None, None
 
 
 class FP8SwiGLUGateUp(nn.Module):
