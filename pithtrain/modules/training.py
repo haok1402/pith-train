@@ -234,7 +234,7 @@ class TrainingCfg(SlottedDefault):
 
     fp8_attention: bool = False
     """
-    Use matched FP8 attention in the Qwen3.5 MoE full-attention layers on Hopper.
+    Use matched FP8 attention in the Qwen3.5 MoE full-attention layers at CP=1.
     """
 
     init_std: float = 0.02

@@ -380,7 +380,7 @@ FAMILIES = {
     'causal_conv1d': dict(shapes=['causal_conv1d'], kernels=['causal_conv1d_fwd', 'causal_conv1d_bwd', 'causal_conv1d_empty']),
     'clamped_swiglu': dict(shapes=['moe_experts'], kernels=['clamped_swiglu_fwd', 'clamped_swiglu_bwd']),
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
-    'delta_matching': dict(shapes=['attention'], kernels=['delta_matching_fwd', 'delta_matching_bwd']),
+    'delta_matching': dict(shapes=['attention'], kernels=['delta_matching_fwd', 'delta_matching_fwd_fake', 'delta_matching_bwd']),
     'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
     "fp8_gemm": dict(
