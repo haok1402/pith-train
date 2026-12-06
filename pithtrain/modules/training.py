@@ -27,6 +27,7 @@ from pithtrain.modules import imbalance
 from pithtrain.modules.fp8_param_gather import (
     install_fp8_param_gather,
     precompute_fp8_param_scales,
+    release_fp8_param_shards,
 )
 from pithtrain.modules.fsdp import configure_fsdp, shard_pipeline
 from pithtrain.modules.load_balance import make_load_balance_loss_fn
@@ -532,6 +533,7 @@ def offload_training_state() -> None:
 
     # Publish and free only after all copies finish; a pinning failure must allow retry.
     torch.cuda.synchronize()
+    release_fp8_param_shards()
     offloaded_state.extend(evicted)
     training.offloaded = True
     for storage, _ in offloaded_state:
