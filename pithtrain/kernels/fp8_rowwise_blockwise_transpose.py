@@ -44,9 +44,8 @@ def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor, *, packed: bool = Fal
             from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
             return fp8_quant_act_sm90(gate, up)
         case 10:
-            from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm100 import fp8_quant_act_sm100
-            from pithtrain.kernels.silu_mul_sm100 import silu_mul_fwd_sm100
-            return fp8_quant_act_sm100(silu_mul_fwd_sm100(gate, up), packed)
+            from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm100 import fp8_quant_swiglu_sm100
+            return fp8_quant_swiglu_sm100(gate, up, packed)
         case _:
             raise NotImplementedError(f"PithTrain supports SM90 and SM100, got {ARCH_MAJOR}.x")
 

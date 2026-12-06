@@ -672,6 +672,11 @@ def test_quantized_swiglu():
         dtype = torch.uint8 if got.dtype == torch.float8_e4m3fn else got.dtype
         assert torch.equal(got.view(dtype), want.view(dtype))
     if fp8_dense_scale_packing_supported():
+        packed_forward = fp8_quant_swiglu(gate, up, packed=True)
+        expected_forward = fp8_quant_act(silu_mul_fwd(gate, up), packed=True)
+        for found, reference in zip(packed_forward, expected_forward, strict=True):
+            dtype = torch.uint8 if found.dtype == torch.float8_e4m3fn else found.dtype
+            assert torch.equal(found.view(dtype), reference.view(dtype))
         grad = torch.randn_like(gate)
         offsets = torch.full((1,), gate.shape[0], dtype=torch.int32, device=gate.device)
         raw = fp8_silu_mul_bwd(grad, gate, up, offsets)

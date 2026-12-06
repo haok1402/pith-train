@@ -20,10 +20,11 @@ import tirx_kernels.tirx_lite as txl
 from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight, delta_gate_table
 
 from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_buffer, store_packed_scale_byte
+from pithtrain.kernels.silu_mul_sm100 import silu_mul_fwd_sm100, swiglu_bf16_words
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["fp8_quant_act_sm100", "fp8_quant_delta_gate_sm100"]
+__all__ = ["fp8_quant_act_sm100", "fp8_quant_delta_gate_sm100", "fp8_quant_swiglu_sm100"]
 
 
 EXECUTABLES = []  # keep the compiled modules alive behind the cached entry functions
@@ -641,6 +642,63 @@ def fp8_quant_act_sm100(x: torch.Tensor, packed=False):
     if not use_fast and not packed:
         out_scale.copy_(scale_store)
     return out, out_scale, out_t, out_t_scale
+
+
+@functools.cache
+def swiglu_kernel(packed):
+    """
+    Read gate and up once and quantize the rounded SwiGLU results in registers.
+    """
+    scale_dtype = txl.u8 if packed else txl.f32
+
+    @txl.kernel()
+    def fp8_quant_swiglu_tile(gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=16), up: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=16), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), M: txl.int32, K: txl.int32):
+        out_map, out_t_map = txl.stack_alloca("tensormap", 1), txl.stack_alloca("tensormap", 1)
+        txl.cu_tensor_map_encode_tiled(out_map, "uint8", 2, out.data, K, M, K, BLOCK, BLOCK, 1, 1, 0, 0, 2, 0)
+        txl.cu_tensor_map_encode_tiled(out_t_map, "uint8", 2, out_t.data, M, K, M, BLOCK, BLOCK, 1, 1, 0, 3, 2, 0)
+        row_blocks, col_blocks = M >> 7, K >> 7
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=row_blocks * col_blocks, block=FAST_THREADS), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=3))
+        tidx, warp, tile_idx = txl.thread_id(), txl.warp_id(), txl.cta_id()
+        lane = tidx & 31
+        smem = txl.smem_pool()
+        s_rows, s_tile_t = smem.alloc([BLOCK * 32], txl.u32, align=1024), smem.alloc([BLOCK * 32], txl.u32, align=1024)
+        s_amax = smem.alloc([8], txl.f32, align=16)
+
+        def load_swiglu_tile(regs, thread):
+            for half in range(2):
+                col = regs.col_block_idx * BLOCK + half * 64 + thread.col_chunk * 8
+                for quad_row in range(4):
+                    row = regs.row_start + thread.row_quad * 4 + quad_row
+                    offset = txl.cast(row, "int64") * K + col
+                    base = half * 16 + quad_row * 4
+                    words = [regs.data[base + i] for i in range(4)]
+                    gate_words, up_words = delta_gate_load(gate, offset), delta_gate_load(up, offset)
+                    swiglu_bf16_words(words, [gate_words[i] for i in range(4)], [up_words[i] for i in range(4)])
+
+        quantize_tiles(gate, txl.cast(K, "int64"), None, s_rows, s_tile_t, s_amax, None, txl.int32(0), txl.int32(0), tile_idx, None, out_map, out_t_map, out_scale, out_t_scale, M, K, row_blocks, col_blocks, tile_idx + 1, tidx, lane, warp, packed, is_oneshot=True, load_gated_tile=load_swiglu_tile)
+
+    return entry_function(fp8_quant_swiglu_tile.compile(TARGET))
+
+
+def fp8_quant_swiglu_sm100(gate, up, packed=False):
+    """
+    Quantize the BF16-rounded SwiGLU product without writing the intermediate on full tiles.
+    """
+    M, K = gate.shape
+    if gate.shape != up.shape or gate.dtype != torch.bfloat16 or up.dtype != torch.bfloat16 or not gate.is_contiguous() or not up.is_contiguous() or not (M and K) or M % BLOCK or K % BLOCK or gate.data_ptr() % 16 or up.data_ptr() % 16:
+        return fp8_quant_act_sm100(silu_mul_fwd_sm100(gate, up), packed)
+    device = gate.device
+    out, out_t = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device), torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
+    if packed:
+        scale_store, scale = packed_scale_buffer(M, K // BLOCK, device)
+        scale_t_store, scale_t = packed_scale_buffer(K, M // BLOCK, device)
+    else:
+        scale_store = torch.empty((K // BLOCK, M), dtype=torch.float32, device=device)
+        scale = scale_store.T
+        scale_t_store = scale_t = torch.empty((K // BLOCK, M // BLOCK), dtype=torch.float32, device=device)
+    with use_torch_stream():
+        swiglu_kernel(packed)(gate.flatten(), up.flatten(), out.view(torch.uint8).flatten(), scale_store.flatten(), out_t.view(torch.uint8).flatten(), scale_t_store.flatten(), M, K)
+    return out, scale, out_t, scale_t
 
 
 @functools.cache
