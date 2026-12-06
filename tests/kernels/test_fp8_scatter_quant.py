@@ -8,6 +8,7 @@ import torch
 from pithtrain.kernels import (
     fp8_dispatch_supported,
     fp8_group_indices,
+    fp8_quant_act,
     fp8_quant_grouped,
     pack_fp8_dispatch,
     scatter_quant,
@@ -116,6 +117,8 @@ def test_dispatch_payload(case):
     source = received_tokens(inp["num_src"], hidden, rng)
     gather = torch.randperm(source.size(0), generator=rng, device=source.device)
     wire = pack_fp8_dispatch(source, gather)
+    prequantized, prequantized_scales, *_ = fp8_quant_act(source)
+    assert torch.equal(wire, pack_fp8_dispatch(prequantized, gather, prequantized_scales))
     codes, scales = fp8_quant_grad_reference(source[gather])
     assert_fp8_equal(wire[:, :hidden].contiguous().view(torch.float8_e4m3fn), codes, "packed")
     sent_scales = (wire[:, hidden:].to(torch.int32) << 23).view(torch.float32)

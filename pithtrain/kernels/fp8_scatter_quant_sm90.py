@@ -46,36 +46,41 @@ ALIGN = 128
 
 class PackDispatch:
     """
-    Gather BF16 rows and write E4M3 bytes followed by E8M0 exponents.
+    Gather rows into E4M3 bytes followed by E8M0 exponents, quantizing BF16 inputs in place.
     """
 
-    def __init__(self, N: int):
-        self.N = N
+    def __init__(self, N: int, prequantized: bool):
+        self.N, self.prequantized = N, prequantized
         self.blocks = N // TILE
 
     @cute.jit
-    def __call__(self, source: cute.Tensor, indices: cute.Tensor, packed: cute.Tensor, stream):
+    def __call__(self, source: cute.Tensor, indices: cute.Tensor, scales: cute.Tensor, packed: cute.Tensor, stream):
         tiles = indices.shape[0] * self.blocks
-        self.kernel(source, indices, packed).launch(grid=[(tiles + 15) // 16, 1, 1], block=[256, 1, 1], stream=stream)
+        self.kernel(source, indices, scales, packed).launch(grid=[(tiles + 15) // 16, 1, 1], block=[256, 1, 1], stream=stream)
 
     @cute.kernel
-    def kernel(self, source: cute.Tensor, indices: cute.Tensor, packed: cute.Tensor):
+    def kernel(self, source: cute.Tensor, indices: cute.Tensor, scales: cute.Tensor, packed: cute.Tensor):
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         tile, lane = bid * 16 + tid // 16, tid % 16
         row, block = tile // self.blocks, tile % self.blocks
         col, row_ok = block * TILE + lane * 8, Int32(row < indices.shape[0])
         src_row = ld_b32(indices.iterator.toint() + Int64(row) * 8, row_ok, Int32(0))
-        words = ld_v4(source.iterator.toint() + (Int64(src_row) * self.N + col) * 2, row_ok)
-        amax = reduce_bf16x2_amax4(*(word & Uint32(0x7FFF7FFF) for word in words))
-        amax = cutlass.max(amax & Uint32(0xFFFF), amax >> 16)
-        for offset in cutlass.range_constexpr(4):
-            amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << offset))
-        scale, reciprocal = e8m0_scale_bf16x2(amax, Int32(0))
-        codes = []
-        for j in cutlass.range_constexpr(2):
-            lo, hi = words[2 * j], words[2 * j + 1]
-            codes.append(quantize_four_from_bits(lo << 16, lo & Uint32(0xFFFF0000), hi << 16, hi & Uint32(0xFFFF0000), reciprocal))
+        src_offset = Int64(src_row) * self.N + col
+        if cutlass.const_expr(self.prequantized):
+            codes = ld_v2(source.iterator.toint() + src_offset, row_ok)
+            scale = ld_b32(scales.iterator.toint() + (Int64(src_row) + Int64(block) * Int64(scales.stride[1])) * 4, row_ok & Int32(lane == 0), Int32(0))
+        else:
+            words = ld_v4(source.iterator.toint() + src_offset * 2, row_ok)
+            amax = reduce_bf16x2_amax4(*(word & Uint32(0x7FFF7FFF) for word in words))
+            amax = cutlass.max(amax & Uint32(0xFFFF), amax >> 16)
+            for offset in cutlass.range_constexpr(4):
+                amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << offset))
+            scale, reciprocal = e8m0_scale_bf16x2(amax, Int32(0))
+            codes = []
+            for j in cutlass.range_constexpr(2):
+                lo, hi = words[2 * j], words[2 * j + 1]
+                codes.append(quantize_four_from_bits(lo << 16, lo & Uint32(0xFFFF0000), hi << 16, hi & Uint32(0xFFFF0000), reciprocal))
         out = packed.iterator.toint() + Int64(row) * (self.N + self.blocks)
         st_v2(out + col, codes[0], codes[1], row_ok)
         st_u8(out + self.N + block, scale >> 23, row_ok & Int32(lane == 0))
@@ -508,19 +513,23 @@ def scatter_quant_sm90(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_gr
     return (x_fp8, x_scale, x_ch_fp8, x_ch_scale), reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor
 
 
-def pack_fp8_dispatch_sm90(source: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+def pack_fp8_dispatch_sm90(source: torch.Tensor, indices: torch.Tensor, scales: torch.Tensor | None = None) -> torch.Tensor:
     """
-    Gather indexed BF16 rows into a contiguous packed E4M3 and E8M0 uint8 payload.
+    Gather indexed rows into a contiguous packed E4M3 and E8M0 uint8 payload.
     """
     N = source.shape[1]
     rows, width = indices.numel(), N + N // TILE
     padded = (rows + 1023) // 1024 * 1024
     output = torch.empty((padded, width), dtype=torch.uint8, device=source.device)[:rows]
     if rows:
-        key = ("pack_dispatch", N)
+        prequantized = scales is not None
+        key = ("pack_dispatch", N, prequantized)
         fn = COMPILED.get(key)
         if fn is None:
-            fn = cute.compile(PackDispatch(N), fake(cutlass.BFloat16, (cute.sym_int(), N), (N, 1)), fake(Int64, (cute.sym_int(),), (1,), 8), fake(cutlass.Uint8, (cute.sym_int(), width), (width, 1)), fake_stream(), options="--enable-tvm-ffi")
+            dtype = cutlass.Float8E4M3FN if prequantized else cutlass.BFloat16
+            source_arg = fake(dtype, (cute.sym_int(), N), (N, 1))
+            scales_arg = fake(cutlass.Float32, (cute.sym_int(), N // TILE), (1, cute.sym_int64())) if prequantized else source_arg
+            fn = cute.compile(PackDispatch(N, prequantized), source_arg, fake(Int64, (cute.sym_int(),), (1,), 8), scales_arg, fake(cutlass.Uint8, (cute.sym_int(), width), (width, 1)), fake_stream(), options="--enable-tvm-ffi")
             COMPILED[key] = fn
-        fn(source, indices, output)
+        fn(source, indices, source if scales is None else scales, output)
     return output

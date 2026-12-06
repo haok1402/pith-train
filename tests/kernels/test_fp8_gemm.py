@@ -331,9 +331,11 @@ def test_fp8_linear(case: dict) -> None:
     "case",
     params(
         "fp8_gemm",
-        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
-        and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
-        and c["axes"]["M"] == MIN_LOCAL,
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
+            and c["axes"]["M"] == MIN_LOCAL
+        ),
     ),
 )
 def test_fp8_packed_weight_scale(case):
@@ -447,6 +449,13 @@ def test_compiled_shared_swiglu(case):
 
     expected = run(fused.project)
     actual = run(torch.compile(fused.project, backend="aot_eager", fullgraph=True))
+    for tensor, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(tensor, ref, rtol=0, atol=0)
+
+    def prequantized(x, gate, up, down):
+        return fused.project(x, gate, up, down, FP8Linear.quantize_input(x))
+
+    actual = run(torch.compile(prequantized, backend="aot_eager", fullgraph=True))
     for tensor, ref in zip(actual, expected, strict=True):
         torch.testing.assert_close(tensor, ref, rtol=0, atol=0)
 
@@ -635,9 +644,11 @@ def test_delta_gate_preserves_quantized_gradient() -> None:
     "case",
     params(
         "gated_delta_rule_pinned",
-        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
-        and c["axes"]["cp"] == 1
-        and c["axes"]["T_local"] == MIN_LOCAL,
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and c["axes"]["cp"] == 1
+            and c["axes"]["T_local"] == MIN_LOCAL
+        ),
     ),
 )
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])

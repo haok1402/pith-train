@@ -346,13 +346,14 @@ class Qwen35MoeMLP(nn.Module):
         self.down_proj = training.Linear(intermediate_size, hidden_size, bias=False)
         self.fp8_gate_up = FP8SwiGLUGateUp() if isinstance(self.gate_proj, FP8Linear) else None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, quantized_x: tuple | None = None) -> torch.Tensor:
         """
         Project, gate, and reduce the shared expert input.
         """
         if self.fp8_gate_up is not None:
-            return self.fp8_gate_up.project(x, self.gate_proj, self.up_proj, self.down_proj)
-        quantized_x = training.Linear.quantize_input(x)
+            return self.fp8_gate_up.project(
+                x, self.gate_proj, self.up_proj, self.down_proj, quantized_x
+            )
         gate, up = self.gate_proj(x, quantized_x), self.up_proj(x, quantized_x)
         return self.down_proj(silu_mul(gate, up))
 
@@ -497,11 +498,13 @@ class Qwen35MoeSparseMoeBlock(nn.Module):
         self.shared_expert = Qwen35MoeMLP(config)
         self.shared_expert_gate = nn.Linear(self.hidden_size, 1, bias=False)
 
-    def shared_out(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def shared_out(
+        self, hidden_states: torch.Tensor, quantized_hidden: tuple | None = None
+    ) -> torch.Tensor:
         """
         Apply the shared expert and its learned gate.
         """
-        shared = self.shared_expert(hidden_states)
+        shared = self.shared_expert(hidden_states, quantized_hidden)
         return torch.sigmoid(self.shared_expert_gate(hidden_states)) * shared
 
     def reference_forward(
@@ -565,7 +568,9 @@ class Qwen35MoeDecoderLayer(nn.Module):
         rotary_posemb: tuple[torch.Tensor, torch.Tensor],
         cu_seqlens: torch.Tensor | None = None,
         replay_idx: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, tuple | None
+    ]:
         """
         Compute attention, the shared expert, and routing before token dispatch.
         """
@@ -580,9 +585,13 @@ class Qwen35MoeDecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        residual = residual + self.mlp.shared_out(hidden_states)
+        quantized_hidden = None
+        if self.fp8_dispatch and distributed.ep_size > 1:
+            quantized_hidden = FP8Linear.quantize_input(hidden_states)
+        residual = residual + self.mlp.shared_out(hidden_states, quantized_hidden)
         topk_idx, topk_weight, lb_loss = self.mlp.gate(hidden_states, replay_idx)
-        return hidden_states, residual, topk_idx, topk_weight, lb_loss
+        dispatch_quantized = quantized_hidden[:2] if quantized_hidden is not None else None
+        return hidden_states, residual, topk_idx, topk_weight, lb_loss, dispatch_quantized
 
     def resolve_replay(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         """
@@ -606,12 +615,14 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         replay_idx = self.resolve_replay(hidden_states)
         out = self.forward_stage1_compute(hidden_states, rotary_posemb, cu_seqlens, replay_idx)
-        hidden_states, residual, topk_idx, topk_weight, lb_loss = out
+        hidden_states, residual, topk_idx, topk_weight, lb_loss, dispatch_quantized = out
         if lb_loss is not None:
             MoELoadBalanceLossTracker.add(lb_loss)
         mlp, ep_size, ep_group = self.mlp, distributed.ep_size, distributed.ep_group
         args = (topk_idx, topk_weight, mlp.num_experts, ep_size, mlp.experts_per_rank, ep_group)
-        dispatch_tokens, routing = prepare_dispatch(hidden_states, *args, fp8=self.fp8_dispatch)
+        dispatch_tokens, routing = prepare_dispatch(
+            hidden_states, *args, fp8=self.fp8_dispatch, prequantized=dispatch_quantized
+        )
         return dispatch_tokens, residual, routing
 
     def keeps_stage3_input(self) -> bool:

@@ -37,10 +37,11 @@ class FP8DispatchGather(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, hidden, indices):
+    def forward(ctx, hidden, indices, prequantized):
         ctx.save_for_backward(indices)
         ctx.input_shape = hidden.shape
-        payload = pack_fp8_dispatch(hidden, indices)
+        source, scales = (hidden, None) if prequantized is None else prequantized
+        payload = pack_fp8_dispatch(source, indices, scales)
         ctx.mark_non_differentiable(payload)
         ctx.set_materialize_grads(False)
         return hidden.new_empty(()).expand(indices.numel(), hidden.shape[1]), payload
@@ -48,7 +49,7 @@ class FP8DispatchGather(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad, _grad_payload):
         (indices,) = ctx.saved_tensors
-        return padded_index_scatter_add(grad, indices, ctx.input_shape, 1024), None
+        return padded_index_scatter_add(grad, indices, ctx.input_shape, 1024), None, None
 
 
 @dataclass(slots=True, eq=False)
@@ -65,6 +66,7 @@ class PendingDispatch:
     experts_per_rank: int
     ep_group: dist.ProcessGroup
     fp8: bool = False
+    prequantized: tuple[torch.Tensor, torch.Tensor] | None = None
     is_finished: bool = False
 
     @torch.compiler.disable
@@ -100,7 +102,9 @@ class PendingDispatch:
         dedup_token_idxs = self.dispatch_token_idxs[:num_dedup_tokens]
         payload = None
         if self.fp8:
-            dispatch_tokens, payload = FP8DispatchGather.apply(self.hidden_states, dedup_token_idxs)
+            dispatch_tokens, payload = FP8DispatchGather.apply(
+                self.hidden_states, dedup_token_idxs, self.prequantized
+            )
         else:
             dispatch_tokens = padded_index_gather(self.hidden_states, dedup_token_idxs)
 
@@ -127,6 +131,7 @@ def prepare_dispatch_issue(
     ep_group: dist.ProcessGroup,
     *,
     fp8: bool = False,
+    prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> PendingDispatch:
     """
     Issue the device side of an expert-parallel dispatch on the current stream without
@@ -156,7 +161,7 @@ def prepare_dispatch_issue(
 
     pending = PendingDispatch(
         hidden_states, topk_weight, dispatch_token_idxs, idxs, expand_idx, meta, meta_host,
-        meta_copied, ep_size, experts_per_rank, ep_group, fp8,
+        meta_copied, ep_size, experts_per_rank, ep_group, fp8, prequantized,
     )  # fmt: skip
     outstanding_dispatches.append(pending)
     return pending
@@ -173,6 +178,7 @@ def prepare_dispatch(
     ep_group: dist.ProcessGroup,
     *,
     fp8: bool = False,
+    prequantized: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, RoutingInfo]:
     """
     With ep_size > 1 a token sent to several experts on one EP rank is sent once, and expand_idx
@@ -198,6 +204,7 @@ def prepare_dispatch(
         experts_per_rank,
         ep_group,
         fp8=fp8,
+        prequantized=prequantized,
     )
     if training.defer_dispatch:
         return pending, None

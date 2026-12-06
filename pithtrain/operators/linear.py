@@ -685,7 +685,7 @@ class FP8SwiGLUGateUp(nn.Module):
     Project prequantized inputs and quantize the SwiGLU hidden state for the down projection.
     """
 
-    def project(self, x, gate_proj, up_proj, down_proj):
+    def project(self, x, gate_proj, up_proj, down_proj, quantized_x=None):
         """
         Apply the MLP, using the fused path when its row layout and gradient buffers permit it.
         """
@@ -698,9 +698,12 @@ class FP8SwiGLUGateUp(nn.Module):
             or rows % 128
             or any(layer.main_grad is None for layer in projections)
         ):
-            quantized_x = gate_proj.quantize_input(x)
+            if quantized_x is None:
+                quantized_x = gate_proj.quantize_input(x)
             return down_proj(silu_mul(gate_proj(x, quantized_x), up_proj(x, quantized_x)))
-        grad_anchor, *quantized_x = FP8SwiGLUInput.apply(x.flatten(0, -2))
+        grad_anchor = x.flatten(0, -2)
+        if quantized_x is None:
+            grad_anchor, *quantized_x = FP8SwiGLUInput.apply(grad_anchor)
         grad_anchor, hidden_fp8, scale_hidden = self(grad_anchor, quantized_x, *projections)
         weight_fp8, scale_weight, _, _ = down_proj.get_quantized_weight()
         output = fp8_swiglu_down(grad_anchor, weight_fp8, scale_weight, hidden_fp8, scale_hidden)

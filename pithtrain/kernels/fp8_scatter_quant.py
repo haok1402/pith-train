@@ -14,14 +14,16 @@ def fp8_dispatch_supported(hidden_size: int) -> bool:
     return ARCH_MAJOR == 9 and hidden_size % 1024 == 0
 
 
-def pack_fp8_dispatch(source: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+def pack_fp8_dispatch(source: torch.Tensor, indices: torch.Tensor, scales: torch.Tensor | None = None) -> torch.Tensor:
     """
     Gather contiguous BF16 (tokens, hidden) rows on SM90 using int64 indices.
     The uint8 (rows, hidden + hidden / 128) payload stores E4M3 codes followed by
-    one E8M0 scale exponent per 128 consecutive channels. Source values are finite.
+    one E8M0 scale exponent per 128 consecutive channels. Source values are finite. When scales
+    are supplied, source is contiguous E4M3 and scales are the MN-major fp32 rowwise operands
+    from fp8_quant_act. In that case gather their bytes and exponents directly.
     """
     from pithtrain.kernels.fp8_scatter_quant_sm90 import pack_fp8_dispatch_sm90
-    return pack_fp8_dispatch_sm90(source, indices)
+    return pack_fp8_dispatch_sm90(source, indices, scales)
 
 
 def scatter_quant(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: Optional[torch.Tensor] = None, padding_alignment: int = 128, group_counts: Optional[list[int]] = None) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, list[int], torch.Tensor]:
