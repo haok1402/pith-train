@@ -18,7 +18,7 @@ import tirx_kernels.tirx_lite as txl
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["fp8_quant_weight_sm100", "fp8_quant_weight_grouped_sm100", "fp8_shard_amax_sm100", "fp8_shard_cast_sm100", "fp8_scales_sm100", "fp8_pack_transpose_sm100", "fp8_shard_amax_multi_sm100", "fp8_scales_multi_sm100"]
+__all__ = ["fp8_quant_weight_sm100", "fp8_quant_weight_grouped_sm100", "fp8_shard_amax_sm100", "fp8_shard_cast_sm100", "fp8_scales_sm100", "fp8_pack_transpose_sm100", "fp8_pack_gathered_transpose_sm100", "fp8_shard_amax_multi_sm100", "fp8_scales_multi_sm100"]
 
 BLOCK = 128
 THREADS = 256  # threads per CTA
@@ -75,7 +75,7 @@ def pdl():
 
 
 def as_i64(value):
-    return txl.Cast("int64", value)
+    return txl.cast(value, "int64")
 
 
 def e8m0_scale_bits(amax):
@@ -758,6 +758,57 @@ def fp8_pack_transpose_sm100(x, out):
         x, dtype_name = x.view(torch.uint8), "uint8"
     use_vec = K % 8 == 0 and N % 16 == 0 and x.data_ptr() % 16 == 0 and out.data_ptr() % 16 == 0
     (compile_pack_vec(dtype_name) if use_vec else compile_pack_generic(dtype_name))(x, out, N, K, (N + BLOCK - 1) // BLOCK, (K + BLOCK - 1) // BLOCK, G * N * K, num_tiles)
+
+
+@functools.cache
+def compile_pack_gathered(load_bytes):
+    @txl.kernel()
+    def pack_gathered(data: tensor_nd(txl.u8, 1), out: tensor_nd(txl.u8, 1), N: txl.int32, K: txl.int32, cols: txl.int32, shard_rows: txl.int32, rank_stride: txl.int64, row_stride: txl.int64, num_tiles: txl.int32):
+        pdl_entry(num_tiles)
+        pdl()
+        tid, cta = txl.thread_id(), txl.cta_id()
+        tile_row, tile_col = cta // cols * BLOCK, cta % cols * BLOCK
+        k_chunk, row_group = tid & 15, tid >> 4
+        row0, col = tile_row + row_group * 8, tile_col + k_chunk * 8
+        src = as_i64(row0 // shard_rows) * rank_stride + as_i64(row0 % shard_rows) * row_stride + as_i64(col)
+        dst = as_i64(row0) * as_i64(K) + as_i64(col)
+        smem = txl.smem_pool()
+        s_tile = smem.alloc([BLOCK * BLOCK // 4], "uint32")
+        block = [(txl.local_scalar("uint32", init=txl.uint32(0)), txl.local_scalar("uint32", init=txl.uint32(0))) for _ in range(8)]
+        for row in range(8):
+            with txl.if_(txl.And(row0 + row < N, col < K)), txl.then_():
+                address = data.ptr_to([src + row * row_stride])
+                if load_bytes == 8:
+                    txl.ptx.ld.global_.nc.v2.b32(block[row][0], block[row][1], address)
+                else:
+                    txl.ptx.ld.global_.nc.b32(block[row][0], address)
+                    txl.ptx.ld.global_.nc.b32(block[row][1], txl.ptx.addr(address, 4))
+                txl.ptx.st.global_.v2.b32(out.ptr_to([dst + row * as_i64(K)]), block[row][0], block[row][1])
+        store_block_transposed(block, s_tile, k_chunk, row_group)
+        txl.ptx.bar.sync(txl.uint32(1), txl.uint32(THREADS))
+        total = as_i64(N) * as_i64(K)
+        flush_transposed_tile(s_tile, tid, lambda offset: out.ptr_to([total + offset]), tile_col, tile_row, K, N, THREADS)
+
+    return compile_kernel(pack_gathered)
+
+
+def fp8_pack_gathered_transpose_sm100(shards, out, N):
+    """
+    Pack the first N rows from rank-major uint8 shards and their transpose into out.
+    """
+    ranks, shard_rows, K = shards.shape
+    rank_stride, row_stride, _ = shards.stride()
+    alignment = shards.data_ptr() | rank_stride | row_stride
+    if N % 16 or K % 8 or shard_rows % 8 or alignment % 4 or out.data_ptr() % 16:
+        weight = out[:N * K].view(N, K)
+        weight.copy_(shards.reshape(-1, K)[:N])
+        out[N * K:2 * N * K].view(K, N).copy_(weight.T)
+        return
+    span = (ranks - 1) * rank_stride + (shard_rows - 1) * row_stride + K
+    data = shards.as_strided((span,), (1,))
+    cols = cdiv(K, BLOCK)
+    load_bytes = 8 if alignment % 8 == 0 else 4
+    compile_pack_gathered(load_bytes)(data, out, N, K, cols, shard_rows, rank_stride, row_stride, cdiv(N, BLOCK) * cols)
 
 
 # Descriptor table fields (int64) of the shard-amax multi launch: the arguments of fp8_shard_amax
