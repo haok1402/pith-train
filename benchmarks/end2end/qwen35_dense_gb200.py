@@ -51,7 +51,7 @@ def mark_graph_step(_module, _inputs):
     torch.compiler.cudagraph_mark_step_begin()
 
 
-def enable_gdn_forward_graphs(model, replay):
+def enable_gdn_forward_graphs(model):
     layer_type = type(model.layers[0])
     stage1 = layer_type.forward_stage1.__wrapped__
     stage5 = layer_type.forward_stage5.__wrapped__
@@ -70,7 +70,7 @@ def enable_gdn_forward_graphs(model, replay):
             hidden = layer.forward_stage3(hidden)
             return stage5(layer, hidden, None, None, residual)
 
-    for layer in model.layers[replay:]:
+    for layer in model.layers:
         if layer.is_linear:
             layer.forward = MethodType(forward, layer)
     model.register_forward_pre_hook(mark_graph_step, prepend=True)
@@ -78,7 +78,7 @@ def enable_gdn_forward_graphs(model, replay):
 
 def prepare(model, group_size, reshard, replay, profile, cuda_graphs=False):
     if cuda_graphs:
-        enable_gdn_forward_graphs(model, replay)
+        enable_gdn_forward_graphs(model)
     if replay:
         ops = torch.ops.pithtrain
         save = [
@@ -129,9 +129,6 @@ def main():
     parser.add_argument("replay", type=int)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--profile-step", type=int)
-    parser.add_argument(
-        "--cuda-graphs", action="store_true", help="Capture GDN forwards outside activation replay"
-    )
     args = parser.parse_args()
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
@@ -139,6 +136,8 @@ def main():
     cfg.distributed.context_parallel_size = 1
     cfg.distributed.expert_parallel_size = 1
     t = cfg.training
+    t.fp8 = args.precision == "fp8"
+    t.fp8_attention = t.fp8
     t.model = Path("examples/pretrain_lm", f"qwen3.5-{args.model}")
     t.prepare = partial(
         prepare,
@@ -146,7 +145,7 @@ def main():
         reshard=bool(args.reshard),
         replay=args.replay,
         profile=args.profile_step is not None,
-        cuda_graphs=args.cuda_graphs,
+        cuda_graphs=t.fp8 and args.model == "0.8b" and not args.reshard and not args.replay,
     )
     t.optimizer = make_adamw_optimizer
     t.scheduler = make_constant_scheduler
@@ -155,8 +154,6 @@ def main():
     t.micro_batch_size = args.microbatch
     t.global_batch_size = 64
     t.sequence_length = 4096
-    t.fp8 = args.precision == "fp8"
-    t.fp8_attention = t.fp8
     t.benchmark = True
     if args.profile_step is not None:
         t.optimizer = profiled_optimizer
