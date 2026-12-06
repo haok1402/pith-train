@@ -20,8 +20,10 @@ def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tens
         case 9:
             from pithtrain.kernels.delta_matching_sm90 import delta_matching_fwd_sm90
             return delta_matching_fwd_sm90(query, key, value)
-        case _:
+        case 10:
             raise NotImplementedError("This Delta-Matching integration requires SM90")
+        case _:
+            raise NotImplementedError(f"PithTrain supports SM90 and SM100, got {ARCH_MAJOR}.x")
 
 
 def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -34,5 +36,7 @@ def delta_matching_bwd(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) 
         case 9:
             from pithtrain.kernels.delta_matching_sm90 import delta_matching_bwd_sm90
             return delta_matching_bwd_sm90(grad_out, state)
-        case _:
+        case 10:
             raise NotImplementedError("This Delta-Matching integration requires SM90")
+        case _:
+            raise NotImplementedError(f"PithTrain supports SM90 and SM100, got {ARCH_MAJOR}.x")

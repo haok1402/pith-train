@@ -22,7 +22,7 @@ def delta_matching_fwd_sm90(query: torch.Tensor, key: torch.Tensor, value: torch
     from delta_matching.core import _check_hd, _check_inputs, blocks
     from delta_matching.producers import quant_qkv_m17
 
-    batch, _, heads, dim = query.shape
+    batch, sequence, heads, dim = query.shape
     kv_heads = key.size(2)
     q, k, v = query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
     _check_inputs(q, k, v, True, None, "matched")
@@ -32,7 +32,7 @@ def delta_matching_fwd_sm90(query: torch.Tensor, key: torch.Tensor, value: torch
     with torch.cuda.device(query.device):
         q8, qs, k8, ks, v8, vs, kt, qt = quant_qkv_m17(q, k, v, want_qt=True, blocks=blocks(dim))
         output, lse = ops.fwd_fp8(bshd(q8, batch, heads), bshd(k8, batch, kv_heads), bshd(v8, batch, kv_heads), qs.view(batch, heads, -1), ks.view(batch, kv_heads, -1), vs.view(batch, kv_heads, -1), dim**-0.5, True)
-    return output, q8, qs, k8, ks, v8, vs, kt, qt, lse
+    return output, q8, qs, k8, ks, v8, vs, kt, qt, lse.view(batch, heads, sequence)
 
 
 def delta_matching_bwd_sm90(grad_out: torch.Tensor, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -52,7 +52,7 @@ def delta_matching_bwd_sm90(grad_out: torch.Tensor, state: tuple[torch.Tensor, .
     with torch.cuda.device(grad_out.device):
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
-        do8, dos, _, dot = doq_m17(grad_out, None, heads, blocks(dim)[0], want_delta=False, want_twin=True)
+        do8, dos, stale_delta, dot = doq_m17(grad_out, None, heads, blocks(dim)[0], want_delta=False, want_twin=True)
         heads_per_call = _bwd_heads_per_call(batch, heads, kv_heads, repeats, sequence)
         delta = None
         if heads_per_call == heads:
