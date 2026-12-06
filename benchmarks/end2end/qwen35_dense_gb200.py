@@ -239,9 +239,8 @@ def main():
         keep_gathered=args.keep_gathered,
         forward_prefetch=args.forward_prefetch,
     )
-    t.optimizer = (
-        make_adamw_with_cpu_moments if args.model == "27b" and args.cp > 1 else make_adamw_optimizer
-    )
+    offload_moments = args.model == "27b" and (args.cp > 1 or args.microbatch > 1)
+    t.optimizer = make_adamw_with_cpu_moments if offload_moments else make_adamw_optimizer
     t.scheduler = make_constant_scheduler
     t.lr = 1e-5
     t.max_steps = args.steps
