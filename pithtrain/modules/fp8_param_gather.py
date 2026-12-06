@@ -9,6 +9,8 @@ then all-gathers that FP8 shard, and the post-all-gather hook packs the gathered
 transpose into one buffer of the bf16 weight's size. The unsharded parameter is a bf16 view of
 that buffer, so autograd and FSDP's gradient path are unchanged, and the module reads the operands
 through the weight_fp8 and weight_t_fp8 buffers that view the same storage.
+On SM100 the first dense gather of each weight version also prepares the packed DeepGEMM scales
+for subsequent forward and backward calls.
 
 The FP8 bytes and scales are bit-identical to fp8_quant_weight of the bf16 weight. The
 hooks are plain functions set on the sharded local tensor, so no tensor subclass is involved.

@@ -392,6 +392,7 @@ FAMILIES = {
             'fp8_wgrad_accumulation_supported',
             'fp8_pack_dense_weight_scale',
             'fp8_pack_dense_activation_scale',
+            'fp8_packed_scale_like',
             'fp8_quant_swiglu',
             'fp8_quant_delta_gate',
             'fp8_quant_delta_grad',

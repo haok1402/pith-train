@@ -40,7 +40,8 @@ def fp8_wgrad(grad: torch.Tensor, grad_scale: torch.Tensor, activation: torch.Te
     Overwrite row-major FP32 out (M, N) with the FP8 weight gradient grad @ activation.T.
 
     grad (M, K) and activation (N, K) are aligned row-major E4M3 matrices. grad_scale is FP32
-    (M, ceil(K / 128)); activation_scale is FP32 (ceil(N / 128), ceil(K / 128)).
+    (M, ceil(K / 128)); activation_scale is FP32 (ceil(N / 128), ceil(K / 128)). SM100 also
+    accepts both scales as MN-major int32 E8M0 packed for DeepGEMM.
     With accumulate=True the kernel adds the product in place instead of overwriting out.
     """
     match ARCH_MAJOR:

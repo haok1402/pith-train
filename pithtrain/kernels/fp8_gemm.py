@@ -1,7 +1,6 @@
 """
-Every 1x128 activation scale is fp32 of logical shape (rows, ceil(K / 128)) with unspecified strides
-(MN-major on SM90; on SM100 column-major from fp8_quant_act / fp8_quant_grad, row-major from the
-grouped and fused quantizations); the GEMMs take either.
+The GEMMs accept FP32 scales with the strides produced by the quantizers. SM100 dense GEMMs
+also accept native MN-major int32 E8M0 scales and use them directly.
 """
 
 import deep_gemm
