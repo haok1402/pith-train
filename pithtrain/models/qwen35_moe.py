@@ -770,7 +770,14 @@ class Qwen35MoeTextModel(nn.Module):
         self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def forward(self, tokens: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        *,
+        labels: torch.Tensor | None = None,
+        chunk_rows: int = 0,
+    ) -> torch.Tensor:
+        """Return vocabulary logits, or the summed loss when given labels and a chunk size."""
         hidden_states = self.embed_tokens(tokens)
         cp_rank, cp_size = distributed.cp_rank, distributed.cp_size
         full_seq = tokens.size(1) * cp_size
@@ -779,7 +786,7 @@ class Qwen35MoeTextModel(nn.Module):
         rotary_posemb = cos[position_ids].unsqueeze(0), sin[position_ids].unsqueeze(0)
         for layer in self.layers:
             hidden_states = layer(hidden_states, rotary_posemb)
-        return self.lm_head(self.norm(hidden_states))
+        return self.lm_head(self.norm(hidden_states), labels=labels, chunk_rows=chunk_rows)
 
 
 class Qwen35MoeTextStage(nn.Module):

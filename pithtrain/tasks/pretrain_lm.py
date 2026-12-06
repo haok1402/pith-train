@@ -14,6 +14,7 @@ from transformers import AutoConfig
 from pithtrain.config import SlottedDefault
 from pithtrain.contexts import distributed, logging, training
 from pithtrain.kernels import tune_kernels
+from pithtrain.models.qwen35_moe import Qwen35MoeTextModel
 from pithtrain.modules.checkpoint import (
     find_checkpoint,
     load_checkpoint,
@@ -56,8 +57,8 @@ class PretrainLMCfg(SlottedDefault):
 
     lm_head_chunk_rows: int | None = None
     """
-    Token rows per BF16 logits buffer. With a supported pipeline stage, recompute chunks during
-    backward to bound the output head's memory.
+    Token rows per BF16 logits buffer. Supported models recompute chunks during backward to bound
+    the output head's memory.
     """
 
 
@@ -215,7 +216,11 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
                 model.set_reshard_after_backward(last)
                 model.set_requires_gradient_sync(last)
             training.current_microbatch = index
-            loss, detached = objective((model(tokens),), (labels,))
+            if cfg.lm_head_chunk_rows is None:
+                loss, detached = objective((model(tokens),), (labels,))
+            else:
+                loss = model(tokens, labels=labels, chunk_rows=cfg.lm_head_chunk_rows)
+                detached = loss.detach()
             loss.backward()
             losses.append(detached)
             counts.append((labels != -100).sum())
@@ -329,17 +334,13 @@ def launch(cfg: PretrainLMCfg) -> None:
     setup_logging(cfg)
     setup_distributed(cfg)
     setup_training(cfg)
-    if cfg.lm_head_chunk_rows is not None and (
-        cfg.lm_head_chunk_rows <= 0
-        or not isinstance(training.model, DualPipeV)
-        or (
-            distributed.pp_rank == 0
-            and not hasattr(training.model.module[1], "forward_epilog_loss")
-        )
-    ):
-        raise ValueError(
-            "lm_head_chunk_rows requires a positive size and a supported pipeline stage"
-        )
+    if cfg.lm_head_chunk_rows is not None:
+        model = training.model
+        supported = isinstance(model, Qwen35MoeTextModel)
+        if isinstance(model, DualPipeV):
+            supported = distributed.pp_rank != 0 or hasattr(model.module[1], "forward_epilog_loss")
+        if cfg.lm_head_chunk_rows <= 0 or not supported:
+            raise ValueError("lm_head_chunk_rows requires a positive size and a supported model")
     dataset = setup_dataset(cfg)
     logger = logging.stdout
     logger.info("launch(cfg=%s)" % cfg)
