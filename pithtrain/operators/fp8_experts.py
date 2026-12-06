@@ -347,7 +347,7 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         dh = fp8_grouped_gemm(
             (dy_fp8, dy_scale), (w_down_t, w_down_scale_t), inter, grouped_mm_offs, group_indices
         )
-        if grouped_slots is None or not fp8_silu_mul_gu_bwd_wgrad_supported():
+        if grouped_slots is None or not fp8_silu_mul_gu_bwd_wgrad_supported(inter):
             _, _, h_kmajor, h_kmajor_scale = fp8_silu_mul_gu_fwd(
                 gate_up, grouped_mm_offs, layout="kmajor"
             )

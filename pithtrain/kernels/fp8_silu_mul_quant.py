@@ -109,21 +109,29 @@ def fp8_silu_mul_gu_bwd(dh: torch.Tensor, gu: torch.Tensor, grouped_mm_offs: tor
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
 
-def fp8_silu_mul_gu_bwd_wgrad_supported() -> bool:
+def fp8_silu_mul_gu_bwd_wgrad_supported(intermediate_size: int) -> bool:
     """
     Whether one native SwiGLU backward also emits the down-projection wgrad activation.
     """
-    return ARCH_MAJOR == 9
+    return ARCH_MAJOR == 9 or (ARCH_MAJOR == 10 and intermediate_size % BLOCK == 0)
 
 
 def fp8_silu_mul_gu_bwd_wgrad(dh: torch.Tensor, gu: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor]]:
     """
-    SM90 packed-dispatch SwiGLU backward for contiguous BF16 dh (M, N), gu (M, 2N) and cumulative
+    SwiGLU backward for contiguous BF16 dh (M, N), gu (M, 2N) and cumulative
     int32 group ends on 128-row boundaries. Returns the same FP8 gradient tuple as
-    fp8_silu_mul_gu_bwd and the K-major FP8 activation and scale for down-projection wgrad.
+    fp8_silu_mul_gu_bwd and the per-channel FP8 activation and scale for down-projection wgrad.
+    The activation uses the native K-major layout on SM90 and the matrix layout on SM100.
     """
     check_gate_up(gu, grouped_mm_offs)
     assert dh.dtype == torch.bfloat16 and dh.is_contiguous()
     assert dh.shape == (gu.shape[0], gu.shape[1] // 2)
-    from pithtrain.kernels.fp8_silu_mul_quant_sm90 import fp8_silu_mul_gu_bwd_wgrad_sm90
-    return fp8_silu_mul_gu_bwd_wgrad_sm90(dh, gu, grouped_mm_offs)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_silu_mul_quant_sm90 import fp8_silu_mul_gu_bwd_wgrad_sm90
+            return fp8_silu_mul_gu_bwd_wgrad_sm90(dh, gu, grouped_mm_offs)
+        case 10:
+            from pithtrain.kernels.fp8_silu_mul_quant_sm100 import fp8_silu_mul_gu_bwd_wgrad_sm100
+            return fp8_silu_mul_gu_bwd_wgrad_sm100(dh, gu, grouped_mm_offs)
+        case _:
+            raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")

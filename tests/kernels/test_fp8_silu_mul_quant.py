@@ -6,9 +6,9 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
-    fp8_dispatch_supported,
     fp8_silu_mul_gu_bwd,
     fp8_silu_mul_gu_bwd_wgrad,
+    fp8_silu_mul_gu_bwd_wgrad_supported,
     fp8_silu_mul_gu_fwd,
 )
 from tests.kernels.cases import params, seed_of
@@ -44,9 +44,9 @@ def test_fp8_silu_mul_quant(case: dict) -> None:
     params(
         "fp8_silu_mul_quant",
         keep=lambda c: (
-            c["model"] == "qwen3.5-35b-a3b"
+            c["model"] in ("qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
             and c["axes"]["ep"] in (4, 8, 16)
-            and c["axes"]["T"] == 4096
+            and c["axes"]["T"] in (4096, 16384)
             and c["axes"]["routing"] in ("lognormal", "balanced")
         ),
     ),
@@ -66,7 +66,7 @@ def test_swiglu_single_layout(case):
     assert_fp8_equal(kmajor[2], both[2], "K-major")
     assert_scale_equal(kmajor[3], both[3], "K-major scales")
 
-    if fp8_dispatch_supported(axes["hidden"]):
+    if fp8_silu_mul_gu_bwd_wgrad_supported(axes["inter"]):
         dh = randn(rng, axes["fp8_rows"], axes["inter"])
         grads = fp8_silu_mul_gu_bwd(dh, gu, offsets)
         fused_grads, fused_h = fp8_silu_mul_gu_bwd_wgrad(dh, gu, offsets)

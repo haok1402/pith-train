@@ -38,7 +38,7 @@ import tirx_kernels.tirx_lite as txl
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["fp8_silu_mul_fwd_sm100", "fp8_silu_mul_bwd_sm100", "fp8_silu_mul_gu_fwd_sm100", "fp8_silu_mul_gu_bwd_sm100"]
+__all__ = ["fp8_silu_mul_fwd_sm100", "fp8_silu_mul_bwd_sm100", "fp8_silu_mul_gu_fwd_sm100", "fp8_silu_mul_gu_bwd_sm100", "fp8_silu_mul_gu_bwd_wgrad_sm100"]
 
 
 def max_fmaxf(a, b):
@@ -217,7 +217,7 @@ def grad_up_word(word_idx, gate_words, grad_words):
     return word
 
 
-def swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_words, WORDS):
+def swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_words, WORDS, h_words=None):
     """
     bf16 SwiGLU (or its gradients dg, du) of the packed words, written to out_words[out][word].
     """
@@ -227,6 +227,9 @@ def swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_
         sig_x4 = sigmoid_x4(gate)
         sig = mul_f32x2(sig_x4, splat_f32x2(0.25))
         silu = mul_f32x2(sig.reg, gate.reg)
+        if h_words is not None:
+            h = mul_f32x2(silu.reg, up.reg)
+            txl.ptx.cvt.rn.bf16x2.f32(h_words[word_idx], h.y, h.x)
         if not is_bwd:
             h = mul_f32x2(silu.reg, up.reg)
             txl.ptx.cvt.rn.bf16x2.f32(out_words[0][word_idx], h.y, h.x)
@@ -254,6 +257,9 @@ def build_kernel(mode, N, layout):
     The compiled kernel of mode (fwd | gu_fwd | bwd | gu_bwd_pair | gu_bwd_run | gu_bwd_sel) for
     width N, with its launch facts (persistent, column tiles, occupancy, ranges per row block).
     """
+    emit_wgrad = mode == "gu_bwd_wgrad"
+    if emit_wgrad:
+        mode = "gu_bwd_pair"
     vec_width = math.gcd(8, N)
     is_persistent = vec_width == 8
     is_run = mode == "gu_bwd_run"
@@ -276,9 +282,12 @@ def build_kernel(mode, N, layout):
     # window, HS = 128 - HR columns of each du block come from the previous window
     HQ, HR = N // BLOCK, N % BLOCK
     HS = BLOCK - HR
-    num_out = 2 if is_pair else 1
+    num_primary_outputs = 2 if is_pair else 1
+    num_out = num_primary_outputs + int(emit_wgrad)
     num_in = 3 if is_bwd else 2
     out_offsets = [(0, 0), (N, N // BLOCK)] if mode == "gu_bwd_pair" else [(0, 0), (0, 0)]
+    if emit_wgrad:
+        out_offsets.append((0, 0))
     STAGES, OCCUPANCY = CFG["stages_bwd" if is_bwd else "stages_fwd"], CFG["occ_bwd" if is_bwd else "occ_fwd"]
     WORDS = ROWS_PER_THREAD * 4
 
@@ -300,6 +309,7 @@ def build_kernel(mode, N, layout):
         items = geometry if geometry is not None else [(out_words[out_idx], outs[out_idx], None) for out_idx in range(num_out)]
         for out_idx, (words, out_tensors, geom) in enumerate(items):
             row_fp8, row_scale, col_fp8, col_scale = out_tensors
+            store_rows = write_row and (not emit_wgrad or out_idx < num_primary_outputs)
             overrides = {}
             if isinstance(geom, dict):
                 overrides = geom
@@ -310,20 +320,20 @@ def build_kernel(mode, N, layout):
             is_out_full = is_full and "olim" not in overrides
             scale_lane = overrides.get("slane", 0)
             # |x| maxima on bf16x2 pairs; accumulators start at 0 so NaN is ignored
-            row_amax = txl.alloc_local([ROWS_PER_THREAD], "uint32") if write_row else None
+            row_amax = txl.alloc_local([ROWS_PER_THREAD], "uint32") if store_rows else None
             col_amax = txl.alloc_local([4], "uint32") if write_col else None
             if write_col:
                 for k in range(4):
                     txl.assign(col_amax[k], txl.uint32(0))
             for i in range(ROWS_PER_THREAD):
-                if write_row:
+                if store_rows:
                     txl.assign(row_amax[i], txl.uint32(0))
                 for k in range(4):
-                    if write_row:
+                    if store_rows:
                         txl.ptx["max.xorsign.abs.bf16x2"](row_amax[i], row_amax[i], words[i * 4 + k])
                     if write_col:
                         txl.ptx["max.xorsign.abs.bf16x2"](col_amax[k], col_amax[k], words[i * 4 + k])
-            if write_row:
+            if store_rows:
                 for i in range(ROWS_PER_THREAD):
                     txl.assign(row_amax[i], txl.bitwise_and(row_amax[i], txl.uint32(ABS2)))
             if write_col:
@@ -336,7 +346,7 @@ def build_kernel(mode, N, layout):
                     txl.ptx.max.bf16x2(col_amax[k], col_amax[k], peer)
                 with txl.if_(lane < 16), txl.then_():
                     txl.ptx.st.shared.v4.b32(s_col_amax.ptr_to([buf_idx, out_idx, warp, col_group * 4]), col_amax[0], col_amax[1], col_amax[2], col_amax[3])
-            if write_row:
+            if store_rows:
                 # row maxima: fold the two column parities, two rows per bf16x2 word
                 row_amax_pairs = txl.alloc_local([ROWS_PER_THREAD // 2], "uint32")
                 for pair_idx in (range(ROWS_PER_THREAD // 2) if "rw" not in overrides else []):
@@ -402,7 +412,7 @@ def build_kernel(mode, N, layout):
                         with txl.if_(out_col + sub < out_limit), txl.then_():
                             txl.ptx.st.global_.b8(dst.ptr_to([row, out_col + sub]), txl.cast(byte, "uint8"))
 
-            if write_row:
+            if store_rows:
                 # row blocks, while the reducers finish the column scales
                 for i in range(ROWS_PER_THREAD):
                     row = row_base + ROW_STRIDE * i
@@ -516,10 +526,13 @@ def build_kernel(mode, N, layout):
             (issue_unit if RING_UNITS else issue_tile)(prologue_idx)
         step = txl.local_scalar("int32")
         txl.assign(step, 0)
-        out_words = [txl.alloc_local([WORDS], "uint32") for _ in range(num_out)]
+        out_words = [txl.alloc_local([WORDS], "uint32") for _ in range(num_primary_outputs)]
         gate_words, up_words = txl.alloc_local([WORDS], "uint32"), txl.alloc_local([WORDS], "uint32")
         grad_words = txl.alloc_local([WORDS], "uint32") if is_bwd else None
         word_bufs = [gate_words, up_words] + ([grad_words] if is_bwd else [])
+        if emit_wgrad:
+            # SwiGLU reads each gate word before putting the BF16 activation in its register.
+            out_words.append(gate_words)
         with txl.while_(cta + step * G < num_tiles):
             tile = cta + step * G
             if RING_UNITS:
@@ -543,7 +556,7 @@ def build_kernel(mode, N, layout):
                         txl.ptx.ld.shared.v4.b32(dst[4 * i], dst[4 * i + 1], dst[4 * i + 2], dst[4 * i + 3], s_ring.ptr_to([slot, src_idx, local_row, col_group * 8]))
                 issue_tile(step + STAGES)
             row_block, col_block, out_col, row_base = tile_coords(tile, col_group, row0)
-            swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_words, WORDS)
+            swiglu(is_bwd, is_select, N, out_col, gate_words, up_words, grad_words, out_words, WORDS, gate_words if emit_wgrad else None)
             quant_store(out_words, outs, row_block, col_block, out_col, row_base, smem_bufs, tidx, lane, warp, col_group, step % 2)
             txl.assign(step, step + 1)
         txl.ptx["cp.async.wait_group"](0)
@@ -983,6 +996,26 @@ def build_kernel(mode, N, layout):
             txl.device_entry(launch=txl.cuda.LaunchConfig(grid=G, block=WARPS * 32), kernel_attrs=kernel_attrs)
             body(dh, g, u, [(q0, s0, c0, cs0), (q1, s1, c1, cs1)], MB, G)
 
+    elif emit_wgrad:
+
+        @txl.kernel()
+        def kern(
+            dh: tensor_arg("bfloat16", (var_M, N)),
+            gu: tensor_arg("bfloat16", (var_M, 2 * N)),
+            q0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
+            s0: tensor_arg("float32", SCALE_SHAPE),
+            c0: tensor_arg("float8_e4m3fn", FP8_SHAPE),
+            cs0: tensor_arg("float32", COL_SCALE_SHAPE),
+            h: tensor_arg("float8_e4m3fn", (var_M, N)),
+            hs: tensor_arg("float32", (var_MB, N)),
+            M: var_M,
+            MB: var_MB,
+            G: txl.int32,
+        ):
+            txl.device_entry(launch=txl.cuda.LaunchConfig(grid=G, block=WARPS * 32), kernel_attrs=kernel_attrs)
+            grad = (q0, s0, c0, cs0)
+            body(dh, gu, gu, [grad, grad, (None, None, h, hs)], MB, G)
+
     else:
 
         @txl.kernel()
@@ -1093,3 +1126,17 @@ def fp8_silu_mul_gu_bwd_sm100(dh, gu, grouped_mm_offs):
     mode = "gu_bwd_pair" if N % BLOCK == 0 else "gu_bwd_run" if N % 8 == 0 else "gu_bwd_sel"
     launch(mode, N, M, gu.device, dh, gu, gu, *out)
     return out
+
+
+def fp8_silu_mul_gu_bwd_wgrad_sm100(dh, gu, grouped_mm_offs):
+    """
+    Emit both grouped FP8 SwiGLU gradient layouts and the per-channel activation for wgrad.
+    """
+    M, N = dh.shape
+    assert N % BLOCK == 0
+    grad = empty_quant(M, 2 * N, gu.device)
+    h = torch.empty((M, N), dtype=torch.float8_e4m3fn, device=gu.device)
+    scale = torch.empty((M // BLOCK, N), dtype=torch.float32, device=gu.device)
+    if M and N:
+        launch("gu_bwd_wgrad", N, M, gu.device, dh, gu, *grad, h, scale)
+    return grad, (h, scale)
