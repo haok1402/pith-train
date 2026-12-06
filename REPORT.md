@@ -5,7 +5,7 @@ FP8+DM throughput speedups over BF16 by model and context.
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
 | 0.8B | Pending | 1.151× | Pending |
-| 2B | 1.224× | Pending | Pending |
+| 2B | 1.224× | 1.220× | Pending |
 | 4B | 1.318× | 1.284× | 1.317× |
 | 9B | 1.371× | 1.308× | 1.348× |
 | 27B | 1.349× | 1.356× | 1.451× |
@@ -158,7 +158,27 @@ Pending.
 
 #### Ring exchange
 
-Pending.
+**1.220× speedup** · Max loss gap 0.0051
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 52,003 | 63,465 |
+| MFU | 33.77% | 41.22% |
+| TFLOP/s/GPU | 844.3 | 1,030.4 |
+| Peak GiB, allocated / reserved | 100.74 / 112.41 | 95.44 / 109.22 |
+| GPUs | 4 | 4 |
+| CP degree | 2 | 2 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP2 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, 4,096-token head chunks.
+- **FP8+DM recipe** · CP2 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, 4,096-token head chunks.
+
+Slurm job `9680666` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** · Nsight step 7 in job `9680667` recorded GEMMs falling from 688 to 388 ms/rank
+  and attention from 705 to 532 ms. GDN took 253 ms and the BF16 head and loss took 362 ms.
+  Exposed NCCL fell from 121 to 111 ms. CUDA launch calls rose from 8,778–8,922 to
+  11,166–11,358 per rank.
 
 #### Head exchange
 
