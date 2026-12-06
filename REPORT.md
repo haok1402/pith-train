@@ -85,13 +85,31 @@ Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 ### 0.8B
 
+#### Zigzag ring
+
+Pending.
+
+#### Head exchange
+
 Pending.
 
 ### 2B
 
+#### Zigzag ring
+
+Pending.
+
+#### Head exchange
+
 Pending.
 
 ### 4B
+
+#### Zigzag ring
+
+Pending.
+
+#### Head exchange
 
 **1.330× speedup** · Max loss gap 0.0173
 
@@ -114,6 +132,12 @@ Slurm job `1689596` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 ### 9B
 
+#### Zigzag ring
+
+Pending.
+
+#### Head exchange
+
 **1.364× speedup** · Max loss gap 0.0172
 
 | Metric | BF16 | FP8+DM |
@@ -134,6 +158,12 @@ Slurm job `1689572` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 - **FP8+DM profile** — Step 7 in job `1689573` measured 11,842–12,130 → 18,109–18,397 GPU and host launches per rank. Linear GEMMs fell from 3.93 to 2.26 s and attention fell from 2.87 to 1.97 s. The BF16 head/CE and GDN took 0.84 and 0.57 s in FP8, with 0.29 s in quantization and packing. Exposed FSDP fell from 122 to 112 ms, total exposed NCCL fell from 422 to 402 ms, and GPU idle rose from 47 to 52 ms.
 
 ### 27B
+
+#### Zigzag ring
+
+Pending.
+
+#### Head exchange
 
 Pending.
 
