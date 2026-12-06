@@ -64,7 +64,7 @@ def check_scatter_quant(gathered, expert_idxs, expand_idx, counts, result):
     check_layout(offs, ks_tensor, ks, counts)
     M = sum(ks)
     x_fp8, x_scale, x_ch, x_ch_scale = quantized
-    stable = torch.cuda.get_device_capability()[0] == 9
+    stable = x_ch.ndim == 1
     check_placement(reverse, expert_idxs, counts, ks, M, stable=stable)
     assert x_fp8.shape == (M, H) and x_scale.shape == (M, -(-H // BLOCK))
     if stable:
@@ -116,8 +116,10 @@ def test_scatter_quant(case: dict) -> None:
 @pytest.mark.parametrize("G", [16, 32])
 @pytest.mark.parametrize("m", [131072, 262144])
 def test_scatter_quant_large(H: int, G: int, m: int) -> None:
-    if torch.cuda.get_device_capability()[0] != 10:
-        pytest.skip("SM100 static row ranges")
+    empty = torch.empty((0, H), **BF16)
+    offsets = torch.empty(0, dtype=torch.int32, device=empty.device)
+    if fp8_quant_grouped(empty, offsets)[2].ndim != 2:
+        pytest.skip("large row-range coverage for the matrix-layout grouped quantizer")
     gathered, experts, expand, counts = large_scatter_inputs(H, G, m)
     result = scatter_quant(gathered, experts, G, expand, group_counts=counts)
     check_scatter_quant(gathered, experts, expand, counts, result)
