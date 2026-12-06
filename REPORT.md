@@ -35,13 +35,34 @@ Pending.
 
 Slurm job `9673152` · pith-train `9a59cebd537d7538de45ee75b3634585d8d21a7c` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** · Nsight step 7 in job `9672780` recorded 515 ms/rank for GEMMs, 330 ms for
-  GDN and elementwise work, and 162 ms for the BF16 head and loss. CUDA launch calls rose from
-  9,887 to 12,002 per rank. Exposed FSDP rose from 15 to 40 ms/rank.
+- **FP8+DM profile** · Nsight step 7 in job `9672780` recorded GEMMs falling from 951 to
+  515 ms/rank and attention from 107 to 56 ms. GDN and elementwise work took 330 ms and the
+  BF16 head and loss took 162 ms. Exposed FSDP rose from 15 to 40 ms. GPU idle rose from 27
+  to 59 ms, and CUDA launch calls rose from 9,887 to 12,002 per rank.
 
 ### 9B
 
-Pending.
+**1.371× speedup** · Max loss gap 0.0051
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 21,641 | 29,670 |
+| MFU | 42.18% | 57.83% |
+| TFLOP/s/GPU | 1,054.5 | 1,445.7 |
+| Peak GiB, allocated / reserved | 124.27 / 148.02 | 125.20 / 145.43 |
+| GPUs | 4 | 4 |
+| CP degree | 1 | 1 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP1, microbatch 2, 8-layer FSDP groups, retain decoder groups, unchunked head.
+- **FP8+DM recipe** · CP1, microbatch 2, 8-layer FSDP groups, retain decoder groups, unchunked head.
+
+Slurm job `9673891` · pith-train `9a59cebd537d7538de45ee75b3634585d8d21a7c` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** · Nsight step 7 in job `9673891` recorded GEMMs falling from 1,869 to
+  1,024 ms/rank and attention from 117 to 62 ms. GDN and elementwise work took 468 ms and the
+  BF16 head and loss took 257 ms. Exposed FSDP fell from 161 to 124 ms. GPU idle rose from 45
+  to 88 ms, and CUDA launch calls rose from 19,765 to 23,644 per rank.
 
 ### 27B
 
