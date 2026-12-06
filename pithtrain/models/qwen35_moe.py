@@ -10,6 +10,7 @@ from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5Moe
 from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    fp8_dense_supported,
     fp8_fused_experts_supported,
     stage_compile_options,
 )
@@ -726,7 +727,11 @@ class Qwen35MoeTextStage(nn.Module):
             self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         if stage_index == stage_count - 1:
             self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-            self.lm_head = BF16Linear(config.hidden_size, config.vocab_size, bias=False)
+            fp8_head = (
+                training.fp8 and config.model_type == "qwen3_5_moe_text" and fp8_dense_supported()
+            )
+            head = FP8Linear if fp8_head else BF16Linear
+            self.lm_head = head(config.hidden_size, config.vocab_size, bias=False)
         layout = training.pp_layout if phase != -1 else (config.num_hidden_layers,)
         ids, cls = layer_ids(layout, stage_index), self.decoder_layer_class
         self.layers = nn.ModuleDict({str(i): cls(config, i) for i in ids})
