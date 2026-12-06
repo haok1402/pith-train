@@ -147,7 +147,7 @@ def large_scatter_inputs(H: int, G: int, m: int):
     params(
         "fp8_scatter_quant",
         keep=lambda c: (
-            c["model"] == "qwen3.5-35b-a3b"
+            c["model"] in ("qwen3.5-35b-a3b", "qwen3.5-122b-a10b")
             and c["axes"]["ep"] in (4, 8)
             and c["axes"]["T"] == 4096
             and c["axes"]["routing"] == "lognormal"
