@@ -19,6 +19,11 @@ dependencies = [
     "ruff",
 ]
 
+[project.optional-dependencies]
+delta-matching = [
+    "delta-matching @ git+https://github.com/haok1402/delta-matching.git@2702edde5daa5123c9df9a53bb93e72bb4984a3e",
+]
+
 [build-system]
 build-backend = "setuptools.build_meta"
 requires = ["setuptools>=61"]
@@ -39,6 +44,7 @@ deep-gemm = { git = "https://github.com/deepseek-ai/DeepGEMM", rev = "5081f8513a
 torch = { index = "torch-cu132" }
 
 [tool.uv.extra-build-dependencies]
+delta-matching = ["torch>=2.15.0,<2.16"]
 deep-gemm = ["torch>=2.15.0,<2.16", "packaging", "setuptools", "wheel"]
 
 [tool.uv.extra-build-variables]

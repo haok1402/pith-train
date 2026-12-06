@@ -37,8 +37,14 @@ def test_delta_matching(case):
 
     compiled = torch.compile(delta_matching_attn_func, backend="aot_eager", fullgraph=True)
     output = compiled(q, k, v)
-    for found, expected in zip((output, *torch.autograd.grad(output, (q, k, v), grad)), actual):
-        torch.testing.assert_close(found, expected, rtol=0, atol=0)
+    for i, (found, expected) in enumerate(
+        zip((output, *torch.autograd.grad(output, (q, k, v), grad)), actual, strict=True)
+    ):
+        # SM90's FP32 GQA reduction can accumulate query heads in different orders.
+        folded_kv = i >= 2 and dim == 256 and heads // kv_heads in (8, 16)
+        torch.testing.assert_close(
+            found, expected, rtol=0.008 if folded_kv else 0, atol=1e-5 if folded_kv else 0
+        )
 
     refs = [
         flash_attn_memoize_reference(

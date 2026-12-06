@@ -48,6 +48,7 @@ def delta_matching_bwd_sm90(grad_out: torch.Tensor, state: tuple[torch.Tensor, .
     q8, qs, k8, ks, v8, vs, kt, qt, lse = state
     kv_heads = k8.size(0) // batch
     repeats = heads // kv_heads
+    fold_gqa = dim == 256 and repeats in (8, 16)
     ops = _ops_gt()
     with torch.cuda.device(grad_out.device):
         if grad_out.stride(-1) != 1:
@@ -59,9 +60,15 @@ def delta_matching_bwd_sm90(grad_out: torch.Tensor, state: tuple[torch.Tensor, .
             delta = _matched_delta_inkernel(q8, qs, k8, ks, v8, vs, do8, dos, kt, lse.view(batch * heads, sequence), heads, sequence, dim, causal=True, Hk=kv_heads).view(batch, heads, sequence)
         operands = (bshd(do8, batch, heads), bshd(q8, batch, heads), bshd(k8, batch, kv_heads), bshd(v8, batch, kv_heads), lse, delta, kt.view(batch, kv_heads, dim, sequence), qt.view(batch, heads, dim, sequence), dot.view(batch, heads, dim, sequence), qs.view(batch, heads, -1), ks.view(batch, kv_heads, -1), vs.view(batch, kv_heads, -1), dos.view(batch, heads, -1))
         if heads_per_call == heads:
+            if fold_gqa:
+                dq, dk, dv = ops.bwd_fp8_t_gqa(*operands, dim**-0.5, True)
+                # The extension stacks K and V. Custom-op outputs need separate storages.
+                return dq, dk.clone().transpose(1, 2), dv.transpose(1, 2)
             dq, dk, dv = ops.bwd_fp8_t(*operands, dim**-0.5, True)
         else:
             dq, dk, dv = _bwd_by_head_groups(ops, operands, dim**-0.5, batch, heads, kv_heads, repeats, sequence, dim, heads_per_call, matched_delta=True)
         if repeats > 1:
             dk, dv = (tensor.unflatten(2, (kv_heads, repeats)).sum(3) for tensor in (dk, dv))
+            if fold_gqa:
+                dk, dv = (tensor.transpose(1, 2).contiguous().transpose(1, 2) for tensor in (dk, dv))
     return dq, dk, dv
