@@ -4,7 +4,7 @@ FP8+DM throughput speedups over BF16 by model and context.
 
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
-| 0.8B | 1.114× | 1.151× | Pending |
+| 0.8B | 1.114× | 1.151× | 1.203× |
 | 2B | 1.224× | 1.220× | 1.255× |
 | 4B | 1.318× | 1.284× | 1.317× |
 | 9B | 1.371× | 1.308× | 1.348× |
@@ -175,7 +175,27 @@ Slurm job `9680668` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0` · 
 
 #### Head exchange
 
-Pending.
+**1.203× speedup** · Max loss gap 0.0043
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 75,465 | 90,818 |
+| MFU | 28.55% | 34.36% |
+| TFLOP/s/GPU | 713.8 | 859.1 |
+| Peak GiB, allocated / reserved | 92.54 / 107.25 | 87.98 / 101.35 |
+| GPUs | 4 | 4 |
+| CP degree | 2 | 2 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP2 head, microbatch 1, 8-layer FSDP groups, retain decoder groups, 16,384-token head chunks.
+- **FP8+DM recipe** · CP2 head, microbatch 1, 8-layer FSDP groups, retain decoder groups, 16,384-token head chunks.
+
+Slurm job `9681864` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** · Nsight step 7 in job `9681865` recorded attention falling from 634 to 443 ms/rank
+  and GEMMs from 270 to 156 ms. GDN took 247 ms and the BF16 head and loss took 183 ms.
+  Exposed NCCL fell from 130 to 90 ms. CUDA launch calls rose from 8,558–8,702 to
+  10,274–10,418 per rank.
 
 ### 2B
 
@@ -417,7 +437,8 @@ The maximum within-precision per-step loss gap was 0.0626 for BF16 and 0.0000 fo
   the projection and loss where feasible, and bound logit workspace as context grows.
 - **Measure exposure as well as launch count.** Prioritize GPU work and communication that
   extend the step. Use idle intervals to decide whether batching small launches pays off.
-  Include allocator time and host-device optimizer transfers when comparing memory policies.
+  Test replay for repeated launch groups with stable shapes and buffer addresses. Include
+  allocator time and host-device optimizer transfers when comparing memory policies.
 
 ### Delta-Matching extensions
 
