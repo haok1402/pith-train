@@ -493,6 +493,8 @@ class DualPipeV(nn.Module):
         self,
         microbatches: List[Microbatch],
         objective: Optional[Callable] = None,
+        *,
+        epilog_objective: Optional[Callable] = None,
     ) -> List[Any]:
         """
         Run one training step, or a forward-only step under torch.no_grad().
@@ -501,6 +503,8 @@ class DualPipeV(nn.Module):
         objective, required on the first pipeline rank only, is called once per micro-batch as
         objective(model_outputs, objective_inputs) and returns (loss, objective_output); the loss
         is backpropagated, or None in a forward-only step.
+        An epilog_objective replaces the final stage's logits projection. It receives detached
+        hidden states and the micro-batch's objective inputs, and its output goes to objective.
 
         Returns one objective_output per micro-batch on the first pipeline rank and an empty list
         elsewhere. Each loss is detached in place after its backward, so an objective_output that
@@ -511,9 +515,16 @@ class DualPipeV(nn.Module):
         )
         # A step whose signature already ran with full Dynamo guards skips evaluating them; see
         # guard_skip for why that is safe.
-        return self.guard_skip.run(self, microbatches, self.run_step, microbatches, objective)
+        return self.guard_skip.run(
+            self, microbatches, self.run_step, microbatches, objective, epilog_objective
+        )
 
-    def run_step(self, microbatches: List[Microbatch], objective: Optional[Callable]) -> List[Any]:
+    def run_step(
+        self,
+        microbatches: List[Microbatch],
+        objective: Optional[Callable],
+        epilog_objective: Optional[Callable] = None,
+    ) -> List[Any]:
         self.forward_only = not torch.is_grad_enabled()
 
         # ZeRO-1 for the step: no resharding, gradient sync or root post-backward callback after
@@ -546,6 +557,10 @@ class DualPipeV(nn.Module):
             self.input_chunks = ([tuple(microbatch.model_inputs) for microbatch in microbatches], [])  # fmt: skip
             self.objective_inputs = [microbatch.objective_inputs for microbatch in microbatches]
             self.objective = objective
+            if epilog_objective is not None:
+                for record, microbatch in zip(self.chunk_records[1], microbatches, strict=True):
+                    record.epilog.objective = epilog_objective
+                    record.epilog.objective_inputs = microbatch.objective_inputs
 
         # Step 1: nF0
         step_1 = (pp_size - pp_rank - 1) * 2

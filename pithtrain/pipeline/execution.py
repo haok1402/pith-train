@@ -21,7 +21,7 @@ DeepSeek. See pithtrain/pipeline/LICENSE for the full license text.
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.cuda.nvtx as nvtx
@@ -511,6 +511,8 @@ class EpilogArgs(NamedTuple):
 @dataclass(slots=True)
 class EpilogRecord:
     args: Optional[EpilogArgs] = None
+    objective: Optional[Callable] = None
+    objective_inputs: tuple = ()
 
 
 def epilog_f(module: StageProtocol, hidden_states: torch.Tensor, record: EpilogRecord) -> torch.Tensor:  # fmt: skip
@@ -521,9 +523,13 @@ def epilog_f(module: StageProtocol, hidden_states: torch.Tensor, record: EpilogR
     nvtx.range_push("epilog_f")
     hidden_states = hidden_states.detach().requires_grad_()
     record.args = EpilogArgs(hidden_states)
-    logits = module.forward_epilog(hidden_states)
+    if record.objective is None:
+        output = module.forward_epilog(hidden_states)
+    else:
+        output = record.objective(hidden_states, *record.objective_inputs)
+        record.objective, record.objective_inputs = None, ()
     nvtx.range_pop()
-    return logits
+    return output
 
 
 @dataclass(init=False, slots=True)

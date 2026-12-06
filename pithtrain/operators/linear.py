@@ -26,6 +26,8 @@ from pithtrain.kernels import (
     fp8_quant_weight,
     fp8_silu_mul_bwd,
     fp8_wgrad_accumulation_supported,
+    log_prob_bwd,
+    log_prob_fwd,
 )
 from pithtrain.operators.silu_mul import silu_mul
 
@@ -821,6 +823,60 @@ class BF16LinearFunc(torch.autograd.Function):
         return grad_input, None, None, None
 
 
+class BF16LinearCrossEntropy(torch.autograd.Function):
+    """Sum token losses in bounded logits storage, recomputing logits during backward."""
+
+    @staticmethod
+    def forward(ctx, input, weight, labels, main_grad, lazy, chunk_rows):
+        chunks = range(0, input.shape[0], chunk_rows)
+        log_probs, statistics = [], []
+        for start in chunks:
+            rows = slice(start, start + chunk_rows)
+            logp, entropy, row_max, log_sum = log_prob_fwd(
+                F.linear(input[rows], weight), labels[rows], 1.0
+            )
+            log_probs.append(logp)
+            statistics.extend((entropy, row_max, log_sum))
+        ctx.save_for_backward(input, weight, labels, *statistics)
+        ctx.main_grad, ctx.lazy, ctx.chunk_rows = main_grad, lazy, chunk_rows
+        return 0.0 - torch.cat(log_probs).sum()
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, weight, labels, *statistics = ctx.saved_tensors
+        grad_input = torch.empty_like(input)
+        main_grad = ctx.main_grad
+        weight_grad = torch.empty_like(weight, dtype=torch.float32) if main_grad is None else None
+        grad_logp = -grad_output.float()
+        grad_entropy = grad_logp.new_zeros(())
+        for index, start in enumerate(range(0, input.shape[0], ctx.chunk_rows)):
+            rows = slice(start, start + ctx.chunk_rows)
+            x = input[rows]
+            dy = F.linear(x, weight)
+            entropy, row_max, log_sum = statistics[3 * index : 3 * index + 3]
+            log_prob_bwd(
+                dy, labels[rows], row_max, log_sum, entropy,
+                grad_logp.expand(x.shape[0]), grad_entropy.expand(x.shape[0]), 1.0,
+            )  # fmt: skip
+            torch.mm(dy, weight, out=grad_input[rows])
+            if main_grad is None:
+                torch.addmm(
+                    weight_grad, dy.t(), x, beta=int(index != 0),
+                    out_dtype=torch.float32, out=weight_grad,
+                )  # fmt: skip
+            else:
+                torch.ops.pithtrain.wgrad_accumulate_(main_grad, dy.t(), x, ctx.lazy)
+            del dy
+        return (
+            grad_input,
+            None if weight_grad is None else weight_grad.to(weight.dtype),
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 class BF16Linear(nn.Linear):
     """
     With main_grad set, the weight gradient accumulates into it in fp32 instead of a .grad.
@@ -833,7 +889,24 @@ class BF16Linear(nn.Linear):
     def quantize_input(x: torch.Tensor) -> None:
         return None
 
-    def forward(self, input: torch.Tensor, quantized_input: None = None) -> torch.Tensor:
+    def forward(
+        self,
+        input: torch.Tensor,
+        quantized_input: None = None,
+        *,
+        labels: torch.Tensor | None = None,
+        chunk_rows: int = 0,
+    ) -> torch.Tensor:
+        if labels is not None:
+            assert self.bias is None and chunk_rows > 0
+            return BF16LinearCrossEntropy.apply(
+                input.flatten(0, -2),
+                self.weight,
+                labels.flatten(),
+                self.main_grad,
+                self.lazy_main_grad,
+                chunk_rows,
+            )
         if self.main_grad is None or not torch.is_grad_enabled():
             return F.linear(input, self.weight, self.bias)
         output = BF16LinearFunc.apply(input, self.weight, self.main_grad, self.lazy_main_grad)

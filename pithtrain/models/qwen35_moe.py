@@ -785,6 +785,12 @@ class Qwen35MoeTextStage(nn.Module):
         hidden_states = self.norm(hidden_states)
         return self.lm_head(hidden_states)
 
+    def forward_epilog_loss(
+        self, hidden_states: torch.Tensor, labels: torch.Tensor, *, chunk_rows: int
+    ) -> torch.Tensor:
+        """Compute the summed language-model loss with bounded BF16 logits storage."""
+        return self.lm_head(self.norm(hidden_states), labels=labels, chunk_rows=chunk_rows)
+
     def forward(
         self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor | None = None
     ) -> torch.Tensor:

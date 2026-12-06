@@ -1,6 +1,7 @@
 import gc
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import List, Tuple
 
@@ -51,6 +52,12 @@ class PretrainLMCfg(SlottedDefault):
     dataset: Path
     """
     The root directory hosting the tokenized corpus, globbed for *.bin shards.
+    """
+
+    lm_head_chunk_rows: int | None = None
+    """
+    Token rows per BF16 logits buffer. With a supported pipeline stage, recompute chunks during
+    backward to bound the output head's memory.
     """
 
 
@@ -142,6 +149,12 @@ def objective(
     return loss, loss.detach()
 
 
+def epilog_loss(model_outputs, objective_inputs):
+    """Collect the summed loss already computed by the final pipeline stage."""
+    (loss,) = model_outputs
+    return loss, loss.detach()
+
+
 def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     """
     Train on one global batch, normalize its gradients and log its metrics.
@@ -178,7 +191,15 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
 
     if isinstance(model, DualPipeV):
         microbatches = get_global_batch(cfg, dataset, step, device)
-        objective_outputs = model.step(microbatches, objective)
+        if cfg.lm_head_chunk_rows is None:
+            objective_outputs = model.step(microbatches, objective)
+        else:
+            loss_forward = None
+            if distributed.pp_rank == 0:
+                loss_forward = partial(
+                    model.module[1].forward_epilog_loss, chunk_rows=cfg.lm_head_chunk_rows
+                )
+            objective_outputs = model.step(microbatches, epilog_loss, epilog_objective=loss_forward)
         counted = sum((m.objective_inputs[0] != -100).sum() for m in microbatches)
         loss_sum = (
             torch.stack(objective_outputs).sum() if objective_outputs else counted.new_zeros(())
@@ -304,6 +325,17 @@ def launch(cfg: PretrainLMCfg) -> None:
     setup_logging(cfg)
     setup_distributed(cfg)
     setup_training(cfg)
+    if cfg.lm_head_chunk_rows is not None and (
+        cfg.lm_head_chunk_rows <= 0
+        or not isinstance(training.model, DualPipeV)
+        or (
+            distributed.pp_rank == 0
+            and not hasattr(training.model.module[1], "forward_epilog_loss")
+        )
+    ):
+        raise ValueError(
+            "lm_head_chunk_rows requires a positive size and a supported pipeline stage"
+        )
     dataset = setup_dataset(cfg)
     logger = logging.stdout
     logger.info("launch(cfg=%s)" % cfg)

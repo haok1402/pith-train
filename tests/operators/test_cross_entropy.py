@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from pithtrain.operators.cross_entropy import cross_entropy
+from pithtrain.operators.linear import BF16Linear
 from tests.kernels.cases import params
 from tests.kernels.common import (
     GRAD_SLACK,
@@ -65,3 +66,34 @@ def test_cross_entropy_op_grad_output(case: dict) -> None:
     ratio, bias = grad_ratio(leaf.grad, logits, target, GRAD_OUTPUT / count)
     record(case["id"], "op_grad_output", loss_rel=loss_rel, grad_ratio=ratio, grad_bias=bias)
     assert ratio <= 1.0, f"gradient error {ratio:.3g}x one bf16 rounding (scale bias {bias:.3g})"
+
+
+@pytest.mark.parametrize("main_grad", [False, True])
+def test_chunked_bf16_head(main_grad: bool) -> None:
+    rows, width, vocab, chunk_rows = 1041, 64, 125, 1024
+    device, dtype = "cuda", torch.bfloat16
+    gen = torch.Generator(device=device).manual_seed(31)
+    head = BF16Linear(width, vocab, bias=False, device=device, dtype=dtype)
+    with torch.no_grad():
+        head.weight.copy_(torch.randn(head.weight.shape, generator=gen, device=device) / width**0.5)
+    inputs = torch.randn(rows, width, generator=gen, device=device).to(dtype)
+    target = torch.randint(vocab, (rows,), generator=gen, device=device)
+    target[::7] = IGNORE
+
+    def run(chunked):
+        head.weight.grad = None
+        head.main_grad = torch.zeros_like(head.weight, dtype=torch.float32) if main_grad else None
+        x = inputs.detach().requires_grad_()
+        if chunked:
+            loss = head(x, labels=target, chunk_rows=chunk_rows)
+        else:
+            loss = cross_entropy(head(x), target) * (target != IGNORE).sum()
+        (loss * GRAD_OUTPUT).backward()
+        return loss, x.grad, head.main_grad if main_grad else head.weight.grad
+
+    loss, dx, dw = run(True)
+    ref_loss, ref_dx, ref_dw = run(False)
+    torch.testing.assert_close(loss, ref_loss, atol=0, rtol=2e-6)
+    torch.testing.assert_close(dx, ref_dx, atol=2e-4, rtol=8e-3)
+    torch.testing.assert_close(dw, ref_dw, atol=2e-3, rtol=8e-3)
+    assert not torch.count_nonzero(dx[target == IGNORE])
