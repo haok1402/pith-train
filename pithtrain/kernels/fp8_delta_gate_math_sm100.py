@@ -86,6 +86,7 @@ def gate_terms(gate, backward):
 
 GATE_VALUES = 1 << 16
 TABLE_THREADS = 256
+gate_tables: dict[tuple[torch.device, bool], tuple[torch.Tensor, torch.cuda.Event, torch.cuda.Stream]] = {}
 
 
 @functools.cache
@@ -107,10 +108,20 @@ def gate_table_kernel(backward):
 
 def delta_gate_table(device, backward):
     """
-    Precompute the exact FP32 SiLU terms for every possible BF16 gate.
+    Cache the exact FP32 SiLU terms for every BF16 gate on each device. Only a stream other than
+    the one that initialized the table needs to wait for it.
     """
+    key, stream = (device, backward), torch.cuda.current_stream(device)
+    if key in gate_tables:
+        table, ready, owner_stream = gate_tables[key]
+        if stream != owner_stream:
+            stream.wait_event(ready)
+        return table
     table = torch.empty(((2 if backward else 1) * GATE_VALUES,), dtype=torch.float32, device=device)
     gate_table_kernel(backward)[1](table)
+    # A cold lookup inside a graph must be initialized on each replay of that graph.
+    if not torch.cuda.is_current_stream_capturing():
+        gate_tables[key] = table, stream.record_event(), stream
     return table
 
 
