@@ -12,6 +12,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_dense_supported,
     fp8_fused_experts_supported,
+    fp8_wgrad_accumulation_supported,
     stage_compile_options,
 )
 from pithtrain.models.interface import RoutingInfo
@@ -187,6 +188,7 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         mixed_qkv = self.in_proj_qkv(hidden_states, quantized_hidden)
         fuse_gate = (
             isinstance(self.out_proj, FP8Linear)
+            and fp8_dense_supported()
             and torch.is_grad_enabled()
             and self.head_v_dim == 128
             and (B * S) % 128 == 0
@@ -728,7 +730,9 @@ class Qwen35MoeTextStage(nn.Module):
         if stage_index == stage_count - 1:
             self.norm = Qwen35MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             fp8_head = (
-                training.fp8 and config.model_type == "qwen3_5_moe_text" and fp8_dense_supported()
+                training.fp8
+                and config.model_type == "qwen3_5_moe_text"
+                and (fp8_dense_supported() or fp8_wgrad_accumulation_supported())
             )
             head = FP8Linear if fp8_head else BF16Linear
             self.lm_head = head(config.hidden_size, config.vocab_size, bias=False)

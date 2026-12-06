@@ -24,6 +24,7 @@ from pithtrain.kernels import (
     fp8_quant_weight,
     fp8_quant_weight_grouped,
     fp8_wgrad,
+    fp8_wgrad_accumulation_supported,
     k_grouped_fp8_gemm,
     silu_mul_fwd,
 )
@@ -354,6 +355,30 @@ def test_wgrad_bf16_rounding(case: dict) -> None:
     rel = float((main_grad.double() - exact).norm() / exact.norm())
     record(case["id"], "wgrad_accumulated", rel_l2=rel, worst=float((err / (bound + 1e-30)).max()))
     assert bool((err <= bound * 1.0001 + 1e-30).all()), f"accumulated wgrad error {float((err / bound).max()):.3g}x the per-term bf16 bound"  # fmt: skip
+
+
+@pytest.mark.skipif(not fp8_wgrad_accumulation_supported(), reason="requires direct FP8 wgrad")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
+        and "projection" in c["axes"]
+        and c["axes"]["M"] == MIN_LOCAL,
+    ),
+)
+def test_fp8_wgrad_accumulation(case):
+    axes = case["axes"]
+    tokens, rows, cols = axes["M"], axes["N"], axes["K"]
+    dy = fp8_linear_input((tokens, rows), 17)
+    x = fp8_linear_input((tokens, cols), 18)
+    _, _, dy_t, dy_scale = fp8_quant_grad(dy)
+    _, _, x_t, x_scale = fp8_quant_act(x)
+    out = torch.full((rows, cols), torch.nan, dtype=torch.float32, device=DEV)
+    fp8_wgrad(dy_t, dy_scale, x_t, x_scale, out)
+    first = out.clone()
+    fp8_wgrad(dy_t, dy_scale, x_t, x_scale, out, accumulate=True)
+    torch.testing.assert_close(out, 2 * first, rtol=2e-6, atol=0.0)
 
 
 def quant_weight_pair(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

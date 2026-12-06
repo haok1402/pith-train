@@ -41,6 +41,7 @@ from pithtrain.kernels import (
     fp8_dense_supported,
     fp8_fused_experts_supported,
     fp8_grouped_wgrad_empty,
+    fp8_wgrad_accumulation_supported,
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
@@ -55,7 +56,7 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     Give FSDP-managed linear weights and tied embeddings a main_grad.
     """
     linear_types = BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad
-    if fp8_dense_supported():
+    if fp8_dense_supported() or fp8_wgrad_accumulation_supported():
         linear_types += (FP8Linear,)
     seen_groups = set()
     for module in model.modules():

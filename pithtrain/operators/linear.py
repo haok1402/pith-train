@@ -13,6 +13,7 @@ from pithtrain.contexts.fp8_weight_cache import FP8WeightCacheControl
 from pithtrain.kernels import (
     act_scale_like,
     fp8_channels_as_rows,
+    fp8_dense_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
     fp8_gemm_nt,
@@ -22,6 +23,7 @@ from pithtrain.kernels import (
     fp8_quant_swiglu,
     fp8_quant_weight,
     fp8_silu_mul_bwd,
+    fp8_wgrad_accumulation_supported,
 )
 from pithtrain.operators.silu_mul import silu_mul
 
@@ -94,7 +96,8 @@ def _fp8_backward_into_main_grad(
     fresh = storage.nbytes() == 0
     if fresh:
         storage.resize_(main_grad.numel() * main_grad.element_size())
-    dest = main_grad if fresh else torch.empty_like(main_grad)
+    direct = fp8_wgrad_accumulation_supported()
+    dest = main_grad if fresh or direct else torch.empty_like(main_grad)
     grad_input, _ = fp8_gemm_bwd(
         grad_output,
         weight_t_fp8,
@@ -104,8 +107,9 @@ def _fp8_backward_into_main_grad(
         K,
         dest,
         quantized_grad,
+        accumulate=direct and not fresh,
     )
-    if not fresh:
+    if not fresh and not direct:
         main_grad.add_(dest)
     return grad_input
 
@@ -648,7 +652,8 @@ class FP8SwiGLUGateUp(nn.Module):
         projections = gate_proj, up_proj, down_proj
         rows = x.shape[:-1].numel()
         if (
-            not torch.is_grad_enabled()
+            not fp8_dense_supported()
+            or not torch.is_grad_enabled()
             or x.numel() == 0
             or rows % 128
             or any(layer.main_grad is None for layer in projections)

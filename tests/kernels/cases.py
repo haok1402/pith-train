@@ -389,6 +389,7 @@ FAMILIES = {
             'fp8_gemm_fwd',
             'fp8_gemm_bwd',
             'fp8_wgrad',
+            'fp8_wgrad_accumulation_supported',
             'fp8_quant_swiglu',
             'fp8_quant_delta_gate',
             'fp8_quant_delta_grad',
