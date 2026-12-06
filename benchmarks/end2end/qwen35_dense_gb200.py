@@ -103,6 +103,8 @@ def prepare(model, group_size, reshard, replay, profile, cuda_graphs=False):
     )
     for layers in batched(model.layers, group_size):
         fully_shard(list(layers), mp_policy=mp, reshard_after_forward=reshard)
+        if cuda_graphs and any(layer.is_linear for layer in layers):
+            layers[0].set_keep_unsharded_storage(True, recurse=False)
     # Put tied parameters in the same FSDP group.
     if model.embed_tokens.weight is model.lm_head.weight:
         fully_shard([model.embed_tokens, model.lm_head], mp_policy=mp, reshard_after_forward=False)
