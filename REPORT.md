@@ -241,4 +241,50 @@ Slurm job `1689837` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 ## Fusion and quantization findings
 
-Pending.
+At 4K, direct SM90 Delta-Matching cut the 4B attention operator forward and
+backward from 8.44 to 4.22 ms in a same-H200 comparison against the distributed
+API at CP1. The 4B training step spent 27 ms per rank in fused SwiGLU quantization,
+5 ms in FP8 weight packing and scales, and 5 ms in Delta-Matching producers.
+At 27B those costs were 80, 167 and 10 ms. Linear GEMMs delivered the largest
+end-to-end savings. GDN and the BF16 vocabulary head/CE remained substantial,
+especially at 4B and 9B.
+
+At 64K, attention was about 40% of the 4B FP8 step with either exchange. The 4B
+head-exchange profile spent 53 ms in fused SwiGLU quantization, 5 ms in weight
+packing and scales, and 12 ms in Delta-Matching producers. At 9B the largest
+quantization categories were rowwise/transpose (130 ms), fused SwiGLU (85 ms),
+and weight scales and packing (65 ms). The 9B FP8 ring profile spent 230 ms more
+in attention and about 330 ms more in active CP NCCL than head exchange. GPU
+idle differed by 32 ms per rank. These are kernel times in the full recipes.
+
+### Missing SM90 fusions
+
+- **GQA dK/dV backward epilogue.** Fold D256 4:1 and 6:1 head groups before
+  writing out BF16 `[B, Sk, Hkv, 256]`. Cover 4K batches, full 64K head exchange,
+  and full and half causal or rectangular ring hops on 8K–32K token shards.
+  Keep E4M3 Q/K/V/dO and their twins, FP32 scales, LSE and matched delta, and the
+  existing dQ. Round each query-head contribution to BF16, perform the same
+  ordered FP32 group reduction, then round to BF16 before the FP32 CP ring.
+  Require bitwise equality to the pinned direct and ring reductions. Main's
+  standalone 4:1 fold materializes the per-query-head gradients, and the fork's
+  `2702edd` covers 8:1 and 16:1.
+  [Direct backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/attn.py#L110),
+  [SM90 ring backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L308),
+  [standalone fold](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/cute_prod.py#L155)
+- **Q/K norm and partial RoPE into Q/K/V quantization.** Take BF16 BSHD D256
+  projections. Preserve FP32 Q/K RMSNorm, its BF16 cast, and RoPE on the first
+  64 channels with the existing rounding. Pass V directly to quantization.
+  Emit matching E4M3FN codes, FP32 scales over 64 Q or 32 K/V token rows, and
+  optional twins. Preserve K centering after the CP mean reduction for ring or
+  the full-sequence local mean for head exchange. Require bitwise matching
+  codes, scales, and twins. The existing fused RoPE producer takes prenormalized Q.
+  [Qwen attention](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L288),
+  [SM90 CP preparation](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L51),
+  [Q/K/V producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L358)
+- **Attention gate gradient into dO quantization.** Take BF16 gated-output
+  gradient, attention output, and gate in `[B, S, Hq, 256]`. Preserve the BF16
+  rounding of `dO = dGated * sigmoid(gate)` before producing bitwise-matching
+  E4M3FN dO, FP32 scales over 64 rows, and the optional pi-order twin. Keep the
+  gate gradient and matched delta identical to the separate production stages.
+  [Qwen attention gate](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L300),
+  [dO producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L432)
