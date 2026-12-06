@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MethodType
 
 import torch
+from torch.autograd.graph import saved_tensors_hooks
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint, create_selective_checkpoint_contexts
@@ -92,6 +93,57 @@ def profiled_optimizer(cfg, optimizer_factory):
         optimizer.register_step_pre_hook(partial(push_range, "optimizer"))
         optimizer.register_step_post_hook(pop_range)
     return optimizers
+
+
+def prepare_with_cpu_swiglu(prepare_model, tokens, model):
+    """
+    Keep saved BF16 SwiGLU activations from the first six decoder layers in pinned host memory.
+    """
+    prepare_model(model)
+    layers = model.layers[:6]
+    width = layers[0].mlp.gate_proj.out_features
+    elements = tokens * width
+    tensors_per_layer = 3
+    slots_per_slab = 15
+    slot_count = len(layers) * tensors_per_layer
+    slabs = {}
+
+    def restore(saved):
+        if isinstance(saved, torch.Tensor):
+            return saved
+        host, device = saved
+        tensor = torch.empty_strided(host.shape, host.stride(), dtype=host.dtype, device=device)
+        return tensor.copy_(host, non_blocking=True)
+
+    def forward(mlp_forward, first_slot, hidden):
+        slot = first_slot
+
+        def save(tensor):
+            nonlocal slot
+            activation = tensor.shape in ((tokens, width), (1, tokens, width))
+            if not (activation and tensor.is_cuda and tensor.dtype == torch.bfloat16):
+                return tensor.detach()
+            if not tensor.is_contiguous() or slot >= first_slot + tensors_per_layer:
+                raise RuntimeError("Unexpected saved SwiGLU activation layout or count")
+            slab_index, offset = divmod(slot, slots_per_slab)
+            if slab_index not in slabs:
+                size = min(slots_per_slab, slot_count - slab_index * slots_per_slab)
+                slabs[slab_index] = torch.empty(
+                    size * elements, dtype=torch.bfloat16, device="cpu", pin_memory=True
+                )
+            host = slabs[slab_index].as_strided(tensor.shape, tensor.stride(), offset * elements)
+            host.copy_(tensor, non_blocking=True)
+            slot += 1
+            return host, tensor.device
+
+        with saved_tensors_hooks(save, restore):
+            output = mlp_forward(hidden)
+        if slot != first_slot + tensors_per_layer:
+            raise RuntimeError("The BF16 SwiGLU saved tensor count changed")
+        return output
+
+    for index, layer in enumerate(layers):
+        layer.mlp.forward = partial(forward, layer.mlp.forward, index * tensors_per_layer)
 
 
 def mark_graph_step(_module, _inputs):
@@ -248,6 +300,8 @@ def main():
     t.global_batch_size = 64 if args.cp == 1 else 8
     t.head_chunk_size = args.head_chunk_size
     t.sequence_length = 4096 if args.cp == 1 else 65536
+    if args.model == "27b" and args.cp == 8 and t.cp_mode == "head" and not t.fp8:
+        t.prepare = partial(prepare_with_cpu_swiglu, t.prepare, t.sequence_length // args.cp)
     t.benchmark = True
     if args.profile_step is not None:
         t.optimizer = partial(profiled_optimizer, optimizer_factory=t.optimizer)
