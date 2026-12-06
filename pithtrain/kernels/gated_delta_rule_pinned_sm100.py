@@ -12562,16 +12562,14 @@ def compile_kernel(kernel):
 FWD_SPLIT_MIN_CHUNKS = 48
 
 
-def span_path(n_ckpt, H, HV):
+def span_path(n_ckpt, H, HV, num_sms):
     """
     Whether a sequence of n_ckpt chunks takes the FlashInfer CP chain over head-spanning segments
     (fwd_span, then bwd_span): from FWD_SPLIT_MIN_CHUNKS chunks at two value heads per key head
-    (Qwen3.5-35B-A3B's 16 / 32, or a fold of it), the grouping its T precompute (make_tpre3) is
-    built for. Every other grouping takes the N / M recurrence split there, whose kernels read key
-    head j // (HV / H) at any ratio; the chain's generic T precompute gives wrong or non-finite
-    outputs at three to five value heads per key head.
+    (Qwen3.5-35B-A3B's 16 / 32, or a fold of it) with at least one SM per folded value
+    head. The N / M recurrence split supports additional heads and key/value groupings.
     """
-    return n_ckpt >= FWD_SPLIT_MIN_CHUNKS and HV == 2 * H
+    return n_ckpt >= FWD_SPLIT_MIN_CHUNKS and HV == 2 * H and HV <= num_sms
 
 
 @functools.cache
@@ -12680,7 +12678,7 @@ def chunk_gdr_fwd_pinned_sm100(q, k, v, g, beta):
     B, T, H, K = q.shape
     HV, V = v.shape[2], v.shape[3]
     assert B == 1
-    if span_path((T + BT - 1) // BT, H, HV):
+    if span_path((T + BT - 1) // BT, H, HV, sm_count(q.device.index)):
         return fwd_span(q, k, v, g, beta, B, T, H, K, HV, V)
     o = torch.empty((B, T, HV, V), dtype=q.dtype, device=q.device)
     g_cum = torch.empty((B, T, HV), dtype=torch.float32, device=q.device)
@@ -12748,11 +12746,11 @@ def chunk_gdr_bwd_pinned_sm100(q, k, v, g_cum, beta, A, do):
     HV, V = v.shape[2], v.shape[3]
     assert B == 1
     n_ckpt = (T + BT - 1) // BT
-    if span_path(n_ckpt, H, HV):
+    num_sms = sm_count(q.device.index)
+    if span_path(n_ckpt, H, HV, num_sms):
         return bwd_span(q, k, v, g_cum, beta, A, do)
     rec, mrec, rpass, scan, fpass, xrec, dsr = bwd_executables(H, HV, K, V)
     # super-segments for the bprop: one wave of (segment, head) items, each a long sequential run
-    num_sms = sm_count(q.device.index)
     # short sequences: one sequential segment per head (fewer launches beats the split)
     n_super = max(1, num_sms // HV) if n_ckpt >= SPLIT_MIN_CHUNKS else 1
     seg_len = (n_ckpt + n_super - 1) // n_super * BT
