@@ -16,6 +16,8 @@ import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
+from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_bytes, store_packed_scale_byte
+
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
 __all__ = ["fp8_quant_weight_sm100", "fp8_quant_weight_grouped_sm100", "fp8_shard_amax_sm100", "fp8_shard_cast_sm100", "fp8_scales_sm100", "fp8_pack_transpose_sm100", "fp8_pack_gathered_transpose_sm100", "fp8_shard_amax_multi_sm100", "fp8_scales_multi_sm100"]
@@ -761,7 +763,7 @@ def fp8_pack_transpose_sm100(x, out):
 
 
 @functools.cache
-def compile_pack_gathered(load_bytes, full_tiles, copy_scales):
+def compile_pack_gathered(load_bytes, full_tiles, copy_scales, packed_scales):
     vector_bytes = 16 if load_bytes == 16 else 8
     vectors_per_row = BLOCK // vector_bytes
     threads = vectors_per_row * (BLOCK // 8)
@@ -784,12 +786,21 @@ def compile_pack_gathered(load_bytes, full_tiles, copy_scales):
 
         if scales is not None:
             scale, scale_out, scale_t = scales
-            with txl.if_(tid == 0), txl.then_():
-                word = txl.local_scalar("uint32")
-                offset = 4 * (row_tile * col_tiles + col_tile)
-                txl.ptx.ld.global_.b32(word, scale.ptr_to([offset]))
-                txl.ptx.st.global_.b32(scale_out.ptr_to([offset]), word)
-                txl.ptx.st.global_.b32(scale_t.ptr_to([4 * (col_tile * row_tiles + row_tile)]), word)
+            if packed_scales:
+                with txl.if_(tid < BLOCK), txl.then_():
+                    word = txl.local_scalar("uint32")
+                    txl.ptx.ld.global_.b32(word, scale.ptr_to([4 * (row_tile * col_tiles + col_tile)]))
+                    with txl.if_(tile_row + tid < N), txl.then_():
+                        store_packed_scale_byte(scale_out, tile_row + tid, col_tile, N, col_tiles, word)
+                    with txl.if_(tile_col + tid < K), txl.then_():
+                        store_packed_scale_byte(scale_t, tile_col + tid, row_tile, K, row_tiles, word)
+            else:
+                with txl.if_(tid == 0), txl.then_():
+                    word = txl.local_scalar("uint32")
+                    offset = 4 * (row_tile * col_tiles + col_tile)
+                    txl.ptx.ld.global_.b32(word, scale.ptr_to([offset]))
+                    txl.ptx.st.global_.b32(scale_out.ptr_to([offset]), word)
+                    txl.ptx.st.global_.b32(scale_t.ptr_to([4 * (col_tile * row_tiles + row_tile)]), word)
 
         def copy_rows():
             for row in range(8):
@@ -838,7 +849,7 @@ def compile_pack_gathered(load_bytes, full_tiles, copy_scales):
     return compile_kernel(pack_gathered)
 
 
-def fp8_pack_gathered_transpose_sm100(shards, out, N, scales):
+def fp8_pack_gathered_transpose_sm100(shards, out, N, scales, packed_scales):
     """
     Pack the first N rows from rank-major uint8 shards and their transpose into out.
     Return whether the kernel also copied both scale layouts.
@@ -858,9 +869,13 @@ def fp8_pack_gathered_transpose_sm100(shards, out, N, scales):
     else:
         load_bytes = 8 if alignment % 8 == 0 else 4
     copy_scales = scales is not None and scales[0].is_contiguous()
-    scale_buffers = tuple(t.view(torch.uint8).view(-1) for t in scales) if copy_scales else ()
+    scale_buffers = ()
+    if copy_scales:
+        scale, scale_out, scale_t = scales
+        source = scale.view(torch.uint8).flatten()
+        scale_buffers = (source, packed_scale_bytes(scale_out), packed_scale_bytes(scale_t)) if packed_scales else (source, scale_out.view(torch.uint8).flatten(), scale_t.view(torch.uint8).flatten())
     full_tiles = N % BLOCK == K % BLOCK == 0
-    compile_pack_gathered(load_bytes, full_tiles, copy_scales)(data, out, N, K, cdiv(N, BLOCK), cdiv(K, BLOCK), shard_rows, rank_stride, row_stride, *scale_buffers)
+    compile_pack_gathered(load_bytes, full_tiles, copy_scales, packed_scales)(data, out, N, K, cdiv(N, BLOCK), cdiv(K, BLOCK), shard_rows, rank_stride, row_stride, *scale_buffers)
     return copy_scales
 
 

@@ -31,10 +31,10 @@ from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam, free_stor
 from pithtrain.kernels import (
     fp8_dense_scale_packing_supported,
     fp8_dense_supported,
-    fp8_pack_dense_weight_scale,
     fp8_pack_gathered_padded_supported,
     fp8_pack_gathered_transpose,
     fp8_pack_transpose,
+    fp8_packed_scale_like,
     fp8_scales,
     fp8_scales_multi,
     fp8_shard_amax,
@@ -86,6 +86,7 @@ class FP8ParamState:
     """
 
     gathered_shards: Optional[torch.Tensor] = None
+    packed_scale_version: int = -1
 
     def local_shard(self) -> torch.Tensor:
         """
@@ -111,22 +112,6 @@ class FP8ParamState:
 
     def shard_freed(self) -> bool:
         return self.fp8_shard is not None and self.fp8_shard.untyped_storage().size() == 0
-
-    def pack_dense_scales(self) -> None:
-        """
-        Refresh both packed DeepGEMM scales once for the new weight version.
-        """
-        rows, cols = self.shape
-        for name, scale, n, k in (
-            ("weight_packed_scale", self.module.weight_scale, rows, cols),
-            ("weight_t_packed_scale", self.module.weight_scale_t, cols, rows),
-        ):
-            packed = fp8_pack_dense_weight_scale(scale, n, k)
-            current = getattr(self.module, name, None)
-            if current is None:
-                self.module.register_buffer(name, packed, persistent=False)
-            else:
-                current.copy_(packed)
 
     def cast_shard(self) -> None:
         padded = self.fsdp_param.padded_sharded_param_size
@@ -169,8 +154,21 @@ class FP8ParamState:
             self.module.register_buffer("weight_fp8", fp8, persistent=False)
             self.module.register_buffer("weight_t_fp8", fp8_t, persistent=False)
         shards, self.gathered_shards = self.gathered_shards, None
+        scales = None
+        if len(self.shape) == 2 and fp8_dense_scale_packing_supported():
+            if self.packed_scale_version != self.version:
+                scales = (
+                    self.module.weight_scale,
+                    self.module.weight_packed_scale,
+                    self.module.weight_t_packed_scale,
+                )
+            if shards is None:
+                (gathered,) = all_gather_outputs
+                shards = gathered.reshape(1, -1, self.shape[-1])
         if shards is not None:
-            fp8_pack_gathered_transpose(shards, self.packed, rows=self.shape[0])
+            fp8_pack_gathered_transpose(shards, self.packed, rows=self.shape[0], scales=scales)
+            if scales is not None:
+                self.packed_scale_version = self.version
         else:
             (gathered,) = all_gather_outputs
             gathered = gathered[: self.shape[0]].view(torch.float8_e4m3fn)
@@ -261,6 +259,17 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
                 scale, scale_t = scale[0], scale_t[0]
             module.register_buffer("weight_scale", scale, persistent=False)
             module.register_buffer("weight_scale_t", scale_t, persistent=False)
+            if len(shape) == 2 and fp8_dense_scale_packing_supported():
+                module.register_buffer(
+                    "weight_packed_scale",
+                    fp8_packed_scale_like(N, grid[2], device),
+                    persistent=False,
+                )
+                module.register_buffer(
+                    "weight_t_packed_scale",
+                    fp8_packed_scale_like(K, grid[1], device),
+                    persistent=False,
+                )
             module.fp8_param_gather = True
             row_offset, group_offset = (offset, 0) if len(shape) == 2 else (0, offset)
             state = FP8ParamState(module, fsdp_param, shape, row_offset, group_offset, torch.empty(0))  # fmt: skip
@@ -298,7 +307,6 @@ def precompute_fp8_param_scales() -> None:
     Recompute the FP8 scales and the FP8 shard of every installed weight from its fp32 shard.
     Collective over each FSDP shard group, so every rank must call it at the same point.
     """
-    pack_dense = fp8_dense_scale_packing_supported()
     for group, buffer, states in fp8_groups:
         buffer.zero_()
         launches = multi_launches(states)
@@ -315,8 +323,6 @@ def precompute_fp8_param_scales() -> None:
         for state in states:
             if launches is None:
                 fp8_scales(state.amax, *scale_grids(state.module))
-            if pack_dense and len(state.shape) == 2:
-                state.pack_dense_scales()
             state.cast_shard()
             state.version = state.fsdp_param._sharded_local_tensor._version
 

@@ -19,6 +19,8 @@ import tirx_kernels.tirx_lite as txl
 
 from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight, delta_gate_table
 
+from pithtrain.kernels.fp8_scale_layout_sm100 import packed_scale_buffer, store_packed_scale_byte
+
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
 __all__ = ["fp8_quant_act_sm100", "fp8_quant_delta_gate_sm100"]
@@ -94,9 +96,10 @@ def high_half_f32(word, dtype):
 
 
 @functools.cache
-def generic_kernel(dtype: str):
+def generic_kernel(dtype: str, packed):
+    scale_dtype = txl.u8 if packed else txl.f32
     @txl.kernel()
-    def fp8_quant_act_generic(x: txl.Tensor((txl.int64(),), dtype, data_alignment=1), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), M: txl.int32, K: txl.int32, num_row_blocks: txl.int32, num_col_blocks: txl.int32, row_stride: txl.int64, col_stride: txl.int64):
+    def fp8_quant_act_generic(x: txl.Tensor((txl.int64(),), dtype, data_alignment=1), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), M: txl.int32, K: txl.int32, num_row_blocks: txl.int32, num_col_blocks: txl.int32, row_stride: txl.int64, col_stride: txl.int64):
         txl.device_entry(launch=txl.cuda.LaunchConfig(grid=num_row_blocks * num_col_blocks, block=128))
         bx = txl.cta_id()
         tidx = txl.thread_id()
@@ -132,7 +135,10 @@ def generic_kernel(dtype: str):
         row_scale = txl.local_scalar("float32", init=row_scale_expr)
         row_rcp = txl.local_scalar("float32", init=row_rcp_expr)
         with txl.if_(row_ok), txl.then_():
-            txl.ptx.st.global_.f32(out_scale.ptr_to([txl.cast(row, "int64") * num_col_blocks + col_block_idx]), row_scale)
+            if packed:
+                store_packed_scale_byte(out_scale, row, col_block_idx, M, num_col_blocks, txl.reinterpret(row_scale, ty="uint32"))
+            else:
+                txl.ptx.st.global_.f32(out_scale.ptr_to([txl.cast(row, "int64") * num_col_blocks + col_block_idx]), row_scale)
         with txl.serial(BLOCK) as col_offset:
             col = load_element(col_offset)
             with txl.if_(row_ok & (col < K)), txl.then_():
@@ -153,8 +159,13 @@ def generic_kernel(dtype: str):
             txl.ptx.max.f32(block_amax, block_amax, warp_amax)
         block_scale, block_rcp_expr = e8m0_scale(block_amax)
         block_rcp = txl.local_scalar("float32", init=block_rcp_expr)
-        with txl.if_(tidx == 0), txl.then_():
-            txl.ptx.st.global_.f32(out_t_scale.ptr_to([col_block_idx * num_row_blocks + row_block_idx]), block_scale)
+        if packed:
+            channel = col_block_idx * BLOCK + tidx
+            with txl.if_(channel < K), txl.then_():
+                store_packed_scale_byte(out_t_scale, channel, row_block_idx, K, num_row_blocks, txl.reinterpret(block_scale, ty="uint32"))
+        else:
+            with txl.if_(tidx == 0), txl.then_():
+                txl.ptx.st.global_.f32(out_t_scale.ptr_to([col_block_idx * num_row_blocks + row_block_idx]), block_scale)
         with txl.serial(BLOCK) as col_offset:
             col = load_element(col_offset)
             with txl.if_(row_ok & (col < K)), txl.then_():
@@ -210,11 +221,11 @@ def broadcast_bf16x2(value):
 
 
 @functools.cache
-def fast_kernel(ctas_per_sm: int, is_persistent: bool, use_direct_load: bool = False):
-    return entry_function(trace_fast_kernel(ctas_per_sm, is_persistent, use_direct_load).compile(TARGET))
+def fast_kernel(ctas_per_sm: int, is_persistent: bool, use_direct_load: bool, packed):
+    return entry_function(trace_fast_kernel(ctas_per_sm, is_persistent, use_direct_load, packed).compile(TARGET))
 
 
-def trace_fast_kernel(ctas_per_sm: int, is_persistent: bool = True, use_direct_load: bool = False):
+def trace_fast_kernel(ctas_per_sm: int, is_persistent: bool, use_direct_load: bool, packed):
     def encode_tensor_maps(x, out, out_t, M, K, row_stride):
         """
         TMA descriptors of x (unless loaded directly), out and out_t (128B swizzle).
@@ -228,8 +239,10 @@ def trace_fast_kernel(ctas_per_sm: int, is_persistent: bool = True, use_direct_l
         txl.cu_tensor_map_encode_tiled(out_t_map, "uint8", 2, out_t.data, M, K, M, BLOCK, BLOCK, 1, 1, 0, 3, 2, 0)
         return (out_map, out_t_map) if use_direct_load else (x_map, out_map, out_t_map)
 
+    scale_dtype = txl.u8 if packed else txl.f32
+
     @txl.kernel()
-    def fp8_quant_act_tiled(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), M: txl.int32, K: txl.int32, num_row_blocks: txl.int32, num_col_blocks: txl.int32, row_stride: txl.int64, num_ctas: txl.int32):
+    def fp8_quant_act_tiled(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), M: txl.int32, K: txl.int32, num_row_blocks: txl.int32, num_col_blocks: txl.int32, row_stride: txl.int64, num_ctas: txl.int32):
         tensor_maps = encode_tensor_maps(x, out, out_t, M, K, row_stride)
         launch = txl.cuda.LaunchConfig(grid=num_ctas, block=8 * 32)
         txl.device_entry(launch=launch, kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=ctas_per_sm))
@@ -268,9 +281,9 @@ def trace_fast_kernel(ctas_per_sm: int, is_persistent: bool = True, use_direct_l
                 txl.ptx[TMA_LOAD_2D](s_x.ptr_to([warp * 16 * 64]), txl.address_of(x_map), txl.cast(txl.truncmod(next_tile_idx, num_col_blocks) * BLOCK, "int32"), txl.cast(txl.truncdiv(next_tile_idx, num_col_blocks) * BLOCK + warp * 16, "int32"), txl.cuda.cvta_generic_to_shared(full_barriers.ptr_to([warp])))
 
         if is_persistent:
-            quantize_tiles(x, row_stride, s_x if not use_direct_load else None, s_rows, s_tile_t, s_amax, full_barriers if not use_direct_load else None, txl.int32(0), phase, tile_idx, advance_tile, out_map, out_t_map, out_scale, out_t_scale, M, K, num_row_blocks, num_col_blocks, num_row_blocks * num_col_blocks, tidx, lane, warp, use_direct_load=use_direct_load, reload_next=None if use_direct_load else reload_row_part, has_next=lambda: tile_idx + num_ctas < num_row_blocks * num_col_blocks)
+            quantize_tiles(x, row_stride, s_x if not use_direct_load else None, s_rows, s_tile_t, s_amax, full_barriers if not use_direct_load else None, txl.int32(0), phase, tile_idx, advance_tile, out_map, out_t_map, out_scale, out_t_scale, M, K, num_row_blocks, num_col_blocks, num_row_blocks * num_col_blocks, tidx, lane, warp, packed, use_direct_load=use_direct_load, reload_next=None if use_direct_load else reload_row_part, has_next=lambda: tile_idx + num_ctas < num_row_blocks * num_col_blocks)
         else:  # num_ctas == number of tiles: one tile per CTA
-            quantize_tiles(x, row_stride, s_x if not use_direct_load else None, s_rows, s_tile_t, s_amax, full_barriers if not use_direct_load else None, txl.int32(0), txl.int32(0), tile_idx, None, out_map, out_t_map, out_scale, out_t_scale, M, K, num_row_blocks, num_col_blocks, bx + 1, tidx, lane, warp, is_oneshot=True, use_direct_load=use_direct_load)
+            quantize_tiles(x, row_stride, s_x if not use_direct_load else None, s_rows, s_tile_t, s_amax, full_barriers if not use_direct_load else None, txl.int32(0), txl.int32(0), tile_idx, None, out_map, out_t_map, out_scale, out_t_scale, M, K, num_row_blocks, num_col_blocks, bx + 1, tidx, lane, warp, packed, is_oneshot=True, use_direct_load=use_direct_load)
 
     return fp8_quant_act_tiled
 
@@ -329,7 +342,7 @@ class TileRegisters:
         self.warp_amax = txl.local_scalar("float32")
 
 
-def quantize_tiles(x, row_stride, s_x, s_rows, s_tile_t, s_amax, full_barriers, stage, phase, tile_idx, advance, out_map, out_t_map, out_scale, out_t_scale, M, K, num_row_blocks, num_col_blocks, tile_end, tidx, lane, warp, is_oneshot=False, use_direct_load=False, reload_next=None, has_next=None, load_gated_tile=None):
+def quantize_tiles(x, row_stride, s_x, s_rows, s_tile_t, s_amax, full_barriers, stage, phase, tile_idx, advance, out_map, out_t_map, out_scale, out_t_scale, M, K, num_row_blocks, num_col_blocks, tile_end, tidx, lane, warp, packed, is_oneshot=False, use_direct_load=False, reload_next=None, has_next=None, load_gated_tile=None):
     """
     Quantize the CTA's tiles [tile_idx, tile_end), stepping with advance (one tile when is_oneshot).
     """
@@ -355,13 +368,13 @@ def quantize_tiles(x, row_stride, s_x, s_rows, s_tile_t, s_amax, full_barriers, 
         else:
             load_tile_smem(regs, thread, s_x, full_barriers, stage, phase, reload_next)
         reduce_row_amax(regs)
-        quantize_rows(regs, thread, s_rows, out_scale, M)
+        quantize_rows(regs, thread, s_rows, out_scale, M, num_col_blocks, packed)
         end_range(range_rowwise)
 
         range_block_amax = begin_range("blk-amax")
         reduce_warp_amax(regs, thread, s_amax)
         store_rows(regs, thread, s_rows, out_map, is_oneshot)
-        store_block_scale(regs, thread, s_amax, out_t_scale, num_row_blocks)
+        store_block_scale(regs, thread, s_amax, out_t_scale, num_row_blocks, K, packed)
         end_range(range_block_amax)
 
         range_transpose = begin_range("t-smem")
@@ -445,7 +458,7 @@ def reduce_row_amax(regs):
         txl.assign(row_amax[quad_row], low_half_f32(row_amax_pairs[quad_row // 2], "bfloat16") if quad_row % 2 == 0 else high_half_f32(row_amax_pairs[quad_row // 2], "bfloat16"))
 
 
-def quantize_rows(regs, thread, s_rows, out_scale, M):
+def quantize_rows(regs, thread, s_rows, out_scale, M, num_col_blocks, packed):
     """
     Store each row's scale and write the rowwise FP8 of the thread's words into s_rows.
     """
@@ -458,7 +471,10 @@ def quantize_rows(regs, thread, s_rows, out_scale, M):
         scale, rcp = e8m0_scale(row_amax[quad_row])
         txl.assign(rcp_bf16x2, broadcast_bf16x2(rcp))
         with txl.if_((col_chunk == 0) & (row_start + tile_row < M)), txl.then_():
-            txl.ptx.st.global_.f32(out_scale.ptr_to([scale_base + txl.cast(tile_row, "int64")]), scale)
+            if packed:
+                store_packed_scale_byte(out_scale, row_start + tile_row, regs.col_block_idx, M, num_col_blocks, txl.reinterpret(scale, ty="uint32"))
+            else:
+                txl.ptx.st.global_.f32(out_scale.ptr_to([scale_base + txl.cast(tile_row, "int64")]), scale)
         for half in range(2):
             base = half * 16 + quad_row * 4
             for word in range(4):
@@ -500,7 +516,7 @@ def store_rows(regs, thread, s_rows, out_map, is_oneshot):
         txl.ptx.cp.async_.bulk.commit_group()
 
 
-def store_block_scale(regs, thread, s_amax, out_t_scale, num_row_blocks):
+def store_block_scale(regs, thread, s_amax, out_t_scale, num_row_blocks, K, packed):
     """
     Reduce the 8 warp amaxes to the tile's scale, store it, and put its reciprocal in rcp_bf16x2.
     """
@@ -511,8 +527,13 @@ def store_block_scale(regs, thread, s_amax, out_t_scale, num_row_blocks):
         txl.ptx.max.f32(block_amax, block_amax, warp_amax)
     block_scale, block_rcp = e8m0_scale(block_amax)
     txl.assign(regs.rcp_bf16x2, broadcast_bf16x2(block_rcp))
-    with txl.if_(thread.tidx == 0), txl.then_():
-        txl.ptx.st.global_.f32(out_t_scale.ptr_to([regs.col_block_idx * num_row_blocks + regs.row_block_idx]), block_scale)
+    if packed:
+        channel = regs.col_block_idx * BLOCK + thread.tidx
+        with txl.if_((thread.tidx < BLOCK) & (channel < K)), txl.then_():
+            store_packed_scale_byte(out_t_scale, channel, regs.row_block_idx, K, num_row_blocks, txl.reinterpret(block_scale, ty="uint32"))
+    else:
+        with txl.if_(thread.tidx == 0), txl.then_():
+            txl.ptx.st.global_.f32(out_t_scale.ptr_to([regs.col_block_idx * num_row_blocks + regs.row_block_idx]), block_scale)
 
 
 def transpose_to_smem(regs, thread, s_tile_t):
@@ -583,7 +604,7 @@ def is_fast_path(x):
     return x.dtype == torch.bfloat16 and x.stride(1) == 1 and x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0 and K % 16 == 0 and M % 16 == 0
 
 
-def fp8_quant_act_sm100(x: torch.Tensor):
+def fp8_quant_act_sm100(x: torch.Tensor, packed=False):
     """
     fp8_quant_act on SM100; x_scale is column-major.
     """
@@ -593,18 +614,20 @@ def fp8_quant_act_sm100(x: torch.Tensor):
     device = x.device
     use_fast = M > 0 and K > 0 and is_fast_path(x)
     out = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device)
-    # x_scale is returned column-major (act_scale_like's SM100 layout): the fast path stores it so,
-    # each tile's 128 row scales one contiguous run; the generic kernel's row-major store is copied.
-    scale_store = torch.empty((num_col_blocks, M) if use_fast else (M, num_col_blocks), dtype=torch.float32, device=device)
-    out_scale = scale_store.T if use_fast else torch.empty((num_col_blocks, M), dtype=torch.float32, device=device).T
     out_t = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
-    out_t_scale = torch.empty((num_col_blocks, num_row_blocks), dtype=torch.float32, device=device)
+    if packed:
+        scale_store, out_scale = packed_scale_buffer(M, num_col_blocks, device)
+        scale_t_store, out_t_scale = packed_scale_buffer(K, num_row_blocks, device)
+    else:
+        scale_store = torch.empty((num_col_blocks, M) if use_fast else (M, num_col_blocks), dtype=torch.float32, device=device)
+        out_scale = scale_store.T if use_fast else torch.empty((num_col_blocks, M), dtype=torch.float32, device=device).T
+        scale_t_store = out_t_scale = torch.empty((num_col_blocks, num_row_blocks), dtype=torch.float32, device=device)
     if M == 0 or K == 0:
         return out, out_scale, out_t, out_t_scale
     row_stride, col_stride = x.stride()
     span = (M - 1) * row_stride + (K - 1) * col_stride + 1
     x_flat = x.as_strided((span,), (1,))
-    outputs = (out.view(torch.uint8).view(-1), scale_store.view(-1), out_t.view(torch.uint8).view(-1), out_t_scale.view(-1))
+    outputs = (out.view(torch.uint8).view(-1), scale_store.view(-1), out_t.view(torch.uint8).view(-1), scale_t_store.view(-1))
     if use_fast:
         num_tiles = num_row_blocks * num_col_blocks
         # one CTA per tile when the grid fits one resident wave, else persistent CTAs
@@ -612,22 +635,24 @@ def fp8_quant_act_sm100(x: torch.Tensor):
         is_persistent = num_ctas < num_tiles
         # Direct register loads win consistently when every tile fits in one resident wave;
         # the self-producing TMA path remains faster once CTAs iterate persistently.
-        fast_kernel(FAST_CTAS_PER_SM, is_persistent, not is_persistent)(x_flat, *outputs, M, K, num_row_blocks, num_col_blocks, row_stride, num_ctas)
+        fast_kernel(FAST_CTAS_PER_SM, is_persistent, not is_persistent, packed)(x_flat, *outputs, M, K, num_row_blocks, num_col_blocks, row_stride, num_ctas)
     else:
-        generic_kernel(TIRX_DTYPE[x.dtype])(x_flat, *outputs, M, K, num_row_blocks, num_col_blocks, row_stride, col_stride)
-    if not use_fast:
+        generic_kernel(TIRX_DTYPE[x.dtype], packed)(x_flat, *outputs, M, K, num_row_blocks, num_col_blocks, row_stride, col_stride)
+    if not use_fast and not packed:
         out_scale.copy_(scale_store)
     return out, out_scale, out_t, out_t_scale
 
 
 @functools.cache
-def delta_gate_kernel(weight_dtype, compute_inverse_rms):
+def delta_gate_kernel(weight_dtype, compute_inverse_rms, packed):
     """
     Use the regular activation quantizer's row and transpose stores on full DeltaNet tiles.
     """
 
+    scale_dtype = txl.u8 if packed else txl.f32
+
     @txl.kernel()
-    def fp8_quant_delta_gate_tile(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype, data_alignment=16), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), table: txl.Tensor((txl.int64(),), txl.f32), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), M: txl.int32, K: txl.int32, eps: txl.float32):
+    def fp8_quant_delta_gate_tile(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype, data_alignment=16), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), table: txl.Tensor((txl.int64(),), txl.f32), out: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), out_t_scale: txl.Tensor((txl.int64(),), scale_dtype, data_alignment=1), M: txl.int32, K: txl.int32, eps: txl.float32):
         out_map, out_t_map = txl.stack_alloca("tensormap", 1), txl.stack_alloca("tensormap", 1)
         txl.cu_tensor_map_encode_tiled(out_map, "uint8", 2, out.data, K, M, K, BLOCK, BLOCK, 1, 1, 0, 0, 2, 0)
         txl.cu_tensor_map_encode_tiled(out_t_map, "uint8", 2, out_t.data, M, K, M, BLOCK, BLOCK, 1, 1, 0, 3, 2, 0)
@@ -655,30 +680,35 @@ def delta_gate_kernel(weight_dtype, compute_inverse_rms):
                     base = half * 16 + quad_row * 4
                     delta_gate_chunk([regs.data[base + i] for i in range(4)], words, z_words, weights[half], rms, table)
 
-        quantize_tiles(x, txl.cast(K, "int64"), None, s_rows, s_tile_t, s_amax, None, txl.int32(0), txl.int32(0), tile_idx, None, out_map, out_t_map, out_scale, out_t_scale, M, K, row_blocks, col_blocks, tile_idx + 1, tidx, lane, warp, is_oneshot=True, load_gated_tile=load_gated_tile)
+        quantize_tiles(x, txl.cast(K, "int64"), None, s_rows, s_tile_t, s_amax, None, txl.int32(0), txl.int32(0), tile_idx, None, out_map, out_t_map, out_scale, out_t_scale, M, K, row_blocks, col_blocks, tile_idx + 1, tidx, lane, warp, packed, is_oneshot=True, load_gated_tile=load_gated_tile)
 
     return entry_function(fp8_quant_delta_gate_tile.compile(DELTA_GATE_TARGET))
 
 
-def fp8_quant_delta_gate_sm100(x, weight, inverse_rms, gate, eps):
+def fp8_quant_delta_gate_sm100(x, weight, inverse_rms, gate, eps, packed=False):
     """
     Quantize the DeltaNet gate output in rowwise and transposed blockwise layouts.
     """
     M, K = x.shape
     if M == 0 or K == 0:
-        return fp8_quant_act_sm100(x)
+        return fp8_quant_act_sm100(x, packed)
     if M % BLOCK or K % BLOCK or weight.data_ptr() % 16 or x.data_ptr() % 16 or gate.data_ptr() % 16:
         values = x.reshape(M, -1, BLOCK).float()
         rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt() if inverse_rms is None else inverse_rms.reshape(M, -1, 1)
         y = ((values * rms) * weight.float() * torch.nn.functional.silu(gate.reshape_as(values).float())).to(x.dtype)
-        return fp8_quant_act_sm100(y.reshape(M, K))
+        return fp8_quant_act_sm100(y.reshape(M, K), packed)
     device = x.device
     out = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device)
-    scale = torch.empty((K // BLOCK, M), dtype=torch.float32, device=device)
     out_t = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
-    scale_t = torch.empty((K // BLOCK, M // BLOCK), dtype=torch.float32, device=device)
+    if packed:
+        scale_store, scale = packed_scale_buffer(M, K // BLOCK, device)
+        scale_t_store, scale_t = packed_scale_buffer(K, M // BLOCK, device)
+    else:
+        scale_store = torch.empty((K // BLOCK, M), dtype=torch.float32, device=device)
+        scale = scale_store.T
+        scale_t_store = scale_t = torch.empty((K // BLOCK, M // BLOCK), dtype=torch.float32, device=device)
     rms_arg = x.view(torch.float32).flatten() if inverse_rms is None else inverse_rms.flatten()
     with use_torch_stream():
         table = delta_gate_table(device, backward=False)
-        delta_gate_kernel(TIRX_DTYPE[weight.dtype], inverse_rms is None)(x.flatten(), gate.flatten(), weight, rms_arg, table, out.view(torch.uint8).flatten(), scale.flatten(), out_t.view(torch.uint8).flatten(), scale_t.flatten(), M, K, eps)
-    return out, scale.T, out_t, scale_t
+        delta_gate_kernel(TIRX_DTYPE[weight.dtype], inverse_rms is None, packed)(x.flatten(), gate.flatten(), weight, rms_arg, table, out.view(torch.uint8).flatten(), scale_store.flatten(), out_t.view(torch.uint8).flatten(), scale_t_store.flatten(), M, K, eps)
+    return out, scale, out_t, scale_t

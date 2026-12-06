@@ -14,7 +14,7 @@ from pithtrain.kernels.fp8_clamped_swiglu_quant import fp8_clamped_swiglu_bwd, f
 from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_dense_scale_packing_supported, fp8_pack_dense_weight_scale, fp8_pack_dense_activation_scale, fp8_gemm_fwd, fp8_gemm_bwd, fp8_fused_experts_supported, fp8_gemm_nt, fp8_grouped_wgrad_empty, fp8_grouped_gemm, k_grouped_fp8_gemm, fp8_group_indices, fp8_quant_grouped
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act, fp8_quant_delta_gate, fp8_quant_swiglu
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_delta_grad, fp8_quant_grad
-from pithtrain.kernels.fp8_scale_layout import act_scale_like
+from pithtrain.kernels.fp8_scale_layout import act_scale_like, fp8_packed_scale_like
 from pithtrain.kernels.fp8_scatter_quant import fp8_dispatch_supported, pack_fp8_dispatch, scatter_quant
 from pithtrain.kernels.fp8_silu_mul_quant import fp8_silu_mul_bwd, fp8_silu_mul_gu_bwd, fp8_silu_mul_fwd, fp8_silu_mul_gu_fwd
 from pithtrain.kernels.fp8_weight_quant import fp8_pack_gathered_padded_supported, fp8_pack_gathered_transpose, fp8_pack_transpose, fp8_scales, fp8_scales_multi, fp8_shard_amax, fp8_shard_amax_multi, fp8_shard_cast, fp8_quant_weight, fp8_quant_weight_grouped
@@ -33,6 +33,7 @@ __all__ = []
 
 # FP8 dense GEMMs and activation quantization
 __all__.append("act_scale_like")
+__all__.append("fp8_packed_scale_like")
 __all__.append("fp8_gemm_fwd")
 __all__.append("fp8_gemm_bwd")
 __all__.append("fp8_gemm_nt")

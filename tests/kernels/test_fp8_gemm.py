@@ -17,6 +17,7 @@ from pithtrain.kernels import (
     fp8_gemm_nt,
     fp8_grouped_gemm,
     fp8_grouped_wgrad_empty,
+    fp8_pack_dense_activation_scale,
     fp8_pack_dense_weight_scale,
     fp8_quant_act,
     fp8_quant_delta_gate,
@@ -361,9 +362,11 @@ def test_fp8_packed_weight_scale(case):
     "case",
     params(
         "fp8_gemm",
-        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
-        and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
-        and c["axes"]["M"] == MIN_LOCAL,
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
+            and c["axes"]["M"] == MIN_LOCAL
+        ),
     ),
 )
 def test_fp8_batched_backward_scales(case):
@@ -382,6 +385,24 @@ def test_fp8_batched_backward_scales(case):
     actual_dx, dw = fp8_gemm_bwd(
         dy, wt, wts, xt, xts, k, actual_dw, (dy8, dys, dyt, dyts), accumulate=True
     )
+    assert dw is None
+    assert torch.equal(actual_dx, expected_dx)
+    assert torch.equal(actual_dw, expected_dw)
+
+    x8, xs, xt, xts = fp8_quant_act(x)
+    packed_x8, packed_xs, packed_xt, packed_xts = fp8_quant_act(x, packed=True)
+    assert_fp8_equal(packed_x8, x8, "packed_x8")
+    assert torch.equal(packed_xs, fp8_pack_dense_activation_scale(xs))
+    assert_fp8_equal(packed_xt, xt, "packed_xt")
+    assert torch.equal(packed_xts, fp8_pack_dense_weight_scale(xts, k, m))
+
+    packed_dy8, packed_dys, packed_dyt, packed_dyts = fp8_quant_grad(dy, packed=True)
+    assert_fp8_equal(packed_dy8, dy8, "packed_dy8")
+    assert torch.equal(packed_dys, fp8_pack_dense_activation_scale(dys))
+    assert_fp8_equal(packed_dyt, dyt, "packed_dyt")
+    assert torch.equal(packed_dyts, fp8_pack_dense_activation_scale(dyts))
+    actual_dw.fill_(1)
+    actual_dx, dw = fp8_gemm_bwd(dy, wt, wts, packed_xt, packed_xts, k, actual_dw, accumulate=True)
     assert dw is None
     assert torch.equal(actual_dx, expected_dx)
     assert torch.equal(actual_dw, expected_dw)
@@ -715,6 +736,15 @@ def test_delta_gate_blackwell(case, weight_dtype):
         for result, expected in ((activation, expected_activation), (gradient, expected_gradient)):
             for got, want in zip(result, expected, strict=True):
                 assert_same_bits(got, want)
+        packed_activation = fp8_quant_delta_gate(value, weight, rms, gate, eps=eps, packed=True)
+        packed_gradient = fp8_quant_delta_grad(grad, value, gate, weight, rms, eps=eps, packed=True)
+        m, k = forward.shape
+        for packed, raw in ((packed_activation, activation), (packed_gradient, gradient)):
+            assert_fp8_equal(packed[0], raw[0], "packed rowwise data")
+            assert torch.equal(packed[1], fp8_pack_dense_activation_scale(raw[1]))
+            assert_fp8_equal(packed[2], raw[2], "packed transposed data")
+        assert torch.equal(packed_activation[3], fp8_pack_dense_weight_scale(activation[3], k, m))
+        assert torch.equal(packed_gradient[3], fp8_pack_dense_activation_scale(gradient[3]))
 
 
 def test_quantized_swiglu():

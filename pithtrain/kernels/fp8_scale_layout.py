@@ -8,7 +8,15 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["act_scale_like", "is_mn_major", "mn_major_scale", "mn_pad", "to_mn_major"]
+__all__ = ["act_scale_like", "fp8_packed_scale_like", "is_mn_major", "mn_major_scale", "mn_pad", "to_mn_major"]
+
+
+def fp8_packed_scale_like(rows: int, blocks: int, device: torch.device) -> torch.Tensor:
+    """
+    Allocate an SM100 DeepGEMM MN-major int32 scale for the given number of 128-element blocks.
+    """
+    aligned_rows = (rows + 3) // 4 * 4
+    return torch.empty(((blocks + 3) // 4, aligned_rows), dtype=torch.int32, device=device)[:, :rows].T
 
 
 def mn_pad(mn: int) -> int:

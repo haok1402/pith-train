@@ -79,4 +79,4 @@ def fp8_wgrad_sm100(grad, grad_scale, activation, activation_scale, out, accumul
     """
     Run the Blackwell FP8 wgrad GEMM directly into an FP32 buffer.
     """
-    deep_gemm.fp8_fp4_gemm_nt((grad, grad_scale), (activation, activation_scale), out, c=out if accumulate else None)
+    deep_gemm.fp8_fp4_gemm_nt((grad, grad_scale), (activation, activation_scale), out, c=out if accumulate else None, disable_ue8m0_cast=grad_scale.dtype == activation_scale.dtype == torch.int32)
