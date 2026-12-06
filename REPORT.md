@@ -60,7 +60,24 @@ Slurm job `1689493` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 ### 27B
 
-Pending.
+**1.314× speedup** · Max loss gap 0.0330
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 2,549 | 3,350 |
+| MFU | 40.4% | 53.2% |
+| TFLOP/s/GPU | 400.3 | 526.2 |
+| Peak GiB, allocated / reserved | 112.60 / 124.58 | 106.17 / 118.20 |
+| GPUs | 2×8 | 2×8 |
+| CP degree | 1 | 1 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP1, microbatch 1, 2-layer FSDP groups, reshard decoder groups except final groups covering 24 layers, recompute none, head chunks 2,048.
+- **FP8+DM recipe** — CP1, microbatch 1, 2-layer FSDP groups, reshard decoder groups except final groups covering 24 layers, recompute none, head chunks 2,048.
+
+Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Pending.
 
 ## 64K context parallelism
 
