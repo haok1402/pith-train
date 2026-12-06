@@ -757,6 +757,20 @@ def test_delta_gate_blackwell(case, weight_dtype):
         assert torch.equal(packed_activation[3], fp8_pack_dense_weight_scale(activation[3], k, m))
         assert torch.equal(packed_gradient[3], fp8_pack_dense_activation_scale(gradient[3]))
 
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_activation = fp8_quant_delta_gate(
+            value, weight, inverse_rms, gate, eps=eps, packed=True
+        )
+        graph_gradient = fp8_quant_delta_grad(
+            grad, value, gate, weight, inverse_rms, eps=eps, packed=True
+        )
+    graph.replay()
+    for actual, eager in zip(
+        (*graph_activation, *graph_gradient), (*packed_activation, *packed_gradient), strict=True
+    ):
+        assert_same_bits(actual, eager)
+
 
 def test_quantized_swiglu():
     gate = torch.randn((128, 128), dtype=torch.bfloat16, device="cuda")

@@ -119,9 +119,11 @@ def delta_gate_table(device, backward):
         return table
     table = torch.empty(((2 if backward else 1) * GATE_VALUES,), dtype=torch.float32, device=device)
     gate_table_kernel(backward)[1](table)
-    # A cold lookup inside a graph must be initialized on each replay of that graph.
-    if not torch.cuda.is_current_stream_capturing():
-        gate_tables[key] = table, stream.record_event(), stream
+    # Graph warmup on a side stream can allocate from the graph's private pool.
+    if stream == torch.cuda.default_stream(device) and not torch.cuda.is_current_stream_capturing():
+        ready = torch.cuda.Event(external=True)
+        ready.record(stream)
+        gate_tables[key] = table, ready, stream
     return table
 
 
