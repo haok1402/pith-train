@@ -4,7 +4,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_quant_grad", "fp8_dispatch_supported", "fp8_scatter_packed_dispatch", "fp8_unpacked_dispatch_input_grad_supported", "pack_fp8_dispatch", "scatter_quant"]
+__all__ = ["fp8_dispatch_input_grad", "fp8_dispatch_quant_grad", "fp8_dispatch_supported", "fp8_scatter_dispatch_with_route", "fp8_scatter_packed_dispatch", "fp8_unpacked_dispatch_input_grad_supported", "fp8_unpacked_dispatch_route_supported", "pack_fp8_dispatch", "scatter_quant"]
 
 
 def fp8_dispatch_supported(hidden_size: int) -> bool:
@@ -51,6 +51,22 @@ def fp8_unpacked_dispatch_input_grad_supported(hidden_size: int) -> bool:
     return ARCH_MAJOR == 10 and hidden_size % 8 == 0
 
 
+def fp8_unpacked_dispatch_route_supported(hidden_size: int) -> bool:
+    """
+    Whether the BF16 receive path can save and reuse the expert slot map in FP8 backward.
+    """
+    return ARCH_MAJOR == 10 and hidden_size % 16 == 0
+
+
+def fp8_scatter_dispatch_with_route(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: torch.Tensor | None, group_counts: list[int] | None) -> tuple:
+    """
+    SM100 scatter_quant for the BF16 receive payload. Also return the contiguous int32 map from
+    each grouped row to its original slot. Padding rows contain -1.
+    """
+    from pithtrain.kernels.fp8_scatter_quant_sm100 import scatter_quant_sm100
+    return scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx, group_counts=group_counts, save_route=True)
+
+
 def fp8_scatter_packed_dispatch(packed: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: torch.Tensor | None, group_counts: list[int] | None) -> tuple:
     """
     SM90 scatter_quant for uint8 packed dispatch, with two additional contiguous int32 vectors
@@ -63,12 +79,19 @@ def fp8_scatter_packed_dispatch(packed: torch.Tensor, expert_idxs: torch.Tensor,
 
 def fp8_dispatch_quant_grad(grad: torch.Tensor, slots: torch.Tensor, offsets: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """
-    SM90 grouped FP8 quantization of contiguous BF16 (num_slots, hidden) using the saved int32
-    slot map and cumulative expert offsets from fp8_scatter_packed_dispatch. Padding quantizes
-    as zero. Returns the rowwise data and MN-major FP32 scales, then K-major data and scales.
+    Quantize contiguous BF16 (num_slots, hidden) in grouped row order using the saved int32 slot
+    map and cumulative int32 expert ends. Padding quantizes as zero. Returns both layouts of
+    fp8_quant_grouped, including row-major per-channel data and scales on SM100.
     """
-    from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_quant_grad_sm90
-    return fp8_dispatch_quant_grad_sm90(grad, slots, offsets)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_scatter_quant_sm90 import fp8_dispatch_quant_grad_sm90
+            return fp8_dispatch_quant_grad_sm90(grad, slots, offsets)
+        case 10:
+            from pithtrain.kernels.fp8_rowwise_colwise_sm100 import fp8_dispatch_quant_grad_sm100
+            return fp8_dispatch_quant_grad_sm100(grad, slots, offsets)
+        case _:
+            raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
 
 def scatter_quant(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: Optional[torch.Tensor] = None, padding_alignment: int = 128, group_counts: Optional[list[int]] = None) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor, list[int], torch.Tensor]:

@@ -407,7 +407,7 @@ FAMILIES = {
             'act_scale_like',
         ],
     ),
-    'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices', 'fp8_dispatch_input_grad', 'fp8_scatter_packed_dispatch', 'fp8_dispatch_quant_grad']),
+    'fp8_scatter_quant': dict(shapes=['moe_experts'], kernels=['scatter_quant', 'fp8_group_indices', 'fp8_dispatch_input_grad', 'fp8_scatter_packed_dispatch', 'fp8_scatter_dispatch_with_route', 'fp8_dispatch_quant_grad']),
     'fp8_silu_mul_quant': dict(shapes=['moe_experts'], kernels=['fp8_silu_mul_fwd', 'fp8_silu_mul_bwd', 'fp8_silu_mul_gu_fwd', 'fp8_silu_mul_gu_bwd', 'fp8_silu_mul_gu_bwd_wgrad']),
     "fp8_weight_quant": dict(
         shapes=['weight_quant'],
@@ -441,6 +441,8 @@ FAMILIES["cp_ring"] = dict(shapes=["cp_ring"], kernels=[])
 SHAPE_INDEPENDENT = [
     "fp8_dispatch_supported",
     "fp8_unpacked_dispatch_input_grad_supported",
+    "fp8_unpacked_dispatch_route_supported",
+    "fp8_silu_mul_gu_bwd_wgrad_supported",
     "fp8_dense_supported",
     "fp8_dense_scale_packing_supported",
     "fp8_pack_gathered_padded_supported",

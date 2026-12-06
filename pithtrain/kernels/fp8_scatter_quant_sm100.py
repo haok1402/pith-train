@@ -161,11 +161,11 @@ def count_kernel(group_bound):
 
 
 @functools.cache
-def fused_kernel(N, group_bound, wide, is_large, cache_static):
+def fused_kernel(N, group_bound, wide, is_large, cache_static, save_route):
     """
     The compiled cooperative kernel for one compile-time configuration.
     """
-    prim_func = fused_traced(N, group_bound, wide, is_large, cache_static).func  # cooperative launch: LaunchConfig(cooperative=True)
+    prim_func = fused_traced(N, group_bound, wide, is_large, cache_static, save_route).func  # cooperative launch: LaunchConfig(cooperative=True)
     return entry_function(tvm_tirx.tirx.compile(tvm_tirx.IRModule({"main": prim_func}), target=TARGET, pipeline="tirx"))
 
 
@@ -204,7 +204,7 @@ class TailTask:
 
 
 @functools.cache
-def fused_traced(N, group_bound, wide, is_large, cache_static):
+def fused_traced(N, group_bound, wide, is_large, cache_static, save_route):
     """
     The traced cooperative kernel: count, rank, then stream (module docstring).
     """
@@ -239,7 +239,7 @@ def fused_traced(N, group_bound, wide, is_large, cache_static):
     src_stride = 1 if is_large else row_words
     copy_bytes = lane_elems * 2
 
-    def body(gathered, experts, expand, offs, ks_t, reverse, x_fp8, x_scale, x_ch, x_ch_scale, ws, src_of_row, m, num_groups, ntiles, identity, num_ctas, gunits, *host_counts):
+    def body(gathered, experts, expand, offs, ks_t, reverse, x_fp8, x_scale, x_ch, x_ch_scale, ws, src_of_row, grouped_slots, m, num_groups, ntiles, identity, num_ctas, gunits, *host_counts):
         cta_idx = txl.cta_id()
         tidx = txl.thread_id()
         lane, warp = tidx & 31, tidx >> 5
@@ -393,7 +393,10 @@ def fused_traced(N, group_bound, wide, is_large, cache_static):
                 txl.ptx.ld.shared.s32(scratch_b, s_group_count.ptr_to([owned_group]))
                 txl.ptx.ld.shared.s32(scratch_a, s_group_start.ptr_to([owned_group]))
                 with txl.if_(tidx < pad_to_block(scratch_b) - scratch_b), txl.then_():
-                    txl.ptx.st.global_.s32(src_of_row.ptr_to([scratch_a + scratch_b + tidx]), txl.int32(-1))
+                    row = scratch_a + scratch_b + tidx
+                    txl.ptx.st.global_.s32(src_of_row.ptr_to([row]), txl.int32(-1))
+                    if save_route:
+                        txl.ptx.st.global_.s32(grouped_slots.ptr_to([row]), txl.int32(-1))
                 txl.assign(owned_group, owned_group + num_ctas)
 
         def claim_cta_bases():
@@ -466,7 +469,10 @@ def fused_traced(N, group_bound, wide, is_large, cache_static):
                     with txl.if_(txl.cast(lane, "uint32") == leader), txl.then_():
                         txl.ptx.st.shared.s32(hist.ptr_to([warp * group_bound + expert]), run_row + txl.cast(match_count, "int32"))
                     txl.assign(row64, txl.cast(row, "int64"))
-                    txl.ptx.st.global_.s64(reverse.ptr_to([slot_of_step(step_idx)]), row64)
+                    slot = slot_of_step(step_idx)
+                    txl.ptx.st.global_.s64(reverse.ptr_to([slot]), row64)
+                    if save_route:
+                        txl.ptx.st.global_.s32(grouped_slots.ptr_to([row]), slot)
                     txl.ptx.st.global_.s32(src_of_row.ptr_to([row]), source * src_stride)
                 txl.ptx.bar.warp.sync(txl.uint32(FULL_MASK))
                 txl.assign(step_idx, step_idx + 1)
@@ -1114,7 +1120,7 @@ def fused_traced(N, group_bound, wide, is_large, cache_static):
         ("offs", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)), ("ks_t", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)),
         ("reverse", txl.Tensor((txl.int64(),), txl.i64, data_alignment=1)), ("x_fp8", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)), ("x_scale", txl.Tensor((txl.int64(),), txl.f32, data_alignment=1)),
         ("x_ch", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)), ("x_ch_scale", txl.Tensor((txl.int64(),), txl.f32, data_alignment=1)), ("ws", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)),
-        ("src_of_row", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)),
+        ("src_of_row", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)), ("grouped_slots", txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)),
         ("m", txl.i32), ("num_groups", txl.i32), ("ntiles", txl.i32), ("identity", txl.i32), ("num_ctas", txl.i32),
         ("gunits", txl.i32),
     ] + [(f"hc{host_group}", txl.i32) for host_group in range(group_bound)]
@@ -1172,17 +1178,19 @@ def empty_outputs(N, device):
     )
 
 
-def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padding_alignment=128, group_counts=None):
+def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padding_alignment=128, group_counts=None, *, save_route=False):
     """
     SM100 implementation of scatter_quant: one cooperative launch, plus a counting kernel and a
-    device-to-host copy when group_counts is None.
+    device-to-host copy when group_counts is None. With save_route, also return the int32
+    grouped-row-to-slot map, with -1 for padding.
     """
     assert padding_alignment == 128, "the per-channel FP8 layout needs 128-row groups"
     device = gathered.device
     m = expert_idxs.shape[0]
     N = gathered.shape[1]
     if m == 0:
-        return empty_outputs(N, device)
+        result = empty_outputs(N, device)
+        return (*result, torch.empty(0, dtype=torch.int32, device=device)) if save_route else result
     group_bound = bound_groups(num_groups)
     num_scale_cols = (N + BLOCK - 1) // BLOCK
     experts = expert_idxs.view(torch.int32)
@@ -1220,10 +1228,12 @@ def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padd
     x_ch_scale = torch.empty((num_row_blocks, N), dtype=torch.float32, device=device)
     ws = workspace(device, group_bound)
     src_of_row = torch.empty((rows,), dtype=torch.int32, device=device)
+    grouped_slots = torch.empty_like(src_of_row) if save_route else src_of_row
     args = [
         gathered.view(-1).view(torch.int32), experts, expand, offs, ks_t, reverse,
         x_fp8.view(-1).view(torch.int32), x_scale_t.view(-1), x_ch.view(-1).view(torch.int32), x_ch_scale.view(-1),
-        ws, src_of_row, m, num_groups, ntiles, int(expand_idx is None), num_ctas, min(gathered.numel() * 2, PREFETCH_CAP_BYTES) // 16,
+        ws, src_of_row, grouped_slots, m, num_groups, ntiles, int(expand_idx is None), num_ctas, min(gathered.numel() * 2, PREFETCH_CAP_BYTES) // 16,
     ] + group_counts + [0] * (group_bound - num_groups)
-    fused_kernel(N, group_bound, wide, gathered.numel() // 2 >= 2**31 - 1, cache_static)(*args)
-    return (x_fp8, x_scale, x_ch, x_ch_scale), reverse, offs, ks, ks_t
+    fused_kernel(N, group_bound, wide, gathered.numel() // 2 >= 2**31 - 1, cache_static, save_route)(*args)
+    result = (x_fp8, x_scale, x_ch, x_ch_scale), reverse, offs, ks, ks_t
+    return (*result, grouped_slots) if save_route else result

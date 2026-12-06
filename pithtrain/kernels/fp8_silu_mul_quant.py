@@ -4,7 +4,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_silu_mul_bwd", "fp8_silu_mul_gu_bwd", "fp8_silu_mul_gu_bwd_wgrad", "fp8_silu_mul_fwd", "fp8_silu_mul_gu_fwd"]
+__all__ = ["fp8_silu_mul_bwd", "fp8_silu_mul_gu_bwd", "fp8_silu_mul_gu_bwd_wgrad", "fp8_silu_mul_gu_bwd_wgrad_supported", "fp8_silu_mul_fwd", "fp8_silu_mul_gu_fwd"]
 
 BLOCK = 128
 
@@ -107,6 +107,13 @@ def fp8_silu_mul_gu_bwd(dh: torch.Tensor, gu: torch.Tensor, grouped_mm_offs: tor
             return fp8_silu_mul_gu_bwd_sm100(dh, gu, grouped_mm_offs)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
+
+
+def fp8_silu_mul_gu_bwd_wgrad_supported() -> bool:
+    """
+    Whether one native SwiGLU backward also emits the down-projection wgrad activation.
+    """
+    return ARCH_MAJOR == 9
 
 
 def fp8_silu_mul_gu_bwd_wgrad(dh: torch.Tensor, gu: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor]]:

@@ -12,8 +12,9 @@ from pithtrain.kernels import (
     fp8_group_indices,
     fp8_quant_act,
     fp8_quant_grouped,
+    fp8_scatter_dispatch_with_route,
     fp8_scatter_packed_dispatch,
-    fp8_unpacked_dispatch_input_grad_supported,
+    fp8_unpacked_dispatch_route_supported,
     pack_fp8_dispatch,
     scatter_quant,
 )
@@ -127,18 +128,29 @@ def test_scatter_quant(case: dict) -> None:
         ),
     ),
 )
-def test_dispatch_unpacked_input_grad(case):
+def test_dispatch_unpacked_route(case):
     axes = case["axes"]
     hidden = axes["hidden"]
-    if not fp8_unpacked_dispatch_input_grad_supported(hidden):
-        pytest.skip("requires fused adjoint for the BF16 dispatch payload")
+    if not fp8_unpacked_dispatch_route_supported(hidden):
+        pytest.skip("requires saved routes for the BF16 dispatch payload")
     gen = torch.Generator(device="cuda").manual_seed(seed_of(case))
     inp = stage3_input(case, gen)
     experts, expand = inp["expert_idxs"], inp["expand_idx"]
     gathered = received_tokens(inp["num_src"], hidden, gen)
-    _, reverse, _, sizes, _ = scatter_quant(
-        gathered, experts, axes["G"], expand, group_counts=inp["group_counts"]
+    _, reverse, offsets, sizes, _, slots = fp8_scatter_dispatch_with_route(
+        gathered, experts, axes["G"], expand, inp["group_counts"]
     )
+    expected_slots = torch.full_like(slots, -1)
+    expected_slots[reverse] = torch.arange(reverse.numel(), dtype=torch.int32, device=slots.device)
+    assert torch.equal(slots, expected_slots)
+    dy = received_tokens(reverse.numel(), hidden, gen)
+    grouped = dy.new_zeros((sum(sizes), hidden))
+    grouped.index_copy_(0, reverse, dy)
+    for found, expected in zip(
+        fp8_dispatch_quant_grad(dy, slots, offsets), fp8_quant_grouped(grouped, offsets), strict=True
+    ):
+        assert torch.equal(found.view(torch.uint8), expected.view(torch.uint8))
+
     # Small integers sum exactly in BF16 for any order of the atomic additions.
     grad = torch.randint(-8, 9, (sum(sizes), hidden), generator=gen, device=gathered.device)
     grad = grad.to(torch.bfloat16)

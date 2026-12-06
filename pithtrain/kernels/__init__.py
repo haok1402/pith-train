@@ -15,8 +15,8 @@ from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_dense_scale_pac
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act, fp8_quant_delta_gate, fp8_quant_swiglu
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_delta_grad, fp8_quant_grad
 from pithtrain.kernels.fp8_scale_layout import act_scale_like, fp8_packed_scale_like
-from pithtrain.kernels.fp8_scatter_quant import fp8_dispatch_input_grad, fp8_dispatch_quant_grad, fp8_dispatch_supported, fp8_scatter_packed_dispatch, fp8_unpacked_dispatch_input_grad_supported, pack_fp8_dispatch, scatter_quant
-from pithtrain.kernels.fp8_silu_mul_quant import fp8_silu_mul_bwd, fp8_silu_mul_gu_bwd, fp8_silu_mul_gu_bwd_wgrad, fp8_silu_mul_fwd, fp8_silu_mul_gu_fwd
+from pithtrain.kernels.fp8_scatter_quant import fp8_dispatch_input_grad, fp8_dispatch_quant_grad, fp8_dispatch_supported, fp8_scatter_dispatch_with_route, fp8_scatter_packed_dispatch, fp8_unpacked_dispatch_input_grad_supported, fp8_unpacked_dispatch_route_supported, pack_fp8_dispatch, scatter_quant
+from pithtrain.kernels.fp8_silu_mul_quant import fp8_silu_mul_bwd, fp8_silu_mul_gu_bwd, fp8_silu_mul_gu_bwd_wgrad, fp8_silu_mul_gu_bwd_wgrad_supported, fp8_silu_mul_fwd, fp8_silu_mul_gu_fwd
 from pithtrain.kernels.fp8_weight_quant import fp8_pack_gathered_padded_supported, fp8_pack_gathered_transpose, fp8_pack_transpose, fp8_scales, fp8_scales_multi, fp8_shard_amax, fp8_shard_amax_multi, fp8_shard_cast, fp8_quant_weight, fp8_quant_weight_grouped
 from pithtrain.kernels.fp8_wgrad import fp8_dense_supported, fp8_wgrad, fp8_wgrad_accumulation_supported
 from pithtrain.kernels.gated_delta_rule_cp import chunk_gdr_cp_bwd_post, chunk_gdr_cp_bwd_pre, chunk_gdr_cp_fwd_post, chunk_gdr_cp_fwd_pre, chunk_gdr_cp_supported, gated_delta_rule_cp_plan, gated_delta_rule_cp_supported, gdr_cp_bwd_local, gdr_cp_bwd_output, gdr_cp_bwd_states, gdr_cp_fwd_local, gdr_cp_fwd_output, gdr_cp_merge
@@ -78,12 +78,15 @@ __all__.append("scatter_quant")
 __all__.append("fp8_dispatch_input_grad")
 __all__.append("fp8_dispatch_quant_grad")
 __all__.append("fp8_dispatch_supported")
+__all__.append("fp8_scatter_dispatch_with_route")
 __all__.append("fp8_scatter_packed_dispatch")
 __all__.append("fp8_unpacked_dispatch_input_grad_supported")
+__all__.append("fp8_unpacked_dispatch_route_supported")
 __all__.append("pack_fp8_dispatch")
 __all__.append("fp8_silu_mul_bwd")
 __all__.append("fp8_silu_mul_gu_bwd")
 __all__.append("fp8_silu_mul_gu_bwd_wgrad")
+__all__.append("fp8_silu_mul_gu_bwd_wgrad_supported")
 __all__.append("fp8_silu_mul_fwd")
 __all__.append("fp8_silu_mul_gu_fwd")
 

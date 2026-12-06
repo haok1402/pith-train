@@ -25,11 +25,13 @@ from pithtrain.kernels import (
     fp8_dispatch_quant_grad,
     fp8_grouped_gemm,
     fp8_quant_grouped,
+    fp8_scatter_dispatch_with_route,
     fp8_scatter_packed_dispatch,
     fp8_silu_mul_bwd,
     fp8_silu_mul_fwd,
     fp8_silu_mul_gu_bwd,
     fp8_silu_mul_gu_bwd_wgrad,
+    fp8_silu_mul_gu_bwd_wgrad_supported,
     fp8_silu_mul_gu_fwd,
     fp8_unpacked_dispatch_input_grad_supported,
     group_bias_add,
@@ -48,7 +50,7 @@ __all__ = [
     "fp8_clamped_swiglu_experts",
     "fp8_padded_wgrad",
     "fp8_scatter_quant",
-    "fp8_packed_scatter_quant",
+    "fp8_scatter_quant_with_route",
     "fp8_swiglu_experts",
     "fp8_swiglu_gate_up_experts",
     "scatter_quant_backward",
@@ -211,15 +213,21 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
         expand_idx: torch.Tensor | None,
         group_counts: list[int] | None,
         packed: torch.Tensor | None,
+        save_route: bool,
     ):
-        if packed is None:
+        if packed is not None:
+            quantized_x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor, *packed_route = (
+                fp8_scatter_packed_dispatch(packed, expert_idxs, num_groups, expand_idx, group_counts)
+            )
+        elif save_route:
+            quantized_x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor, slots = (
+                fp8_scatter_dispatch_with_route(gathered, expert_idxs, num_groups, expand_idx, group_counts)
+            )  # fmt: skip
+            packed_route = (slots, None)
+        else:
             packed_route = ()
             quantized_x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scatter_quant(
                 gathered, expert_idxs, num_groups, expand_idx, group_counts=group_counts
-            )
-        else:
-            quantized_x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor, *packed_route = (
-                fp8_scatter_packed_dispatch(packed, expert_idxs, num_groups, expand_idx, group_counts)
             )
         x = gathered.new_zeros(()).expand(quantized_x[0].shape)
         empty = reverse_shuffle_idxs.new_empty(0)
@@ -227,7 +235,8 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
         ctx.has_expand, ctx.num_src_rows = expand_idx is not None, gathered.shape[0]
         ctx.packed = packed is not None
         ctx.mark_non_differentiable(
-            reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, *quantized_x, *packed_route
+            reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, *quantized_x,
+            *(value for value in packed_route if value is not None),
         )
         return x, reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, ks, quantized_x, *packed_route
 
@@ -243,7 +252,7 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
             )
         else:
             grad = scatter_quant_backward(grad_x, reverse_shuffle_idxs, expand_idx, ctx.num_src_rows)
-        return grad, None, None, None, None, None
+        return grad, None, None, None, None, None, None
 
 
 def fp8_scatter_quant(
@@ -260,16 +269,16 @@ def fp8_scatter_quant(
     """
     x, reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, ks, quantized_x, *_ = (
         FP8ScatterQuantFunc.apply(
-            gathered, expert_idxs, num_groups, expand_idx, group_counts, packed
+            gathered, expert_idxs, num_groups, expand_idx, group_counts, packed, False
         )
     )
     return x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor, quantized_x
 
 
-def fp8_packed_scatter_quant(gathered, expert_idxs, num_groups, expand_idx, group_counts, packed):
-    """Return the grouped FP8 operands with the row-to-slot map and the GEMM group IDs."""
+def fp8_scatter_quant_with_route(gathered, expert_idxs, num_groups, expand_idx, group_counts, packed):
+    """Return grouped FP8 operands with the row-to-slot map and optional GEMM group IDs."""
     x, reverse, offsets, ks_tensor, ks, quantized, slots, groups = FP8ScatterQuantFunc.apply(
-        gathered, expert_idxs, num_groups, expand_idx, group_counts, packed
+        gathered, expert_idxs, num_groups, expand_idx, group_counts, packed, True
     )
     return x, reverse, offsets, ks, ks_tensor, quantized, slots, groups
 
@@ -338,7 +347,7 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         dh = fp8_grouped_gemm(
             (dy_fp8, dy_scale), (w_down_t, w_down_scale_t), inter, grouped_mm_offs, group_indices
         )
-        if grouped_slots is None:
+        if grouped_slots is None or not fp8_silu_mul_gu_bwd_wgrad_supported():
             _, _, h_kmajor, h_kmajor_scale = fp8_silu_mul_gu_fwd(
                 gate_up, grouped_mm_offs, layout="kmajor"
             )

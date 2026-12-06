@@ -17,7 +17,7 @@ import tirx_kernels.tirx_lite as txl
 
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["fp8_quant_grouped_sm100"]
+__all__ = ["fp8_quant_grouped_sm100", "fp8_dispatch_quant_grad_sm100"]
 
 
 EXECUTABLES = []  # keep the compiled modules alive behind the cached entry functions
@@ -261,11 +261,11 @@ THREADS_V8 = WARPS_V8 * 32
 
 
 @functools.cache
-def compile_quant_v8(K: int):
-    return entry_function(make_quant_v8(K).compile(TARGET))
+def compile_quant_v8(K: int, routed=False):
+    return entry_function(make_quant_v8(K, routed).compile(TARGET))
 
 
-def make_quant_v8(K: int):
+def make_quant_v8(K: int, routed):
     num_col_blocks = (K + BLOCK - 1) // BLOCK
     is_ragged = K % BLOCK != 0
 
@@ -279,16 +279,22 @@ def make_quant_v8(K: int):
         else:
             body()
 
-    def load_tile(x, row0, col0):
+    def load_tile(x, slots, row0, col0):
         """
         Load the thread's 8 rows x 16 cols as 64 bf16x2 words; columns at or past K read as zero.
         """
         words = txl.alloc_local([ROWS_PER_THREAD_V8 * 8], "uint32")
-        if is_ragged:
+        if is_ragged or routed:
             for k in range(ROWS_PER_THREAD_V8 * 8):
                 txl.assign(words[k], u32(0))
         for i in range(ROWS_PER_THREAD_V8):
-            guard_cols(col0, lambda i=i: txl.ptx.ld.global_.v8.b32(*[words[8 * i + j] for j in range(8)], x.ptr_to([x_offset(row0, col0, i)])))
+            if routed:
+                slot = txl.local_scalar("int32")
+                txl.ptx.ld.global_.s32(slot, slots.ptr_to([row0 + 4 * i]))
+                with txl.if_((slot >= 0) & (col0 < K)), txl.then_():
+                    txl.ptx.ld.global_.v8.b32(*[words[8 * i + j] for j in range(8)], x.ptr_to([txl.cast(slot, "int64") * K + col0]))
+            else:
+                guard_cols(col0, lambda i=i: txl.ptx.ld.global_.v8.b32(*[words[8 * i + j] for j in range(8)], x.ptr_to([x_offset(row0, col0, i)])))
         return words
 
     def prefetch_later_tile(x, bx, tidx, num_row_blocks, prefetch_dist):
@@ -385,8 +391,7 @@ def make_quant_v8(K: int):
                 out_words = [txl.local_scalar("uint32", init=txl.bitwise_or(fp8_pairs[2 * k], txl.shift_left(fp8_pairs[2 * k + 1], u32(16)))) for k in range(4)]
                 guard_cols(col0, lambda i=i, out_words=out_words, out=out: txl.ptx.st.global_.v4.b32(out.ptr_to([x_offset(row0, col0, i)]), out_words[0], out_words[1], out_words[2], out_words[3]))
 
-    @txl.kernel()
-    def quant(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), out_rowwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_rowwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_colwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_colwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), num_row_blocks: txl.int32, prefetch_dist: txl.int32):
+    def quantize(x, slots, out_rowwise, scale_rowwise, out_colwise, scale_colwise, num_row_blocks, prefetch_dist):
         txl.device_entry(launch=txl.cuda.LaunchConfig(grid=num_row_blocks * num_col_blocks, block=WARPS_V8 * 32))
         bx, tidx = txl.cta_id(), txl.thread_id()
         row_block, col_block = bx // num_col_blocks, bx % num_col_blocks
@@ -398,9 +403,9 @@ def make_quant_v8(K: int):
         s_col_partial = smem.alloc([WARPS_V8 * 64], "uint32")  # [warp][word]
         s_col_rcp = smem.alloc([64], "uint32")
 
-        words = load_tile(x, row0, col0)
-
-        prefetch_later_tile(x, bx, tidx, num_row_blocks, prefetch_dist)
+        words = load_tile(x, slots, row0, col0)
+        if not routed:
+            prefetch_later_tile(x, bx, tidx, num_row_blocks, prefetch_dist)
 
         reduce_warp_col_amax(words, s_col_partial, warp, col_slot, row_slot)
 
@@ -413,14 +418,27 @@ def make_quant_v8(K: int):
 
         quantize_and_store(words, row_rcp, col_rcp, out_rowwise, out_colwise, row0, col0)
 
+    if routed:
+        @txl.kernel()
+        def quant_routed(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), out_rowwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_rowwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_colwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_colwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), num_row_blocks: txl.int32, slots: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1)):
+            quantize(x, slots, out_rowwise, scale_rowwise, out_colwise, scale_colwise, num_row_blocks, 0)
+
+        return quant_routed
+
+    @txl.kernel()
+    def quant(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), out_rowwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_rowwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_colwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_colwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), num_row_blocks: txl.int32, prefetch_dist: txl.int32):
+        quantize(x, None, out_rowwise, scale_rowwise, out_colwise, scale_colwise, num_row_blocks, prefetch_dist)
+
     return quant
 
 
-def fp8_quant_grouped_sm100(input, grouped_mm_offs):
+def fp8_quant_grouped_sm100(input, grouped_mm_offs, slots=None):
     """
     SM100 fp8_quant_grouped: the per-channel pair is (M, K) with scale (M / 128, K), all row-major.
     """
     M, K = input.shape
+    if slots is not None:
+        M = slots.numel()
     num_col_blocks = (K + BLOCK - 1) // BLOCK
     device = input.device
     x_fp8 = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device)
@@ -429,7 +447,21 @@ def fp8_quant_grouped_sm100(input, grouped_mm_offs):
     x_ch_scale = torch.empty((M // BLOCK, K), dtype=torch.float32, device=device)
     if M == 0 or K == 0:
         return x_fp8, x_scale, x_ch_fp8, x_ch_scale
-    fn = compile_quant_v8(K) if K % 16 == 0 else compile_quant(K)
-    prefetch_args = (PREFETCH_DIST,) if K % 16 == 0 else ()
-    fn(input.view(-1), x_fp8.view(torch.uint8).view(-1), x_scale.view(-1), x_ch_fp8.view(torch.uint8).view(-1), x_ch_scale.view(-1), M // BLOCK, *prefetch_args)
+    if slots is None:
+        fn = compile_quant_v8(K) if K % 16 == 0 else compile_quant(K)
+        launch_args = (PREFETCH_DIST,) if K % 16 == 0 else ()
+    else:
+        fn = compile_quant_v8(K, routed=True)
+        launch_args = (slots,)
+    fn(input.view(-1), x_fp8.view(torch.uint8).view(-1), x_scale.view(-1), x_ch_fp8.view(torch.uint8).view(-1), x_ch_scale.view(-1), M // BLOCK, *launch_args)
     return x_fp8, x_scale, x_ch_fp8, x_ch_scale
+
+
+
+def fp8_dispatch_quant_grad_sm100(grad, slots, offsets):
+    """
+    Quantize slot-ordered BF16 gradients in both native SM100 grouped layouts, loading the saved
+    per-row slot indices instead of storing a permuted BF16 operand. Padding indexed by -1 is zero.
+    """
+    assert grad.shape[1] % 16 == 0
+    return fp8_quant_grouped_sm100(grad, offsets, slots)

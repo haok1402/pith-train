@@ -12,6 +12,7 @@ from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_dispatch_supported,
     fp8_fused_experts_supported,
+    fp8_unpacked_dispatch_route_supported,
     stage_compile_options,
 )
 from pithtrain.models.interface import RoutingInfo
@@ -34,8 +35,8 @@ from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.ep_dispatch import prepare_dispatch
 from pithtrain.operators.flash_attn_v4 import flash_attn_func, flash_attn_varlen_func
 from pithtrain.operators.fp8_experts import (
-    fp8_packed_scatter_quant,
     fp8_scatter_quant,
+    fp8_scatter_quant_with_route,
     fp8_swiglu_gate_up_experts,
 )
 from pithtrain.operators.gated_delta_rule import gated_delta_rule
@@ -427,11 +428,11 @@ class Qwen35MoeExperts(nn.Module):
             args = (gathered, expert_idxs, expand_idx, self.top_k)
             return bf16_swiglu_experts(self.gate_up_proj, None, self.down_proj, *args), None
         args = (gathered, expert_idxs, self.num_experts, expand_idx, expert_counts)
-        if packed is None:
+        if packed is None and not fp8_unpacked_dispatch_route_supported(gathered.shape[-1]):
             x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(*args)
         else:
             x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input, slots, groups = (
-                fp8_packed_scatter_quant(*args, packed)
+                fp8_scatter_quant_with_route(*args, packed)
             )
             if x.shape[0]:
                 outs = fp8_swiglu_gate_up_experts(
