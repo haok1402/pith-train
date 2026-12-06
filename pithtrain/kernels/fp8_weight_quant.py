@@ -15,7 +15,7 @@ import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
 
-__all__ = ["fp8_pack_transpose", "fp8_pack_gathered_transpose", "fp8_scales", "fp8_scales_multi", "fp8_shard_amax", "fp8_shard_amax_multi", "fp8_shard_cast", "fp8_quant_weight", "fp8_quant_weight_grouped"]
+__all__ = ["fp8_pack_transpose", "fp8_pack_gathered_transpose", "fp8_pack_gathered_padded_supported", "fp8_scales", "fp8_scales_multi", "fp8_shard_amax", "fp8_shard_amax_multi", "fp8_shard_cast", "fp8_quant_weight", "fp8_quant_weight_grouped"]
 
 
 @torch.library.custom_op("pithtrain::fp8_quant_weight_sm100", mutates_args=())
@@ -168,6 +168,13 @@ def fp8_pack_transpose(x: torch.Tensor, out: torch.Tensor) -> None:
             fp8_pack_transpose_sm100(x, out)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
+
+
+def fp8_pack_gathered_padded_supported() -> bool:
+    """
+    Whether direct FP8 gather packing handles padded row shards without a PyTorch copy.
+    """
+    return ARCH_MAJOR == 10
 
 
 def fp8_pack_gathered_transpose(shards: torch.Tensor, out: torch.Tensor, *, rows: Optional[int] = None, scales: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None) -> None:

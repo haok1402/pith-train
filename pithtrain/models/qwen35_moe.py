@@ -188,7 +188,6 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
         mixed_qkv = self.in_proj_qkv(hidden_states, quantized_hidden)
         fuse_gate = (
             isinstance(self.out_proj, FP8Linear)
-            and fp8_dense_supported()
             and torch.is_grad_enabled()
             and self.head_v_dim == 128
             and (B * S) % 128 == 0
@@ -226,7 +225,7 @@ class Qwen35MoeGatedDeltaNet(nn.Module):
             core_attn_out = gated_delta_rule(query, key, value, g, beta)
         if fuse_gate:
             return self.out_proj.forward_delta_gate(
-                core_attn_out.reshape(B, S, -1),
+                core_attn_out.reshape(B, S, -1).contiguous(),
                 hidden_states,
                 quantized_hidden,
                 self.norm.weight,

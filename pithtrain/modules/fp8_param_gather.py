@@ -30,6 +30,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam, free_stor
 
 from pithtrain.kernels import (
     fp8_dense_supported,
+    fp8_pack_gathered_padded_supported,
     fp8_pack_gathered_transpose,
     fp8_pack_transpose,
     fp8_scales,
@@ -151,7 +152,7 @@ class FP8ParamState:
             self.module.register_buffer("weight_t_fp8", fp8_t, persistent=False)
         shards, self.gathered_shards = self.gathered_shards, None
         if shards is not None:
-            fp8_pack_gathered_transpose(shards, self.packed)
+            fp8_pack_gathered_transpose(shards, self.packed, rows=self.shape[0])
         else:
             (gathered,) = all_gather_outputs
             gathered = gathered[: self.shape[0]].view(torch.float8_e4m3fn)
@@ -209,6 +210,7 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
     fp8_groups.clear()
     seen_groups = set()
     gather_pack = fp8_dense_supported()
+    padded_gather_pack = fp8_pack_gathered_padded_supported()
     by_group: dict[int, tuple[dist.ProcessGroup, list[tuple[FP8ParamState, int]]]] = {}
     param_groups = (
         group
@@ -251,7 +253,11 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
             local.fsdp_pre_all_gather = state.pre_all_gather
             local.fsdp_post_all_gather = state.post_all_gather
             fsdp_param._init_extensions()
-            if gather_pack and len(shape) == 2 and N % (size * BLOCK) == K % 16 == 0:
+            if (
+                len(shape) == 2
+                and K % 16 == 0
+                and (padded_gather_pack or (gather_pack and N % (size * BLOCK) == 0))
+            ):
                 dense_states[fsdp_param] = state
         if dense_states and param_group._all_gather_output_fn is _default_all_gather_output_fn:
             param_group._all_gather_output_fn = partial(copy_out_fp8_gather, states=dense_states)
