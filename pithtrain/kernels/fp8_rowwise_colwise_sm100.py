@@ -95,7 +95,7 @@ def make_quant(K: int):
     is_ragged = K % BLOCK != 0
 
     def x_offset(row0, col0, i, sub):
-        return txl.cast((row0 + 2 * i) * K + col0 + sub * vec_width, "int64")
+        return txl.Cast("int64", (row0 + 2 * i) * K + col0 + sub * vec_width)
 
     def load_tile(x, row0, col0):
         """
@@ -164,7 +164,7 @@ def make_quant(K: int):
             row_rcp_bf16 = rcp_bf16(row_scale_bits)
             txl.assign(row_rcp[i], txl.bitwise_or(row_rcp_bf16, txl.shift_left(row_rcp_bf16, u32(16))))
             with txl.if_(col_slot == 0), txl.then_():
-                txl.ptx.st.global_.b32(scale_rowwise.ptr_to([txl.cast((row0 + 2 * i) * num_col_blocks + col_block, "int64")]), row_scale_bits)
+                txl.ptx.st.global_.b32(scale_rowwise.ptr_to([txl.Cast("int64", (row0 + 2 * i) * num_col_blocks + col_block)]), row_scale_bits)
         return row_rcp
 
     def compute_col_scales(col_amax, s_col_amax, scale_colwise, tidx, row_block, col0, col_slot):
@@ -192,9 +192,9 @@ def make_quant(K: int):
             for elem in range(8):
                 if is_ragged or K % 8 != 0:
                     with txl.if_(col0 + elem < K), txl.then_():
-                        txl.ptx.st.global_.b32(scale_colwise.ptr_to([txl.cast(scale_start + elem, "int64")]), col_scale_bits[elem])
+                        txl.ptx.st.global_.b32(scale_colwise.ptr_to([txl.Cast("int64", scale_start + elem)]), col_scale_bits[elem])
                 else:
-                    txl.ptx.st.global_.b32(scale_colwise.ptr_to([txl.cast(scale_start + elem, "int64")]), col_scale_bits[elem])
+                    txl.ptx.st.global_.b32(scale_colwise.ptr_to([txl.Cast("int64", scale_start + elem)]), col_scale_bits[elem])
         return col_rcp
 
     def quantize_and_store(words, row_rcp, col_rcp, out_rowwise, out_colwise, row0, col0):
@@ -220,7 +220,7 @@ def make_quant(K: int):
                         out_word = out_lo if elem < 4 else out_hi
                         out_byte = txl.cast(txl.bitwise_and(txl.shift_right(out_word, u32(8 * (elem % 4))), u32(0xFF)), "uint8")
                         with txl.if_(col0 + elem < K), txl.then_():
-                            txl.ptx.st.global_.b8(out.ptr_to([txl.cast((row0 + 2 * i) * K + col0 + elem, "int64")]), out_byte)
+                            txl.ptx.st.global_.b8(out.ptr_to([txl.Cast("int64", (row0 + 2 * i) * K + col0 + elem)]), out_byte)
 
     @txl.kernel()
     def quant(x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), out_rowwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_rowwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), out_colwise: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_colwise: txl.Tensor((txl.int64(),), txl.f32, data_alignment=1), num_row_blocks: txl.int32):
@@ -270,7 +270,7 @@ def make_quant_v8(K: int):
     is_ragged = K % BLOCK != 0
 
     def x_offset(row0, col0, i):
-        return txl.cast((row0 + 4 * i) * K + col0, "int64")
+        return txl.Cast("int64", (row0 + 4 * i) * K + col0)
 
     def guard_cols(col0, body):
         if is_ragged:
@@ -299,10 +299,10 @@ def make_quant_v8(K: int):
         with txl.if_((prefetch_dist > 0) & (prefetch_tile < num_row_blocks * num_col_blocks)), txl.then_():
             prefetch_row_block, prefetch_col_block = prefetch_tile // num_col_blocks, prefetch_tile % num_col_blocks
             if is_ragged:
-                num_bytes = txl.cast(txl.min(K - prefetch_col_block * BLOCK, BLOCK) * 2, "uint32")
+                num_bytes = txl.Cast("uint32", txl.min(K - prefetch_col_block * BLOCK, BLOCK) * 2)
             else:
                 num_bytes = u32(BLOCK * 2)
-            txl.ptx["cp.async.bulk.prefetch.L2.global"](x.ptr_to([txl.cast((prefetch_row_block * BLOCK + tidx) * K + prefetch_col_block * BLOCK, "int64")]), num_bytes)
+            txl.ptx["cp.async.bulk.prefetch.L2.global"](x.ptr_to([txl.Cast("int64", (prefetch_row_block * BLOCK + tidx) * K + prefetch_col_block * BLOCK)]), num_bytes)
 
     def reduce_warp_col_amax(words, s_col_partial, warp, col_slot, row_slot):
         """
@@ -339,7 +339,7 @@ def make_quant_v8(K: int):
             row_rcp_bf16 = rcp_bf16(row_scale_bits)
             txl.assign(row_rcp[i], txl.bitwise_or(row_rcp_bf16, txl.shift_left(row_rcp_bf16, u32(16))))
             with txl.if_(col_slot == 0), txl.then_():
-                txl.ptx.st.global_.b32(scale_rowwise.ptr_to([txl.cast((row0 + 4 * i) * num_col_blocks + col_block, "int64")]), row_scale_bits)
+                txl.ptx.st.global_.b32(scale_rowwise.ptr_to([txl.Cast("int64", (row0 + 4 * i) * num_col_blocks + col_block)]), row_scale_bits)
         return row_rcp
 
     def compute_col_scales(s_col_partial, s_col_rcp, scale_colwise, tidx, row_block, col_block):
@@ -358,7 +358,7 @@ def make_quant_v8(K: int):
             txl.ptx["st.shared.b32"](s_col_rcp.ptr_to([tidx]), txl.bitwise_or(rcp_bf16(lo_bits), txl.shift_left(rcp_bf16(hi_bits), u32(16))))
             col_idx = col_block * BLOCK + tidx * 2
             def store_col_scales():
-                txl.ptx.st.global_.v2.b32(scale_colwise.ptr_to([txl.cast(row_block * K + col_idx, "int64")]), lo_bits, hi_bits)
+                txl.ptx.st.global_.v2.b32(scale_colwise.ptr_to([txl.Cast("int64", row_block * K + col_idx)]), lo_bits, hi_bits)
             if is_ragged:
                 with txl.if_(col_idx < K), txl.then_():
                     store_col_scales()

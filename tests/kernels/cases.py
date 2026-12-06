@@ -769,8 +769,13 @@ def shapes_of(model: Model) -> list[str]:
 
 
 def families_of(model: Model) -> list[str]:
-    shapes = shapes_of(model)
-    return [family for family, meta in FAMILIES.items() if set(meta["shapes"]) & set(shapes)]
+    shapes = set(shapes_of(model))
+    return [
+        family
+        for family, meta in FAMILIES.items()
+        if shapes.intersection(meta["shapes"])
+        and (family != "delta_matching" or model.model_type == "qwen3_5_text")
+    ]
 
 
 def model_cases(model: Model) -> list[dict]:
@@ -782,8 +787,8 @@ def model_cases(model: Model) -> list[dict]:
         elif shape != "causal_conv1d":
             per_shape[shape] = GENERATORS[shape](model, meshes)
     cases = []
-    for family, meta in FAMILIES.items():
-        for shape in meta["shapes"]:
+    for family in families_of(model):
+        for shape in FAMILIES[family]["shapes"]:
             for label, case in per_shape.get(shape, {}).items():
                 row = dict(id=f"{family}/{model.name}/{label}", family=family, model=model.name, axes=case["axes"], meshes=case["meshes"])  # fmt: skip
                 if "weight" in case:

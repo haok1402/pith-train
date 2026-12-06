@@ -46,7 +46,6 @@ Raw logs and source snapshots are under `workspace/dense/`. The sweep matrix and
 
 ## Known issues
 
-- The DM FA4 build produced a BF16 NaN in an earlier run. Keep BF16 on the released package, including correctness checks. The single-node launcher selects the Python import path per precision.
 - The preliminary 27B BF16 probe `9668845` measured 36.04 s for step 7, with 20.02 s median device idle and about 18.71 s idle overlapping `cudaMalloc`/`cudaFree`. Exposed FSDP was 4.99 s. It peaked at 177.40 GiB allocated and 180.90 GiB reserved. The tuned capture is queued to measure the remaining loss against the historical 45.6% H200 MFU.
 - Inode quotas can be exhausted by many small compiler cache files. Keep caches and job scratch in the owned worktree. Check inode and byte quotas separately, and clean only disposable files created by your session.
 - The local launchers redirect JIT caches under the working directory to avoid account-wide cache writes. H200 commit `d34d100` also adds an XDG cache override for the SM90 FP8 extension. Treat this WIP workaround as a cleanup item for the curated stack.

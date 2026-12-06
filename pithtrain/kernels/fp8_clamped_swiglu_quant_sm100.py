@@ -221,7 +221,7 @@ def e8m0_pair(word):
     """
     e8m0_x2 = txl.local_scalar("uint16")
     txl.ptx.cvt.rp.satfinite.ue8m0x2.f32(e8m0_x2, scale_ratio(hi_f32(word)), scale_ratio(lo_f32(word)))
-    return txl.cast(e8m0_x2, "uint32")
+    return txl.Cast("uint32", e8m0_x2)
 
 
 def e8m0_to_scale(e8m0):
@@ -244,7 +244,7 @@ def quantize_fp8x4(word0, word1, rcp0, rcp1):
         scaled = ptx_u32("mul.rn.bf16x2", word, rcp)
         pair = txl.local_scalar("uint16")
         txl.ptx.cvt.rn.satfinite.e4m3x2.bf16x2(pair, scaled)
-        fp8_pairs.append(txl.cast(pair, "uint32"))
+        fp8_pairs.append(txl.Cast("uint32", pair))
     return txl.bitwise_or(fp8_pairs[0], txl.shift_left(fp8_pairs[1], txl.uint32(16)))
 
 
@@ -380,22 +380,22 @@ def compile_tile_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
 
             def load_rows():
                 for i in range(8):
-                    row64 = txl.cast(row0 + row_group + 16 * i, "int64")
+                    row64 = txl.Cast("int64", row0 + row_group + 16 * i)
                     zero_words([in_words[8 * i + k] for k in range(8)] + [grad_words[2 * i], grad_words[2 * i + 1]])
                     if is_bwd:
                         def load_lo(i=i, row64=row64):
-                            txl.ptx.ld.global_.nc.v2.b32(in_words[8 * i], in_words[8 * i + 1], gu.ptr_to([row64 * (2 * N) + txl.cast(col0, "int64")]))
-                            txl.ptx.ld.global_.nc.b32(grad_words[2 * i], dh.ptr_to([row64 * N + txl.cast(txl.truncdiv(col0, txl.int32(2)), "int64")]))
+                            txl.ptx.ld.global_.nc.v2.b32(in_words[8 * i], in_words[8 * i + 1], gu.ptr_to([row64 * (2 * N) + txl.Cast("int64", col0)]))
+                            txl.ptx.ld.global_.nc.b32(grad_words[2 * i], dh.ptr_to([row64 * N + txl.Cast("int64", txl.truncdiv(col0, txl.int32(2)))]))
 
                         def load_hi(i=i, row64=row64):
-                            txl.ptx.ld.global_.nc.v2.b32(in_words[8 * i + 2], in_words[8 * i + 3], gu.ptr_to([row64 * (2 * N) + txl.cast(col0 + 4, "int64")]))
-                            txl.ptx.ld.global_.nc.b32(grad_words[2 * i + 1], dh.ptr_to([row64 * N + txl.cast(txl.truncdiv(col0, txl.int32(2)) + 2, "int64")]))
+                            txl.ptx.ld.global_.nc.v2.b32(in_words[8 * i + 2], in_words[8 * i + 3], gu.ptr_to([row64 * (2 * N) + txl.Cast("int64", col0 + 4)]))
+                            txl.ptx.ld.global_.nc.b32(grad_words[2 * i + 1], dh.ptr_to([row64 * N + txl.Cast("int64", txl.truncdiv(col0, txl.int32(2)) + 2)]))
                     else:
                         def load_lo(i=i, row64=row64):
-                            txl.ptx.ld.global_.nc.v4.b32(in_words[8 * i], in_words[8 * i + 1], in_words[8 * i + 2], in_words[8 * i + 3], gu.ptr_to([row64 * (2 * N) + txl.cast(2 * col0, "int64")]))
+                            txl.ptx.ld.global_.nc.v4.b32(in_words[8 * i], in_words[8 * i + 1], in_words[8 * i + 2], in_words[8 * i + 3], gu.ptr_to([row64 * (2 * N) + txl.Cast("int64", 2 * col0)]))
 
                         def load_hi(i=i, row64=row64):
-                            txl.ptx.ld.global_.nc.v4.b32(in_words[8 * i + 4], in_words[8 * i + 5], in_words[8 * i + 6], in_words[8 * i + 7], gu.ptr_to([row64 * (2 * N) + txl.cast(2 * col0 + 8, "int64")]))
+                            txl.ptx.ld.global_.nc.v4.b32(in_words[8 * i + 4], in_words[8 * i + 5], in_words[8 * i + 6], in_words[8 * i + 7], gu.ptr_to([row64 * (2 * N) + txl.Cast("int64", 2 * col0 + 8)]))
                     run_guarded(lo_ok, load_lo)
                     run_guarded(hi_ok, load_hi)
 
@@ -409,22 +409,22 @@ def compile_tile_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 with txl.while_(group_base < num_groups):
                     txl.assign(group_end, row0 + 1)
                     with txl.if_(group_base + lane < num_groups), txl.then_():
-                        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.cast(group_base + lane, "int64")]))
+                        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.Cast("int64", group_base + lane)]))
                     txl.ptx.vote_sync.ballot.b32(ballot, txl.ptx.pred(group_end <= row0), txl.uint32(FULL_MASK))
-                    txl.assign(group_idx, group_idx + txl.cast(txl.popcount(ballot), "int32"))
+                    txl.assign(group_idx, group_idx + txl.Cast("int32", txl.popcount(ballot)))
                     txl.assign(group_base, group_base + 32)
                 with txl.if_(group_idx > num_groups - 1), txl.then_():
                     txl.assign(group_idx, num_groups - 1)
 
             def load_bias():
                 zero_words([bias_words[k] for k in range(8)])
-                group64 = txl.cast(group_idx, "int64")
+                group64 = txl.Cast("int64", group_idx)
                 if is_bwd:
-                    run_guarded(lo_ok, lambda: txl.ptx.ld.global_.nc.v2.b32(bias_words[0], bias_words[1], bias.ptr_to([group64 * (2 * N) + txl.cast(col0, "int64")])))
-                    run_guarded(hi_ok, lambda: txl.ptx.ld.global_.nc.v2.b32(bias_words[2], bias_words[3], bias.ptr_to([group64 * (2 * N) + txl.cast(col0 + 4, "int64")])))
+                    run_guarded(lo_ok, lambda: txl.ptx.ld.global_.nc.v2.b32(bias_words[0], bias_words[1], bias.ptr_to([group64 * (2 * N) + txl.Cast("int64", col0)])))
+                    run_guarded(hi_ok, lambda: txl.ptx.ld.global_.nc.v2.b32(bias_words[2], bias_words[3], bias.ptr_to([group64 * (2 * N) + txl.Cast("int64", col0 + 4)])))
                 else:
-                    run_guarded(lo_ok, lambda: txl.ptx.ld.global_.nc.v4.b32(bias_words[0], bias_words[1], bias_words[2], bias_words[3], bias.ptr_to([group64 * (2 * N) + txl.cast(2 * col0, "int64")])))
-                    run_guarded(hi_ok, lambda: txl.ptx.ld.global_.nc.v4.b32(bias_words[4], bias_words[5], bias_words[6], bias_words[7], bias.ptr_to([group64 * (2 * N) + txl.cast(2 * col0 + 8, "int64")])))
+                    run_guarded(lo_ok, lambda: txl.ptx.ld.global_.nc.v4.b32(bias_words[0], bias_words[1], bias_words[2], bias_words[3], bias.ptr_to([group64 * (2 * N) + txl.Cast("int64", 2 * col0)])))
+                    run_guarded(hi_ok, lambda: txl.ptx.ld.global_.nc.v4.b32(bias_words[4], bias_words[5], bias_words[6], bias_words[7], bias.ptr_to([group64 * (2 * N) + txl.Cast("int64", 2 * col0 + 8)])))
 
             def compute_rows():
                 for i in range(8):
@@ -446,7 +446,7 @@ def compile_tile_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                             txl.ptx.mov.b32(out_words[4 * i + 3], txl.uint32(0))
 
             def store_row8(dst, row, word0, word1):
-                offset = txl.cast(row, "int64") * C + txl.cast(col0, "int64")
+                offset = txl.Cast("int64", row) * C + txl.Cast("int64", col0)
                 if not is_tail:
                     if C % 8 == 0:
                         txl.ptx.st.global_.v2.b32(dst.ptr_to([offset]), word0, word1)
@@ -479,7 +479,7 @@ def compile_tile_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                         i = 2 * row_pair + half
                         row = row0 + row_group + 16 * i
                         with txl.if_(col_group == 0), txl.then_():
-                            txl.ptx.st.global_.f32(x_scale.ptr_to([txl.cast(row, "int64") * num_col_tiles + txl.cast(col_tile, "int64")]), e8m0_to_scale(row_e8m0))
+                            txl.ptx.st.global_.f32(x_scale.ptr_to([txl.Cast("int64", row) * num_col_tiles + txl.Cast("int64", col_tile)]), e8m0_to_scale(row_e8m0))
                         rcp = e8m0_to_rcp_bf16(row_e8m0)
                         rcp_x2 = txl.bitwise_or(rcp, txl.shift_left(rcp, txl.uint32(16)))
                         store_row8(x_fp8, row, quantize_fp8x4(out_words[4 * i], out_words[4 * i + 1], rcp_x2, rcp_x2), quantize_fp8x4(out_words[4 * i + 2], out_words[4 * i + 3], rcp_x2, rcp_x2))
@@ -512,10 +512,10 @@ def compile_tile_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                     if is_tail:
                         for j in range(8):
                             with txl.if_(col0 + j < C), txl.then_():
-                                txl.ptx.st.global_.f32(x_ch_scale.ptr_to([txl.cast(row_block, "int64") * C + txl.cast(col0 + j, "int64")]), col_scale[j])
+                                txl.ptx.st.global_.f32(x_ch_scale.ptr_to([txl.Cast("int64", row_block) * C + txl.Cast("int64", col0 + j)]), col_scale[j])
                     else:
                         for j in range(0, 8, 4):
-                            txl.ptx.st.global_.v4.f32(x_ch_scale.ptr_to([txl.cast(row_block, "int64") * C + txl.cast(col0 + j, "int64")]), col_scale[j], col_scale[j + 1], col_scale[j + 2], col_scale[j + 3])
+                            txl.ptx.st.global_.v4.f32(x_ch_scale.ptr_to([txl.Cast("int64", row_block) * C + txl.Cast("int64", col0 + j)]), col_scale[j], col_scale[j + 1], col_scale[j + 2], col_scale[j + 3])
                 for i in range(8):
                     row = row0 + row_group + 16 * i
                     store_row8(x_ch, row, quantize_fp8x4(out_words[4 * i], out_words[4 * i + 1], col_rcp[0], col_rcp[1]), quantize_fp8x4(out_words[4 * i + 2], out_words[4 * i + 3], col_rcp[2], col_rcp[3]))
@@ -548,10 +548,10 @@ def compile_tile_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                     if is_tail:
                         for j in range(8):
                             with txl.if_(col0 + j < C), txl.then_():
-                                txl.ptx.st.global_.f32(partial.ptr_to([txl.cast(row_block, "int64") * C + txl.cast(col0 + j, "int64")]), acc_colsum[j])
+                                txl.ptx.st.global_.f32(partial.ptr_to([txl.Cast("int64", row_block) * C + txl.Cast("int64", col0 + j)]), acc_colsum[j])
                     else:
                         for j in range(0, 8, 4):
-                            txl.ptx.st.global_.v4.f32(partial.ptr_to([txl.cast(row_block, "int64") * C + txl.cast(col0 + j, "int64")]), acc_colsum[j], acc_colsum[j + 1], acc_colsum[j + 2], acc_colsum[j + 3])
+                            txl.ptx.st.global_.v4.f32(partial.ptr_to([txl.Cast("int64", row_block) * C + txl.Cast("int64", col0 + j)]), acc_colsum[j], acc_colsum[j + 1], acc_colsum[j + 2], acc_colsum[j + 3])
 
             load_rows()
             find_group()
@@ -591,8 +591,8 @@ def compile_segsum_kernel(C: int):
         col = txl.truncmod(cta, txl.int32(num_col_blocks)) * 128 + tidx
         group_start, group_end = txl.local_scalar("int32", init=txl.int32(0)), txl.local_scalar("int32")
         with txl.if_(group_idx > 0), txl.then_():
-            txl.ptx.ld.global_.nc.b32(group_start, offs.ptr_to([txl.cast(group_idx - 1, "int64")]))
-        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.cast(group_idx, "int64")]))
+            txl.ptx.ld.global_.nc.b32(group_start, offs.ptr_to([txl.Cast("int64", group_idx - 1)]))
+        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.Cast("int64", group_idx)]))
         acc_sum = txl.local_scalar("float32", init=txl.float32(0.0))
         block_idx = txl.local_scalar("int32", init=txl.truncdiv(group_start, txl.int32(128)))
         with txl.if_(col < C), txl.then_():
@@ -602,13 +602,13 @@ def compile_segsum_kernel(C: int):
                 for unroll_idx in range(32):
                     txl.ptx.mov.b32(block_sums[unroll_idx], txl.float32(0.0))
                     with txl.if_(block_idx + unroll_idx < block_end), txl.then_():
-                        txl.ptx.ld.global_.f32(block_sums[unroll_idx], partial.ptr_to([txl.cast(block_idx + unroll_idx, "int64") * C + txl.cast(col, "int64")]))
+                        txl.ptx.ld.global_.f32(block_sums[unroll_idx], partial.ptr_to([txl.Cast("int64", block_idx + unroll_idx) * C + txl.Cast("int64", col)]))
                 for unroll_idx in range(32):
                     txl.assign(acc_sum, ptx_f32("add.rn.f32", acc_sum, block_sums[unroll_idx]))
                 txl.assign(block_idx, block_idx + 32)
             sum_bf16 = txl.local_scalar("uint16")
             txl.ptx.cvt.rn.bf16.f32(sum_bf16, acc_sum)
-            txl.ptx.st.global_.b16(out.ptr_to([txl.cast(group_idx, "int64") * C + txl.cast(col, "int64")]), sum_bf16)
+            txl.ptx.st.global_.b16(out.ptr_to([txl.Cast("int64", group_idx) * C + txl.Cast("int64", col)]), sum_bf16)
 
     return compile_kernel(segsum)
 
@@ -639,8 +639,8 @@ def compile_segsum_split_kernel(C: int):
         s_run_sums = smem.alloc([8 * 128], txl.f32, align=16)
         group_start, group_end = txl.local_scalar("int32", init=txl.int32(0)), txl.local_scalar("int32")
         with txl.if_(group_idx > 0), txl.then_():
-            txl.ptx.ld.global_.nc.b32(group_start, offs.ptr_to([txl.cast(group_idx - 1, "int64")]))
-        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.cast(group_idx, "int64")]))
+            txl.ptx.ld.global_.nc.b32(group_start, offs.ptr_to([txl.Cast("int64", group_idx - 1)]))
+        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.Cast("int64", group_idx)]))
         block_start = txl.truncdiv(group_start, txl.int32(128))
         num_blocks = txl.truncdiv(group_end, txl.int32(128)) - block_start
         run_start = txl.local_scalar("int32", init=block_start + txl.truncdiv(num_blocks * warp, txl.int32(8)))
@@ -655,7 +655,7 @@ def compile_segsum_split_kernel(C: int):
                     for j in range(4):
                         txl.ptx.mov.b32(block_sums[4 * unroll_idx + j], txl.float32(0.0))
                     with txl.if_(run_start + unroll_idx < run_end), txl.then_():
-                        txl.ptx.ld.global_.nc.v4.f32(block_sums[4 * unroll_idx], block_sums[4 * unroll_idx + 1], block_sums[4 * unroll_idx + 2], block_sums[4 * unroll_idx + 3], partial.ptr_to([txl.cast(run_start + unroll_idx, "int64") * C + txl.cast(col, "int64")]))
+                        txl.ptx.ld.global_.nc.v4.f32(block_sums[4 * unroll_idx], block_sums[4 * unroll_idx + 1], block_sums[4 * unroll_idx + 2], block_sums[4 * unroll_idx + 3], partial.ptr_to([txl.Cast("int64", run_start + unroll_idx) * C + txl.Cast("int64", col)]))
                 for unroll_idx in range(SEG_UNROLL):
                     for j in range(4):
                         txl.assign(acc_sum[j], ptx_f32("add.rn.f32", acc_sum[j], block_sums[4 * unroll_idx + j]))
@@ -672,7 +672,7 @@ def compile_segsum_split_kernel(C: int):
                     txl.assign(col_sum, ptx_f32("add.rn.f32", col_sum, run_sum))
                 sum_bf16 = txl.local_scalar("uint16")
                 txl.ptx.cvt.rn.bf16.f32(sum_bf16, col_sum)
-                txl.ptx.st.global_.b16(out.ptr_to([txl.cast(group_idx, "int64") * C + txl.cast(out_col, "int64")]), sum_bf16)
+                txl.ptx.st.global_.b16(out.ptr_to([txl.Cast("int64", group_idx) * C + txl.Cast("int64", out_col)]), sum_bf16)
 
     return compile_kernel(segsum4)
 
@@ -695,8 +695,8 @@ def compile_segsum_warp_kernel(C: int):
         col = txl.truncmod(cta, txl.int32(num_col_blocks)) * 128 + lane * 4
         group_start, group_end = txl.local_scalar("int32", init=txl.int32(0)), txl.local_scalar("int32")
         with txl.if_(group_idx > 0), txl.then_():
-            txl.ptx.ld.global_.nc.b32(group_start, offs.ptr_to([txl.cast(group_idx - 1, "int64")]))
-        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.cast(group_idx, "int64")]))
+            txl.ptx.ld.global_.nc.b32(group_start, offs.ptr_to([txl.Cast("int64", group_idx - 1)]))
+        txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.Cast("int64", group_idx)]))
         block_idx = txl.local_scalar("int32", init=txl.truncdiv(group_start, txl.int32(128)))
         block_end = txl.truncdiv(group_end, txl.int32(128))
         acc_sum = txl.alloc_local([4], "float32")
@@ -709,7 +709,7 @@ def compile_segsum_warp_kernel(C: int):
                     for j in range(4):
                         txl.ptx.mov.b32(block_sums[4 * unroll_idx + j], txl.float32(0.0))
                     with txl.if_(block_idx + unroll_idx < block_end), txl.then_():
-                        txl.ptx.ld.global_.nc.v4.f32(block_sums[4 * unroll_idx], block_sums[4 * unroll_idx + 1], block_sums[4 * unroll_idx + 2], block_sums[4 * unroll_idx + 3], partial.ptr_to([txl.cast(block_idx + unroll_idx, "int64") * C + txl.cast(col, "int64")]))
+                        txl.ptx.ld.global_.nc.v4.f32(block_sums[4 * unroll_idx], block_sums[4 * unroll_idx + 1], block_sums[4 * unroll_idx + 2], block_sums[4 * unroll_idx + 3], partial.ptr_to([txl.Cast("int64", block_idx + unroll_idx) * C + txl.Cast("int64", col)]))
                 for unroll_idx in range(SEG_UNROLL):
                     for j in range(4):
                         txl.assign(acc_sum[j], ptx_f32("add.rn.f32", acc_sum[j], block_sums[4 * unroll_idx + j]))
@@ -717,7 +717,7 @@ def compile_segsum_warp_kernel(C: int):
             sums_bf16 = txl.alloc_local([4], "uint16")
             for j in range(4):
                 txl.ptx.cvt.rn.bf16.f32(sums_bf16[j], acc_sum[j])
-            txl.ptx.st.global_.v4.b16(out.ptr_to([txl.cast(group_idx, "int64") * C + txl.cast(col, "int64")]), sums_bf16[0], sums_bf16[1], sums_bf16[2], sums_bf16[3])
+            txl.ptx.st.global_.v4.b16(out.ptr_to([txl.Cast("int64", group_idx) * C + txl.Cast("int64", col)]), sums_bf16[0], sums_bf16[1], sums_bf16[2], sums_bf16[3])
 
     return compile_kernel(segsum1)
 
@@ -759,7 +759,7 @@ def fold_dbias(partial, out, s_offs, s_run_sums, num_groups, seg_mode, part_idx,
                     for j in range(4):
                         txl.ptx.mov.b32(block_sums[4 * unroll_idx + j], txl.float32(0.0))
                     with txl.if_(block_idx + unroll_idx < block_end), txl.then_():
-                        txl.ptx["ld.relaxed.gpu.global.v4.f32"](block_sums[4 * unroll_idx], block_sums[4 * unroll_idx + 1], block_sums[4 * unroll_idx + 2], block_sums[4 * unroll_idx + 3], partial.ptr_to([txl.cast(block_idx + unroll_idx, "int64") * C + txl.cast(col, "int64")]))
+                        txl.ptx["ld.relaxed.gpu.global.v4.f32"](block_sums[4 * unroll_idx], block_sums[4 * unroll_idx + 1], block_sums[4 * unroll_idx + 2], block_sums[4 * unroll_idx + 3], partial.ptr_to([txl.Cast("int64", block_idx + unroll_idx) * C + txl.Cast("int64", col)]))
                 for unroll_idx in range(SEG_UNROLL):
                     for j in range(4):
                         txl.assign(acc_sum[j], ptx_f32("add.rn.f32", acc_sum[j], block_sums[4 * unroll_idx + j]))
@@ -802,7 +802,7 @@ def fold_dbias(partial, out, s_offs, s_run_sums, num_groups, seg_mode, part_idx,
                             txl.assign(col_sum, ptx_f32("add.rn.f32", col_sum, run_sum))
                         sum_bf16 = txl.local_scalar("uint16")
                         txl.ptx.cvt.rn.bf16.f32(sum_bf16, col_sum)
-                        txl.ptx.st.global_.b16(out.ptr_to([txl.cast(group_idx, "int64") * C + txl.cast(out_col, "int64")]), sum_bf16)
+                        txl.ptx.st.global_.b16(out.ptr_to([txl.Cast("int64", group_idx) * C + txl.Cast("int64", out_col)]), sum_bf16)
                 txl.assign(is_first_chunk, txl.int32(0))
                 txl.assign(chunk_idx, chunk_idx + num_parts)
         with txl.else_():
@@ -818,7 +818,7 @@ def fold_dbias(partial, out, s_offs, s_run_sums, num_groups, seg_mode, part_idx,
                     sums_bf16 = txl.alloc_local([4], "uint16")
                     for j in range(4):
                         txl.ptx.cvt.rn.bf16.f32(sums_bf16[j], acc_sum[j])
-                    txl.ptx.st.global_.v4.b16(out.ptr_to([txl.cast(group_idx, "int64") * C + txl.cast(col, "int64")]), sums_bf16[0], sums_bf16[1], sums_bf16[2], sums_bf16[3])
+                    txl.ptx.st.global_.v4.b16(out.ptr_to([txl.Cast("int64", group_idx) * C + txl.Cast("int64", col)]), sums_bf16[0], sums_bf16[1], sums_bf16[2], sums_bf16[3])
                 txl.assign(chunk_idx, chunk_idx + num_parts * 8)
 
 
@@ -942,7 +942,7 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 group_idx = step_idx * (CTA_WARPS * 32) + tidx
                 with txl.if_(group_idx < num_groups), txl.then_():
                     group_end = txl.local_scalar("int32")
-                    txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.cast(group_idx, "int64")]))
+                    txl.ptx.ld.global_.nc.b32(group_end, offs.ptr_to([txl.Cast("int64", group_idx)]))
                     txl.ptx.st.shared.b32(s_offs.ptr_to([group_idx]), group_end)
             txl.ptx.fence.proxy.async_.shared__cta()
             txl.ptx.bar.sync(txl.uint32(0), txl.uint32(CTA_WARPS * 32))
@@ -967,7 +967,7 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 with txl.if_(group_base + lane < num_groups), txl.then_():
                     txl.ptx.ld.shared.b32(group_end, s_offs.ptr_to([group_base + lane]))
                 txl.ptx.vote_sync.ballot.b32(ballot, txl.ptx.pred(group_end <= row0), txl.uint32(FULL_MASK))
-                num_ended = txl.local_scalar("int32", init=txl.cast(txl.popcount(ballot), "int32"))
+                num_ended = txl.local_scalar("int32", init=txl.Cast("int32", txl.popcount(ballot)))
                 txl.assign(group_idx, group_idx + num_ended)
                 txl.assign(group_base, group_base + 32)
                 txl.assign(is_scanning, txl.int32(0))
@@ -1003,7 +1003,7 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
         def fetch_next_tile():
             ticket = txl.local_scalar("uint32")
             txl.ptx.atom.global_.add.u32(ticket, sched.ptr_to([0]), txl.uint32(1))
-            txl.assign(next_tile, 2 * num_ctas + txl.cast(ticket, "int32"))
+            txl.assign(next_tile, 2 * num_ctas + txl.Cast("int32", ticket))
 
         def issue_tile(local_idx, is_first=False):
             """
@@ -1041,31 +1041,31 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                     if not USE_SPLIT_ARRIVAL:
                         txl.ptx.mbarrier.arrive.expect_tx.shared.b64(full_addr, txl.uint32(STAGE))
                         if is_bwd:
-                            txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base]), txl.address_of(gu_map), txl.cast(gu_col, "int32"), txl.cast(row0, "int32"), full_addr, txl.uint64(POLICY_EVICT_LAST))
+                            txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base]), txl.address_of(gu_map), txl.Cast("int32", gu_col), txl.Cast("int32", row0), full_addr, txl.uint64(POLICY_EVICT_LAST))
                         else:
-                            txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base]), txl.address_of(gu_map), txl.cast(gu_col, "int32"), txl.cast(row0, "int32"), full_addr, txl.uint64(POLICY_EVICT_FIRST))
+                            txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base]), txl.address_of(gu_map), txl.Cast("int32", gu_col), txl.Cast("int32", row0), full_addr, txl.uint64(POLICY_EVICT_FIRST))
                         if is_bwd:
-                            txl.ptx[TMA_2D_HINT](dh_stage.ptr_to(0, 0), txl.address_of(dh_map), txl.cast(col_tile * (BLOCK // 2), "int32"), txl.cast(row0, "int32"), full_addr, txl.uint64(POLICY_EVICT_LAST))
-                        txl.ptx[TMA_2D](s_ring.ptr_to([stage_base + BLOCK * GU_ROW]), txl.address_of(bias_map), txl.cast(gu_col, "int32"), txl.cast(group_idx, "int32"), full_addr)
+                            txl.ptx[TMA_2D_HINT](dh_stage.ptr_to(0, 0), txl.address_of(dh_map), txl.Cast("int32", col_tile * (BLOCK // 2)), txl.Cast("int32", row0), full_addr, txl.uint64(POLICY_EVICT_LAST))
+                        txl.ptx[TMA_2D](s_ring.ptr_to([stage_base + BLOCK * GU_ROW]), txl.address_of(bias_map), txl.Cast("int32", gu_col), txl.Cast("int32", group_idx), full_addr)
                     else:
                         full_bottom_addr = full_bar.buf.ptr_to([stages + stage])
                         HALF_ROWS = BLOCK // 2
                         txl.ptx.mbarrier.arrive.expect_tx.shared.b64(full_addr, txl.uint32(HALF_ROWS * (GU_ROW + DH_ROW) + BIAS_ROW))
                         txl.ptx.mbarrier.arrive.expect_tx.shared.b64(full_bottom_addr, txl.uint32(HALF_ROWS * (GU_ROW + DH_ROW)))
                         policy = txl.uint64(POLICY_EVICT_LAST if is_bwd else POLICY_EVICT_FIRST)
-                        txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base]), txl.address_of(gu_map), txl.cast(gu_col, "int32"), txl.cast(row0, "int32"), full_addr, policy)
+                        txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base]), txl.address_of(gu_map), txl.Cast("int32", gu_col), txl.Cast("int32", row0), full_addr, policy)
                         if is_bwd:
-                            txl.ptx[TMA_2D_HINT](dh_stage.ptr_to(0, 0), txl.address_of(dh_map), txl.cast(col_tile * (BLOCK // 2), "int32"), txl.cast(row0, "int32"), full_addr, txl.uint64(POLICY_EVICT_LAST))
-                        txl.ptx[TMA_2D](s_ring.ptr_to([stage_base + BLOCK * GU_ROW]), txl.address_of(bias_map), txl.cast(gu_col, "int32"), txl.cast(group_idx, "int32"), full_addr)
-                        txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base + HALF_ROWS * GU_ROW]), txl.address_of(gu_map), txl.cast(gu_col, "int32"), txl.cast(row0 + HALF_ROWS, "int32"), full_bottom_addr, policy)
+                            txl.ptx[TMA_2D_HINT](dh_stage.ptr_to(0, 0), txl.address_of(dh_map), txl.Cast("int32", col_tile * (BLOCK // 2)), txl.Cast("int32", row0), full_addr, txl.uint64(POLICY_EVICT_LAST))
+                        txl.ptx[TMA_2D](s_ring.ptr_to([stage_base + BLOCK * GU_ROW]), txl.address_of(bias_map), txl.Cast("int32", gu_col), txl.Cast("int32", group_idx), full_addr)
+                        txl.ptx[TMA_2D_HINT](s_ring.ptr_to([stage_base + HALF_ROWS * GU_ROW]), txl.address_of(gu_map), txl.Cast("int32", gu_col), txl.Cast("int32", row0 + HALF_ROWS), full_bottom_addr, policy)
                         if is_bwd:
-                            txl.ptx[TMA_2D_HINT](dh_stage.ptr_to(HALF_ROWS, 0), txl.address_of(dh_map), txl.cast(col_tile * (BLOCK // 2), "int32"), txl.cast(row0 + HALF_ROWS, "int32"), full_bottom_addr, txl.uint64(POLICY_EVICT_LAST))
+                            txl.ptx[TMA_2D_HINT](dh_stage.ptr_to(HALF_ROWS, 0), txl.address_of(dh_map), txl.Cast("int32", col_tile * (BLOCK // 2)), txl.Cast("int32", row0 + HALF_ROWS), full_bottom_addr, txl.uint64(POLICY_EVICT_LAST))
             if has_rowwise and not has_kmajor and not is_bwd and not (is_first and local_idx < stages - 1):
                 next_tile_idx, _ = locate_tile(local_idx + 1)
                 with txl.if_(txl.And(lane == 0, next_tile_idx < num_tiles)), txl.then_():
                     next_row_block = txl.truncdiv(next_tile_idx, txl.int32(num_col_tiles))
                     next_col_tile = next_tile_idx - next_row_block * num_col_tiles
-                    txl.ptx[TMA_PREFETCH_2D](txl.address_of(gu_map), txl.cast(next_col_tile * (BLOCK * 2), "int32"), txl.cast(next_row_block * BLOCK, "int32"))
+                    txl.ptx[TMA_PREFETCH_2D](txl.address_of(gu_map), txl.Cast("int32", next_col_tile * (BLOCK * 2)), txl.Cast("int32", next_row_block * BLOCK))
 
         with txl.if_(warp == 0), txl.then_():
             for local_idx in range(stages):
@@ -1105,8 +1105,8 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 # left as inline expressions: backward measured faster this way
                 row_block, col_tile = txl.truncdiv(tile_idx, txl.int32(num_col_tiles)), txl.truncmod(tile_idx, txl.int32(num_col_tiles))
                 row0 = row_block * BLOCK
-                out_row_base = txl.cast(row0 + row_group, "int64") * C
-                row_scale_base = txl.cast(col_tile, "int64") * num_rows + txl.cast(row0 + row_group, "int64")
+                out_row_base = txl.Cast("int64", row0 + row_group) * C
+                row_scale_base = txl.Cast("int64", col_tile) * num_rows + txl.Cast("int64", row0 + row_group)
             else:
                 # per-tile indices computed once in int32 (inlined, every int64 use re-expanded
                 # them into a 64-bit division)
@@ -1114,8 +1114,8 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 col_tile = txl.local_scalar("int32", init=tile_idx - row_block * num_col_tiles)
                 row0 = txl.local_scalar("int32", init=row_block * BLOCK)
                 # int64 bases of this thread's first output row and of its tile's row-scale run
-                out_row_base = txl.local_scalar("int64", init=txl.cast(row0 + row_group, "int64") * C)
-                row_scale_base = txl.local_scalar("int64", init=txl.cast(col_tile, "int64") * num_rows + txl.cast(row0 + row_group, "int64"))
+                out_row_base = txl.local_scalar("int64", init=txl.Cast("int64", row0 + row_group) * C)
+                row_scale_base = txl.local_scalar("int64", init=txl.Cast("int64", col_tile) * num_rows + txl.Cast("int64", row0 + row_group))
             stage = txl.truncmod(local_idx, txl.int32(stages))
             stage_base = stage * GU_STAGE
             dh_stage = s_dh_ring[stage] if is_bwd else None
@@ -1240,11 +1240,11 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                     if is_bwd:
                         with txl.if_(consumer_warp == 0):
                             with txl.then_():
-                                txl.ptx.bar.sync(txl.cast(consumer_bar, "uint32"), txl.uint32(CONSUMER_WARPS * 32))
+                                txl.ptx.bar.sync(txl.Cast("uint32", consumer_bar), txl.uint32(CONSUMER_WARPS * 32))
                             with txl.else_():
-                                txl.ptx.bar.arrive(txl.cast(consumer_bar, "uint32"), txl.uint32(CONSUMER_WARPS * 32))
+                                txl.ptx.bar.arrive(txl.Cast("uint32", consumer_bar), txl.uint32(CONSUMER_WARPS * 32))
                     else:
-                        txl.ptx.bar.sync(txl.cast(consumer_bar, "uint32"), txl.uint32(CONSUMER_WARPS * 32))
+                        txl.ptx.bar.sync(txl.Cast("uint32", consumer_bar), txl.uint32(CONSUMER_WARPS * 32))
                     with txl.if_(consumer_warp == 0), txl.then_():
                         with txl.if_(lane == 0), txl.then_():
                             txl.ptx.mbarrier.arrive.shared.b64(empty_bar.buf.ptr_to([stage]), txl.uint32(1))
@@ -1254,22 +1254,22 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                     offset = out_row_base + 16 * i * C
                     if not has_tail and not (USE_TAIL_SPLIT and has_kmajor):
                         if is_bwd:
-                            txl.ptx.st.global_.v2.b32(dst.ptr_to([offset + txl.cast(col_first, "int64")]), word0, word1)
+                            txl.ptx.st.global_.v2.b32(dst.ptr_to([offset + txl.Cast("int64", col_first)]), word0, word1)
                         else:
-                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.cast(col_first, "int64")]), word0)
-                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.cast(col_second, "int64")]), word1)
+                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.Cast("int64", col_first)]), word0)
+                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.Cast("int64", col_second)]), word1)
                     elif is_bwd:
                         with txl.if_(second_ok):
                             with txl.then_():
-                                txl.ptx.st.global_.v2.b32(dst.ptr_to([offset + txl.cast(col_first, "int64")]), word0, word1)
+                                txl.ptx.st.global_.v2.b32(dst.ptr_to([offset + txl.Cast("int64", col_first)]), word0, word1)
                             with txl.else_():
                                 with txl.if_(first_ok), txl.then_():
-                                    txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.cast(col_first, "int64")]), word0)
+                                    txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.Cast("int64", col_first)]), word0)
                     else:
                         with txl.if_(first_ok), txl.then_():
-                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.cast(col_first, "int64")]), word0)
+                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.Cast("int64", col_first)]), word0)
                         with txl.if_(second_ok), txl.then_():
-                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.cast(col_second, "int64")]), word1)
+                            txl.ptx.st.global_.b32(dst.ptr_to([offset + txl.Cast("int64", col_second)]), word1)
 
                 def quantize_rows():
                     for row_pair in range(ROWS_PER_THREAD // 2):
@@ -1312,9 +1312,9 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                         col_ok = col < C
                         if USE_TAIL_SPLIT:
                             # words col_group*4 + 0..1 hold the first-half channels (col_first), 2..3 the second
-                            col_ok = txl.And(col_ok, txl.Select(txl.truncmod(consumer_tidx, txl.int32(4)) < 2, txl.cast(owns_first, "int32"), txl.cast(owns_second, "int32")) == 1)
+                            col_ok = txl.And(col_ok, txl.Select(txl.truncmod(consumer_tidx, txl.int32(4)) < 2, txl.Cast("int32", owns_first), txl.Cast("int32", owns_second)) == 1)
                         with txl.if_(col_ok), txl.then_():
-                            txl.ptx.st.global_.v2.f32(x_ch_scale.ptr_to([txl.cast(row_block, "int64") * C + txl.cast(col, "int64")]), e8m0_to_scale(e8m0_lo), e8m0_to_scale(e8m0_hi))
+                            txl.ptx.st.global_.v2.f32(x_ch_scale.ptr_to([txl.Cast("int64", row_block) * C + txl.Cast("int64", col)]), e8m0_to_scale(e8m0_lo), e8m0_to_scale(e8m0_hi))
 
                 def store_block_sums():
                     """
@@ -1328,10 +1328,10 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                             txl.ptx.ld.shared.f32(peer_sum, s_colsum.ptr_to([colsum_slot_base + peer_warp * BLOCK + col_idx]))
                             txl.assign(acc_sum, ptx_f32("add.rn.f32", acc_sum, peer_sum))
                         with txl.if_(col_tile * BLOCK + col_idx < C), txl.then_():
-                            txl.ptx.st.global_.f32(partial.ptr_to([txl.cast(row_block, "int64") * C + txl.cast(col_tile * BLOCK + col_idx, "int64")]), acc_sum)
+                            txl.ptx.st.global_.f32(partial.ptr_to([txl.Cast("int64", row_block) * C + txl.Cast("int64", col_tile * BLOCK + col_idx)]), acc_sum)
 
                 def quantize_cols():
-                    txl.ptx.bar.sync(txl.cast(consumer_bar + 2, "uint32"), txl.uint32(CONSUMER_WARPS * 32))
+                    txl.ptx.bar.sync(txl.Cast("uint32", consumer_bar + 2), txl.uint32(CONSUMER_WARPS * 32))
                     col_rcp = txl.alloc_local([4], "uint32")
                     txl.ptx.ld.shared.v4.b32(col_rcp[0], col_rcp[1], col_rcp[2], col_rcp[3], s_col_rcp.ptr_to([slot_idx * 64 + col_group * 4]))
                     for i in range(ROWS_PER_THREAD):
@@ -1343,7 +1343,7 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                     quantize_rows()
                     # Orders the arrive-only warps' shared reduction stores before the
                     # column-amax and d_bias readers, and prevents barrier-generation overrun.
-                    txl.ptx.bar.sync(txl.cast(consumer_bar + 1, "uint32"), txl.uint32(CONSUMER_WARPS * 32))
+                    txl.ptx.bar.sync(txl.Cast("uint32", consumer_bar + 1), txl.uint32(CONSUMER_WARPS * 32))
                 if has_kmajor:
                     reduce_col_scales()
                 if is_bwd:
@@ -1376,7 +1376,7 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 num_chunks = num_groups * ((C + 127) // 128)
                 num_wanted = txl.local_scalar("int32", init=txl.Select(seg_mode == 1, num_chunks, txl.ceildiv(num_chunks, txl.int32(8))))
                 txl.assign(num_wanted, txl.Select(num_wanted < num_ctas, num_wanted, num_ctas))
-                is_participant = txl.local_scalar("uint32", init=txl.Select(txl.And(num_started == txl.cast(num_ctas, "uint32"), cta < num_wanted), txl.uint32(1), txl.uint32(0)))
+                is_participant = txl.local_scalar("uint32", init=txl.Select(txl.And(num_started == txl.Cast("uint32", num_ctas), cta < num_wanted), txl.uint32(1), txl.uint32(0)))
                 exit_word = txl.local_scalar("uint32")
                 txl.ptx.atom.acq_rel.gpu.global_.add.u32(exit_word, sched.ptr_to([1]), txl.uint32(1) + txl.shift_left(is_participant, txl.uint32(16)))
                 part_idx = txl.local_scalar("int32", init=txl.int32(-1))
@@ -1384,22 +1384,22 @@ def compile_pipe_kernel(N: int, is_bwd: bool, has_rowwise: bool, has_kmajor: boo
                 if is_bwd:
                     with txl.if_(is_participant == txl.uint32(1)):
                         with txl.then_():
-                            txl.assign(part_idx, txl.cast(txl.shift_right(exit_word, txl.uint32(16)), "int32"))
+                            txl.assign(part_idx, txl.Cast("int32", txl.shift_right(exit_word, txl.uint32(16))))
                             final_word = txl.local_scalar("uint32")
-                            txl.cuda.wait_until(final_word, sched.ptr_to([1]), txl.bitwise_and(final_word, txl.uint32(0xFFFF)) == txl.cast(num_ctas, "uint32"), scope="gpu", ptx_type="b32", ty=txl.void)  # ty: tvm-tirx b0 types the Call Missing, which drops it unemitted
-                            txl.assign(num_parts, txl.cast(txl.shift_right(final_word, txl.uint32(16)), "int32"))
+                            txl.cuda.wait_until(final_word, sched.ptr_to([1]), txl.bitwise_and(final_word, txl.uint32(0xFFFF)) == txl.Cast("uint32", num_ctas), scope="gpu", ptx_type="b32", ty=txl.void)  # ty: tvm-tirx b0 types the Call Missing, which drops it unemitted
+                            txl.assign(num_parts, txl.Cast("int32", txl.shift_right(final_word, txl.uint32(16))))
                         with txl.else_():
-                            with txl.if_(txl.And(txl.bitwise_and(exit_word, txl.uint32(0xFFFF)) == txl.cast(num_ctas - 1, "uint32"), txl.shift_right(exit_word, txl.uint32(16)) == txl.uint32(0))), txl.then_():
+                            with txl.if_(txl.And(txl.bitwise_and(exit_word, txl.uint32(0xFFFF)) == txl.Cast("uint32", num_ctas - 1), txl.shift_right(exit_word, txl.uint32(16)) == txl.uint32(0))), txl.then_():
                                 txl.assign(part_idx, txl.int32(0))
                                 txl.assign(num_parts, txl.int32(1))
                     with txl.if_(part_idx >= 0), txl.then_():
                         num_done = txl.local_scalar("uint32")
                         txl.ptx.atom.acq_rel.gpu.global_.add.u32(num_done, sched.ptr_to([3]), txl.uint32(1))
-                        with txl.if_(num_done == txl.cast(num_parts - 1, "uint32")), txl.then_():
+                        with txl.if_(num_done == txl.Cast("uint32", num_parts - 1)), txl.then_():
                             txl.ptx.st.global_.v4.b32(sched.ptr_to([0]), txl.uint32(0), txl.uint32(0), txl.uint32(0), txl.uint32(0))
                     txl.ptx.st.shared.v2.b32(s_role.ptr_to([0]), part_idx, num_parts)
                 else:
-                    with txl.if_(exit_word == txl.cast(num_ctas - 1, "uint32")), txl.then_():
+                    with txl.if_(exit_word == txl.Cast("uint32", num_ctas - 1)), txl.then_():
                         txl.ptx.st.global_.v4.b32(sched.ptr_to([0]), txl.uint32(0), txl.uint32(0), txl.uint32(0), txl.uint32(0))
             if is_bwd:
                 txl.ptx.bar.sync(txl.uint32(0), txl.uint32(CTA_WARPS * 32))

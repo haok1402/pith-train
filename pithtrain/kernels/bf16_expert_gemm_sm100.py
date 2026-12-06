@@ -485,7 +485,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                     slot_full.wait(self.slot_state.stage, self.slot_state.phase)
                     clc_ctaid = txl.local_scalar("uint32")
                     txl.query_cancel_first_ctaid_x(clc_ctaid, s_clc_resp.ptr_to([self.slot_state.stage * 4]))
-                    txl.assign(self.next_tile, txl.Select(clc_ctaid == txl.uint32(0xFFFFFFFF), txl.int32(0x7FFFFFFF), txl.cast(clc_ctaid >> txl.uint32(1), "int32")))
+                    txl.assign(self.next_tile, txl.Select(clc_ctaid == txl.uint32(0xFFFFFFFF), txl.int32(0x7FFFFFFF), txl.Cast("int32", clc_ctaid >> txl.uint32(1))))
                     txl.cuda.warp_sync()
                     with txl.if_(txl.lane_id() == 0), txl.then_():
                         slot_empty.arrive(self.slot_state.stage, remote=0)
@@ -536,7 +536,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                         for other_quarter in range(4):
                             with txl.if_(other_quarter * 32 < G), txl.then_():
                                 with txl.serial(32) as other_lane:
-                                    txl.ptx.shfl_sync.idx.b32(other_count, counts[other_quarter], txl.cast(other_lane, "uint32"), txl.uint32(31), txl.uint32(0xFFFFFFFF))
+                                    txl.ptx.shfl_sync.idx.b32(other_count, counts[other_quarter], txl.Cast("uint32", other_lane), txl.uint32(31), txl.uint32(0xFFFFFFFF))
                                     other_group = other_quarter * 32 + other_lane
                                     for quarter in range(4):
                                         group_idx = quarter * 32 + lane
@@ -598,7 +598,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                 txl.ptx.mbarrier.arrive.expect_tx.shared.b64(slot_full.ptr_to([slot]), txl.uint32(16))
                 slot_full.wait(slot, full_state.phase)
                 txl.query_cancel_first_ctaid_x(clc_ctaid, s_clc_resp.ptr_to([slot * 4]))
-                with txl.if_((clc_ctaid == txl.uint32(0xFFFFFFFF)) | (txl.cast(clc_ctaid >> txl.uint32(1), "int32") >= total_tiles)), txl.then_():
+                with txl.if_((clc_ctaid == txl.uint32(0xFFFFFFFF)) | (txl.Cast("int32", clc_ctaid >> txl.uint32(1)) >= total_tiles)), txl.then_():
                     txl.assign(is_done, 1)
                 full_state.advance()
                 empty_state.advance()
@@ -641,7 +641,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                             txl.ptx.mbarrier.arrive.expect_tx.shared.b64(ab_pipe.full.ptr_to([stage]), txl.uint32(2 * TMA_STAGE_BYTES))
                         a_stage = s_a[stage].ptr_to(0, 0)
                         b_stage = s_b[stage].ptr_to(0, 0)
-                        as_i32 = lambda value: txl.cast(value, "int32")  # noqa: E731
+                        as_i32 = lambda value: txl.Cast("int32", value)  # noqa: E731
                         if not k_grouped:
                             k_start = k_iter * BLOCK_K
                             a_row = walk.row_start + walk.m_tile * CLUSTER_M + cta_rank * (walk.tile_rows // 2)
@@ -713,8 +713,8 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                 lane): lane 1 is the upper buffer, wdiff elements above (64-bit addresses: no
                 TMA stride limit).
                 """
-                offset = txl.cast(weight_row % 2, "int64") * params["wdiff"] + txl.cast(walk.group, "int64") * params["ws0"] + txl.cast(weight_row // 2, "int64") * params["ws1"] + txl.cast(col, "int64")
-                txl.ptx[CP_ASYNC_16B](dst, params["w"].ptr_to([txl.Select(load_ok, offset, txl.cast(0, "int64"))]), 16, txl.Select(load_ok, txl.uint32(16), txl.uint32(0)))
+                offset = txl.Cast("int64", weight_row % 2) * params["wdiff"] + txl.Cast("int64", walk.group) * params["ws0"] + txl.Cast("int64", weight_row // 2) * params["ws1"] + txl.Cast("int64", col)
+                txl.ptx[CP_ASYNC_16B](dst, params["w"].ptr_to([txl.Select(load_ok, offset, txl.Cast("int64", 0))]), 16, txl.Select(load_ok, txl.uint32(16), txl.uint32(0)))
 
             with txl.while_(walk.tile < total_tiles):
                 walk.locate()
@@ -751,7 +751,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                         stage = stage_state.stage
                         if GATHER_A:
                             for i in range(ROWS_PER_GATHER_WARP // 4):
-                                txl.ptx.shfl_sync.idx.b32(src_row, my_row, txl.uint32(i * 4) + txl.cast(lane_row, "uint32"), txl.uint32(31), FULL_MASK)
+                                txl.ptx.shfl_sync.idx.b32(src_row, my_row, txl.uint32(i * 4) + txl.Cast("uint32", lane_row), txl.uint32(31), FULL_MASK)
                                 tile_row = gather_warp * ROWS_PER_GATHER_WARP + i * 4 + lane_row
                                 copy_row_vec(s_a[stage].ptr_to(tile_row, vec * 8), k_iter * BLOCK_K + vec * 8, True)
                         if HAS_FAR_WEIGHTS:
@@ -785,7 +785,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                             pair_idx = i * 4 + lane_row
                             k_row = pair_idx // num_segs
                             seg = pair_idx % num_segs
-                            txl.ptx.shfl_sync.idx.b32(src_row, cur_row, txl.cast(k_row, "uint32"), txl.uint32(31), FULL_MASK)
+                            txl.ptx.shfl_sync.idx.b32(src_row, cur_row, txl.Cast("uint32", k_row), txl.uint32(31), FULL_MASK)
                             col = seg * 64 + vec * 8
                             copy_row_vec(s_tile[stage].ptr_to(gather_warp * K_ROWS_PER_GATHER_WARP + k_row, col), col_start + col, col_start + col < H)
                         txl.ptx["cp.async.mbarrier.arrive.noinc.shared.b64"](gather_full.ptr_to([stage]))
@@ -851,11 +851,11 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                 acc_pipe.empty.wait(acc_state.stage, acc_state.phase)
                 profile_range_end(range_token)
                 txl.ptx.tcgen05.fence__after_thread_sync()
-                acc_addr = tmem_base + txl.cast(acc_state.stage * CLUSTER_N, "uint32")
+                acc_addr = tmem_base + txl.Cast("uint32", acc_state.stage * CLUSTER_N)
                 tile_instr_desc = txl.local_scalar("uint32", init=instr_desc[0])
                 if USE_SWAP_AB:
                     # instruction-descriptor N field (bits 17-22 = N >> 3) for this tile
-                    txl.assign(tile_instr_desc, (instr_desc[0] & txl.uint32(0xFF81FFFF)) | (txl.cast(walk.tile_rows >> 3, "uint32") << txl.uint32(17)))
+                    txl.assign(tile_instr_desc, (instr_desc[0] & txl.uint32(0xFF81FFFF)) | (txl.Cast("uint32", walk.tile_rows >> 3) << txl.uint32(17)))
                 with txl.serial(num_k_iters) as k_iter:
                     range_token = profile_range_start("m-wait-full")
                     ab_pipe.full.wait(stage_state.stage, stage_state.phase)
@@ -870,8 +870,8 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                     stage = stage_state.stage
                     with txl.if_(is_leader == txl.uint32(1)), txl.then_():
                         for k_step in range(BLOCK_K // 16):
-                            a_mma_desc = a_desc.value + txl.cast(stage * (A_STAGE_BYTES // 16) + a_k_offset(k_step), "uint64")
-                            b_mma_desc = b_desc.value + txl.cast(stage * (B_STAGE_BYTES // 16) + b_k_offset(k_step), "uint64")
+                            a_mma_desc = a_desc.value + txl.Cast("uint64", stage * (A_STAGE_BYTES // 16) + a_k_offset(k_step))
+                            b_mma_desc = b_desc.value + txl.Cast("uint64", stage * (B_STAGE_BYTES // 16) + b_k_offset(k_step))
                             accumulate = txl.cast(k_iter > 0, "bool") if k_step == 0 else txl.cast(True, "bool")
                             if USE_SWAP_AB:
                                 # A = the weight tile (128 features per CTA), B = the token tile
@@ -1039,7 +1039,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                     with txl.if_(chunk * 32 < walk.tile_rows), txl.then_():
                         if USE_SCATTER_STAGING:
                             scatter_base = (col_half * 2 + chunk_iter % 2) * 2048
-                        tmem_lane_addr = tmem_base + txl.cast((quadrant * 32) << 16, "uint32") + txl.cast(acc_state.stage * CLUSTER_N + chunk * 32, "uint32")
+                        tmem_lane_addr = tmem_base + txl.Cast("uint32", (quadrant * 32) << 16) + txl.Cast("uint32", acc_state.stage * CLUSTER_N + chunk * 32)
                         txl.ptx[TMEM_LD_32X32](*[acc_vals[i] for i in range(32)], tmem_lane_addr)
                         txl.ptx.tcgen05.wait__ld.sync.aligned()
                         row_base = tile_row0 + chunk * 32
@@ -1137,7 +1137,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                             for token_iter in range(8):
                                 token = quadrant * 8 + token_iter
                                 dst_row = txl.local_scalar("int32")
-                                txl.ptx.shfl_sync.idx.b32(dst_row, dst_slot, txl.cast(token, "uint32"), txl.uint32(31), FULL_MASK)
+                                txl.ptx.shfl_sync.idx.b32(dst_row, dst_slot, txl.Cast("uint32", token), txl.uint32(31), FULL_MASK)
                                 word_lo, word_hi = txl.local_scalar("uint32"), txl.local_scalar("uint32")
                                 txl.ptx.ld.shared.v2.b32(word_lo, word_hi, s_scatter.ptr_to([scatter_base + token * 64 + 2 * lane]))
                                 with txl.if_((row_base + token < walk.row_end) & (feature0 + 4 * lane < N)), txl.then_():
@@ -1203,7 +1203,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                                         prefetch_walk.locate()
                                         prefetch_preact(prefetch_walk, 0)
                         with txl.if_((n_start < N) if TILE_N == CLUSTER_N else ((n_start < N) & (col < TILE_N))), txl.then_():
-                            tmem_lane_addr = tmem_base + txl.cast((quadrant * 32) << 16, "uint32") + txl.cast(acc_state.stage * CLUSTER_N + col, "uint32")
+                            tmem_lane_addr = tmem_base + txl.Cast("uint32", (quadrant * 32) << 16) + txl.Cast("uint32", acc_state.stage * CLUSTER_N + col)
                             if TILE_N % 32 == 0:
                                 txl.ptx[TMEM_LD_32X32](*[acc_vals[i] for i in range(32)], tmem_lane_addr)
                             else:
@@ -1230,11 +1230,11 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                                 with txl.if_(lane == 0), txl.then_():
                                     if HAS_FAR_MAIN_GRADS:
                                         for lane_half, reduce_map in ((0, maps["c"]), (1, maps["c2"])):
-                                            txl.ptx["cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group"](txl.address_of(reduce_map), txl.cast(n_start, "int32"), txl.cast(out_row0 // 2, "int32"), txl.cast(walk.group, "int32"), s_reduce.ptr_to([stage_slot * 1024 + lane_half * 512]))
+                                            txl.ptx["cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group"](txl.address_of(reduce_map), txl.Cast("int32", n_start), txl.Cast("int32", out_row0 // 2), txl.Cast("int32", walk.group), s_reduce.ptr_to([stage_slot * 1024 + lane_half * 512]))
                                     elif kind == "gu_wgrad":
-                                        txl.ptx["cp.reduce.async.bulk.tensor.4d.global.shared::cta.add.tile.bulk_group"](txl.address_of(maps["c"]), txl.cast(n_start, "int32"), txl.int32(0), txl.cast(out_row0 // 2, "int32"), txl.cast(walk.group, "int32"), s_reduce.ptr_to([stage_slot * 1024]))
+                                        txl.ptx["cp.reduce.async.bulk.tensor.4d.global.shared::cta.add.tile.bulk_group"](txl.address_of(maps["c"]), txl.Cast("int32", n_start), txl.int32(0), txl.Cast("int32", out_row0 // 2), txl.Cast("int32", walk.group), s_reduce.ptr_to([stage_slot * 1024]))
                                     else:
-                                        txl.ptx["cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group"](txl.address_of(maps["c"]), txl.cast(n_start, "int32"), txl.cast(out_row0, "int32"), txl.cast(walk.group, "int32"), s_reduce.ptr_to([stage_slot * 1024]))
+                                        txl.ptx["cp.reduce.async.bulk.tensor.3d.global.shared::cta.add.tile.bulk_group"](txl.address_of(maps["c"]), txl.Cast("int32", n_start), txl.Cast("int32", out_row0), txl.Cast("int32", walk.group), s_reduce.ptr_to([stage_slot * 1024]))
                                     txl.ptx.cp.async_.bulk.commit_group()
                                 txl.cuda.warp_sync()
                             else:
@@ -1242,7 +1242,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                                     row_base = walk.row_start + walk.m_tile * CLUSTER_M + cta_rank * CTA_M + quadrant * 32
                                     row_in_group = lambda row: row_base + row < walk.row_end  # noqa: E731
                                     is_full_chunk = (row_base + 32 <= walk.row_end) if USE_TMA_STORE else None
-                                    as_i32 = lambda value: txl.cast(value, "int32")  # noqa: E731
+                                    as_i32 = lambda value: txl.Cast("int32", value)  # noqa: E731
 
                                     def tma_store_fn(map_key, col0):
                                         """
@@ -1279,7 +1279,7 @@ def build_expert_gemm(kind, H, inter, has_bias, clamped, swap=False, materialize
                                                 their slot_of slots.
                                                 """
                                                 dst_row = txl.local_scalar("int32")
-                                                txl.ptx.shfl_sync.idx.b32(dst_row, dst_slot, txl.cast(row, "uint32"), txl.uint32(31), txl.uint32(0xFFFFFFFF))
+                                                txl.ptx.shfl_sync.idx.b32(dst_row, dst_slot, txl.Cast("uint32", row), txl.uint32(31), txl.uint32(0xFFFFFFFF))
                                                 return params["out"].ptr_to([dst_row * (N // 2) + n_start // 2 + vec * 4])
                                             store_staged(words16, 4, out_addr, row_in_group, col_mask)
 

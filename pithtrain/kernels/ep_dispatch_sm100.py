@@ -170,13 +170,13 @@ def define_recv_kernel(ep_size, experts_per_rank):
                 slot = cta_idx * slots_per_cta + i * num_threads + tidx
                 received_value = txl.local_scalar("int64", init=txl.int64(0))
                 with txl.if_(slot < total), txl.then_():
-                    txl.ptx.ld.global_.b64(received_value, received.ptr_to([txl.cast(slot, "int64") * recv_stride]))
+                    txl.ptx.ld.global_.b64(received_value, received.ptr_to([txl.Cast("int64", slot) * recv_stride]))
                 received_values.append(received_value)
             return received_values
 
         def load_segment_count(seg_idx):
             sender_idx = seg_idx // experts_per_rank
-            return txl.cast(ld_g64(meta, txl.cast(sender_idx * (experts_per_rank + 1) + (seg_idx - sender_idx * experts_per_rank), "int64")), "int32")
+            return txl.Cast("int32", ld_g64(meta, txl.Cast("int64", sender_idx * (experts_per_rank + 1) + (seg_idx - sender_idx * experts_per_rank))))
 
         def load_segment_counts():
             """
@@ -200,7 +200,7 @@ def define_recv_kernel(ep_size, experts_per_rank):
             with txl.if_(warp == 0), txl.then_():
                 dedup = txl.local_scalar("int32", init=txl.int32(0))
                 with txl.if_(lane < ep_size), txl.then_():
-                    txl.assign(dedup, txl.cast(ld_g64(meta, txl.cast(lane * (experts_per_rank + 1) + experts_per_rank, "int64")), "int32"))
+                    txl.assign(dedup, txl.Cast("int32", ld_g64(meta, txl.Cast("int64", lane * (experts_per_rank + 1) + experts_per_rank))))
                 dedup_end = warp_inclusive_scan(dedup, lane)
                 st_s32(s_dedup_start, lane, dedup_end - dedup)
 
@@ -241,8 +241,8 @@ def define_recv_kernel(ep_size, experts_per_rank):
                     seg_idx = txl.Min(search_start, txl.int32(num_segments - 1))
                     sender_idx = seg_idx // experts_per_rank
                     expert_idx = seg_idx - sender_idx * experts_per_rank
-                    st_g64(expert_out, txl.cast(slot, "int64"), txl.cast(expert_idx, "int64"))
-                    st_g64(expand_out, txl.cast(slot, "int64"), received_values[i] + txl.cast(ld_s32(s_dedup_start, sender_idx), "int64"))
+                    st_g64(expert_out, txl.Cast("int64", slot), txl.Cast("int64", expert_idx))
+                    st_g64(expand_out, txl.Cast("int64", slot), received_values[i] + txl.Cast("int64", ld_s32(s_dedup_start, sender_idx)))
 
         received_values = load_received_values()
         count = load_segment_counts()
@@ -356,15 +356,15 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
         s_rank_count, s_rank_fill, s_rank_base, s_rank_start, s_warp, s_flag = pool.alloc([32], "int32"), pool.alloc([32], "int32"), pool.alloc([32], "int32"), pool.alloc([32], "int32"), pool.alloc([32], "int32"), pool.alloc([4], "int32")
 
         # starts of the idxs, expand_idx and send_meta regions of out, after dispatch_token_idxs
-        num_tokens64 = txl.cast(num_tokens, "int64")
+        num_tokens64 = txl.Cast("int64", num_tokens)
         idxs_start = num_tokens64 * ep_size
         expand_start = idxs_start + num_tokens64 * top_k
         send_meta_start = expand_start + num_tokens64 * top_k
 
         def load_expert_id(token, j):
-            id_offset = txl.cast(token, "int64") * row_stride + j
+            id_offset = txl.Cast("int64", token) * row_stride + j
             if ids_dtype == "int64":
-                return txl.cast(ld_g64(topk_ids, id_offset), "int32")
+                return txl.Cast("int32", ld_g64(topk_ids, id_offset))
             return ld_g32(topk_ids, id_offset)
 
         def count_chunk():
@@ -387,7 +387,7 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
                         expert_idx = expert_ids[j]
                         atom_s_add(s_bin_count, expert_idx, 1)
                         rank_idx = expert_idx // experts_per_rank
-                        rank_bit = txl.shift_left(txl.uint32(1), txl.cast(rank_idx, "uint32"))
+                        rank_bit = txl.shift_left(txl.uint32(1), txl.Cast("uint32", rank_idx))
                         with txl.if_(txl.bitwise_and(rank_mask, rank_bit) == txl.uint32(0)), txl.then_():
                             atom_s_add(s_bin_count, num_experts + rank_idx, 1)
                         txl.assign(rank_mask, txl.bitwise_or(rank_mask, rank_bit))
@@ -404,7 +404,7 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
                     bin_base = txl.local_scalar("uint32", init=txl.uint32(0))
                     with txl.if_(count > 0), txl.then_():
                         txl.ptx.atom.global_.add.u32(bin_base, workspace.ptr_to([bin_idx]), txl.reinterpret(count, ty="uint32"))
-                    txl.ptx.st.global_.b32(workspace.ptr_to([bases_start + txl.cast(cta_idx, "int64") * num_bins + bin_idx]), txl.reinterpret(bin_base, ty="int32"))
+                    txl.ptx.st.global_.b32(workspace.ptr_to([bases_start + txl.Cast("int64", cta_idx) * num_bins + bin_idx]), txl.reinterpret(bin_base, ty="int32"))
             bar_sync()
 
         def arrive():
@@ -460,7 +460,7 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
             """
             Slot starts of the chunk in every expert and rank bin; zero the chunk's fill counters.
             """
-            chunk_bases = bases_start + txl.cast(chunk_idx, "int64") * num_bins
+            chunk_bases = bases_start + txl.Cast("int64", chunk_idx) * num_bins
             with txl.serial((num_experts + num_threads - 1) // num_threads) as iteration:
                 expert_idx = iteration * num_threads + tidx
                 with txl.if_(expert_idx < num_experts), txl.then_():
@@ -484,19 +484,19 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
                 token = chunk_start + iteration * num_threads + tidx
                 with txl.if_(token < chunk_end), txl.then_():
                     rank_mask = txl.local_scalar("uint32", init=txl.uint32(0))
-                    token64 = txl.cast(token, "int64")
+                    token64 = txl.Cast("int64", token)
                     expert_ids = [txl.local_scalar("int32", init=load_expert_id(token, j)) for j in range(top_k)]
                     rank_idxs, rank_positions = [], []
                     for j in range(top_k):
                         expert_idx = expert_ids[j]
                         rank_idx = txl.local_scalar("int32", init=expert_idx // experts_per_rank)
-                        rank_bit = txl.shift_left(txl.uint32(1), txl.cast(rank_idx, "uint32"))
+                        rank_bit = txl.shift_left(txl.uint32(1), txl.Cast("uint32", rank_idx))
                         rank_pos = txl.local_scalar("int32", init=txl.int32(0))
                         with txl.if_(txl.bitwise_and(rank_mask, rank_bit) == txl.uint32(0)):
                             with txl.then_():
                                 rank_slot = atom_s_add(s_rank_fill, rank_idx, 1)
                                 txl.assign(rank_pos, ld_s32(s_rank_base, rank_idx) + rank_slot)
-                                st_g64(out, txl.cast(ld_s32(s_rank_start, rank_idx) + rank_pos, "int64"), token64)
+                                st_g64(out, txl.Cast("int64", ld_s32(s_rank_start, rank_idx) + rank_pos), token64)
                             with txl.else_():
                                 for prev in range(j):
                                     txl.assign(rank_pos, txl.Select(rank_idxs[prev] == rank_idx, rank_positions[prev], rank_pos))
@@ -504,9 +504,9 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
                         rank_idxs.append(rank_idx)
                         rank_positions.append(rank_pos)
                         expert_slot = atom_s_add(s_expert_fill, expert_idx, 1)
-                        slot_idx = txl.cast(ld_s32(s_slot_start, expert_idx) + expert_slot, "int64")
+                        slot_idx = txl.Cast("int64", ld_s32(s_slot_start, expert_idx) + expert_slot)
                         st_g64(out, idxs_start + slot_idx, token64 * top_k + j)
-                        st_g64(out, expand_start + slot_idx, txl.cast(rank_pos, "int64"))
+                        st_g64(out, expand_start + slot_idx, txl.Cast("int64", rank_pos))
 
         def store_send_meta():
             """
@@ -516,14 +516,14 @@ def define_send_kernel(top_k, ep_size, experts_per_rank, ids_dtype):
                 expert_idx = iteration * num_threads + tidx
                 with txl.if_(expert_idx < num_experts), txl.then_():
                     rank_idx = expert_idx // experts_per_rank
-                    st_g64(out, send_meta_start + (expert_idx + rank_idx), txl.cast(ld_s32(s_bin_count, expert_idx), "int64"))
+                    st_g64(out, send_meta_start + (expert_idx + rank_idx), txl.Cast("int64", ld_s32(s_bin_count, expert_idx)))
             with txl.if_(tidx < ep_size), txl.then_():
                 rank_tokens = txl.local_scalar("int32", init=txl.int32(0))
                 with txl.serial(experts_per_rank) as local_expert:
                     txl.assign(rank_tokens, rank_tokens + ld_s32(s_bin_count, tidx * experts_per_rank + local_expert))
-                rank_dedup = txl.cast(ld_s32(s_rank_count, tidx), "int64")
-                st_g64(meta_out, txl.cast(tidx, "int64"), txl.cast(rank_tokens, "int64"))
-                st_g64(meta_out, txl.cast(tidx + ep_size, "int64"), rank_dedup)
+                rank_dedup = txl.Cast("int64", ld_s32(s_rank_count, tidx))
+                st_g64(meta_out, txl.Cast("int64", tidx), txl.Cast("int64", rank_tokens))
+                st_g64(meta_out, txl.Cast("int64", tidx + ep_size), rank_dedup)
                 st_g64(out, send_meta_start + (tidx * (experts_per_rank + 1) + experts_per_rank), rank_dedup)
 
         def exit_grid():

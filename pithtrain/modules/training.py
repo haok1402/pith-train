@@ -245,7 +245,7 @@ class TrainingCfg(SlottedDefault):
 
     fp8_attention: bool = False
     """
-    Use causal FP8 Delta-Matching for Qwen3.5 full attention at CP=1.
+    Use causal FP8 Delta-Matching for dense Qwen3.5 full attention at CP=1.
     """
 
     init_std: float = 0.02
@@ -373,11 +373,11 @@ def setup_model(cfg: TrainingCfg) -> None:
 
     training.cp_mode = cfg.cp_mode
     if cfg.fp8_attention and (
-        model_type not in ("qwen3_5_text", "qwen3_5_moe_text")
+        model_type != "qwen3_5_text"
         or cp_size != 1
         or not delta_matching_supported(module_config.head_dim, cfg.sequence_length)
     ):
-        raise ValueError("Delta-Matching requires Qwen3.5, CP=1 and supported attention geometry")
+        raise ValueError("Delta-Matching requires dense Qwen3.5, CP=1 and a supported geometry")
     training.fp8_attention = cfg.fp8_attention
     num_layers, stage_count = module_config.num_hidden_layers, 2 * distributed.pp_size
     layout = cfg.pp_layout or split_layers(num_layers, stage_count)

@@ -58,11 +58,11 @@ class GroupSlots(NamedTuple):
 
 
 def as_u32(value):
-    return txl.cast(value, "uint32")
+    return txl.Cast("uint32", value)
 
 
 def as_i32(value):
-    return txl.cast(value, "int32")
+    return txl.Cast("int32", value)
 
 
 def warp_inclusive_scan(value, peer, lane):
@@ -152,14 +152,14 @@ def compile_group_slots(G: int, has_expand: bool):
                         if has_expand:
                             txl.ptx.ld.global_.nc.s64(slot_tokens[i], x.ptr_to([slot_idx]))
                         else:
-                            txl.assign(slot_tokens[i], txl.cast(slot_idx, "int64"))
+                            txl.assign(slot_tokens[i], txl.Cast("int64", slot_idx))
                 for i in range(UNROLL):
                     slot_idx = (step * UNROLL + i) * TILE + tidx
                     expert = as_i32(slot_experts[i])
                     if has_expand:
                         token = as_i32(slot_tokens[i])
                         with txl.if_(txl.And(expert < 64, txl.And(token >= window_start, token < window_end))), txl.then_():
-                            txl.ptx.atom.shared.or_.b64(mask_word, s_mask.ptr_to([token - window_start]), txl.shift_left(txl.uint64(1), txl.cast(expert, "uint64")))
+                            txl.ptx.atom.shared.or_.b64(mask_word, s_mask.ptr_to([token - window_start]), txl.shift_left(txl.uint64(1), txl.Cast("uint64", expert)))
                     with txl.if_(window_idx == 0), txl.then_():
                         txl.ptx["match.any.sync.b32"](peer_masks[i], expert, txl.uint32(FULL_MASK))
                         is_leader = (peer_masks[i] & lane_mask_lt) == txl.uint32(0)
@@ -409,7 +409,7 @@ def compile_group_slots_cluster(G: int, has_expand: bool, slots_per_cta: int):
         def or_mask_bits():
             for tile in range(NUM_TILES):
                 with txl.if_(txl.And(tile * TILE + tidx < num_slots, ((slot_tokens[tile] >> 5) % NUM_CLUSTERS) == cluster_idx)), txl.then_():
-                    txl.ptx.red.global_.or_.b64(mask.ptr_to([slot_tokens[tile]]), txl.shift_left(txl.uint64(1), txl.cast(slot_experts[tile], "uint64")))
+                    txl.ptx.red.global_.or_.b64(mask.ptr_to([slot_tokens[tile]]), txl.shift_left(txl.uint64(1), txl.Cast("uint64", slot_experts[tile])))
 
         def scan_slice_bases():
             """
@@ -572,7 +572,7 @@ def compile_gather_sum(G: int, H: int):
         def load_rows(rows):
             for k in range(BATCH):
                 with txl.if_(txl.And(rows[k] >= 0, vec_ok)), txl.then_():
-                    txl.ptx.ld.global_.nc.v4.b32(words[4 * k], words[4 * k + 1], words[4 * k + 2], words[4 * k + 3], grad.ptr_to([txl.cast(rows[k], "int64") * (H // 2) + tidx * 4]))
+                    txl.ptx.ld.global_.nc.v4.b32(words[4 * k], words[4 * k + 1], words[4 * k + 2], words[4 * k + 3], grad.ptr_to([txl.Cast("int64", rows[k]) * (H // 2) + tidx * 4]))
 
         def add_loaded_rows(rows):
             for k in range(BATCH):
@@ -603,12 +603,12 @@ def compile_gather_sum(G: int, H: int):
                 txl.assign(remaining_cur, remaining_cur ^ lowest_bit)
                 txl.ptx.ld.global_.nc.s32(row_idx, table.ptr_to([as_i32(txl.popcount(lowest_bit - txl.uint64(1))) * T + token_idx]))
                 with txl.if_(vec_ok), txl.then_():
-                    txl.ptx.ld.global_.nc.v4.b32(words[0], words[1], words[2], words[3], grad.ptr_to([txl.cast(row_idx, "int64") * (H // 2) + tidx * 4]))
+                    txl.ptx.ld.global_.nc.v4.b32(words[0], words[1], words[2], words[3], grad.ptr_to([txl.Cast("int64", row_idx) * (H // 2) + tidx * 4]))
                     for pair in range(4):
                         add_bf16x2(acc, words, pair, pair)
             with txl.if_(vec_ok), txl.then_():
                 pack_bf16x2(words, acc)
-                txl.ptx.st.global_.v4.b32(out.ptr_to([txl.cast(token_idx, "int64") * (H // 2) + tidx * 4]), words[0], words[1], words[2], words[3])
+                txl.ptx.st.global_.v4.b32(out.ptr_to([txl.Cast("int64", token_idx) * (H // 2) + tidx * 4]), words[0], words[1], words[2], words[3])
             for k in range(BATCH):
                 txl.assign(rows_cur[k], rows_next[k])
             txl.assign(remaining_cur, remaining_next)
@@ -691,7 +691,7 @@ def compile_gather_sum_tma(G: int, H: int):
                     txl.ptx["bar.warp.sync"](txl.uint32(FULL_MASK))
                     with txl.if_(lane_expert >= 0), txl.then_():
                         txl.ptx.ld.global_.nc.s32(row_idx, table.ptr_to([lane_expert * T + token_idx]))
-                        txl.ptx[BULK_G2S](s_stage.ptr_to([(slot * UNIT_ROWS + lane) * ROW_WORDS]), grad.ptr_to([txl.cast(row_idx, "int64") * ROW_WORDS]), txl.uint32(ROW_BYTES), s_full.ptr_to([slot]))
+                        txl.ptx[BULK_G2S](s_stage.ptr_to([(slot * UNIT_ROWS + lane) * ROW_WORDS]), grad.ptr_to([txl.Cast("int64", row_idx) * ROW_WORDS]), txl.uint32(ROW_BYTES), s_full.ptr_to([slot]))
                     with txl.if_(token_mask == txl.uint64(0)), txl.then_():
                         txl.assign(token_idx, token_idx + grid_size)
                         txl.assign(token_mask, next_mask)
@@ -734,7 +734,7 @@ def compile_gather_sum_tma(G: int, H: int):
                     with txl.if_(unit_info >= 256), txl.then_():
                         with txl.if_(vec_ok), txl.then_():
                             pack_bf16x2(words, acc)
-                            txl.ptx.st.global_.v4.b32(out.ptr_to([txl.cast(token, "int64") * ROW_WORDS + tidx * 4]), words[0], words[1], words[2], words[3])
+                            txl.ptx.st.global_.v4.b32(out.ptr_to([txl.Cast("int64", token) * ROW_WORDS + tidx * 4]), words[0], words[1], words[2], words[3])
                         for i in range(8):
                             txl.assign(acc[i], txl.float32(0))
             txl.cuda.cta_sync()  # every thread is done with the slot
@@ -824,11 +824,11 @@ def compile_gather_sum_multi_token(G: int, H: int):
             """
             token_mask = the mask of window entry window_pos, in every lane.
             """
-            window_lo = txl.cast(window_masks & txl.uint64(0xFFFFFFFF), "uint32")
-            window_hi = txl.cast(window_masks >> txl.uint64(32), "uint32")
+            window_lo = txl.Cast("uint32", window_masks & txl.uint64(0xFFFFFFFF))
+            window_hi = txl.Cast("uint32", window_masks >> txl.uint64(32))
             txl.ptx.shfl_sync.idx.b32(mask_lo, window_lo, as_u32(window_pos), txl.uint32(31), txl.uint32(FULL_MASK))
             txl.ptx.shfl_sync.idx.b32(mask_hi, window_hi, as_u32(window_pos), txl.uint32(31), txl.uint32(FULL_MASK))
-            txl.assign(token_mask, (txl.cast(mask_hi, "uint64") << txl.uint64(32)) | txl.cast(mask_lo, "uint64"))
+            txl.assign(token_mask, (txl.Cast("uint64", mask_hi) << txl.uint64(32)) | txl.Cast("uint64", mask_lo))
 
         def produce(slot):
             """
@@ -867,9 +867,9 @@ def compile_gather_sum_multi_token(G: int, H: int):
             with txl.if_(txl.And(lane < num_entries, lane_expert >= 0)), txl.then_():
                 txl.ptx.ld.global_.nc.s32(row_idx, table.ptr_to([lane_expert * T + (lane_entry & txl.int32(NOROW_BIT - 1))]))
                 if EVICT_FIRST["gs"]:
-                    txl.ptx[BULK_G2S + ".L2::cache_hint"](s_stage.ptr_to([(slot * UNIT_ROWS + lane) * ROW_WORDS]), grad.ptr_to([txl.cast(row_idx, "int64") * ROW_WORDS]), txl.uint32(ROW_BYTES), s_full.ptr_to([slot]), evict_policy)
+                    txl.ptx[BULK_G2S + ".L2::cache_hint"](s_stage.ptr_to([(slot * UNIT_ROWS + lane) * ROW_WORDS]), grad.ptr_to([txl.Cast("int64", row_idx) * ROW_WORDS]), txl.uint32(ROW_BYTES), s_full.ptr_to([slot]), evict_policy)
                 else:
-                    txl.ptx[BULK_G2S](s_stage.ptr_to([(slot * UNIT_ROWS + lane) * ROW_WORDS]), grad.ptr_to([txl.cast(row_idx, "int64") * ROW_WORDS]), txl.uint32(ROW_BYTES), s_full.ptr_to([slot]))
+                    txl.ptx[BULK_G2S](s_stage.ptr_to([(slot * UNIT_ROWS + lane) * ROW_WORDS]), grad.ptr_to([txl.Cast("int64", row_idx) * ROW_WORDS]), txl.uint32(ROW_BYTES), s_full.ptr_to([slot]))
 
         def spin_wait(barrier, parity):
             is_ready = txl.local_scalar(txl.u32, init=txl.uint32(0))
@@ -908,7 +908,7 @@ def compile_gather_sum_multi_token(G: int, H: int):
                     with txl.if_((entry_word & txl.int32(LAST_BIT)) != 0), txl.then_():
                         pack_bf16x2(words, acc)
                         token = entry_word & txl.int32(NOROW_BIT - 1)
-                        txl.ptx.st.global_.v4.b32(out.ptr_to([txl.cast(token, "int64") * ROW_WORDS + tidx * 4]), words[0], words[1], words[2], words[3])
+                        txl.ptx.st.global_.v4.b32(out.ptr_to([txl.Cast("int64", token) * ROW_WORDS + tidx * 4]), words[0], words[1], words[2], words[3])
                         for i in range(8):
                             txl.assign(acc[i], txl.float32(0))
 
@@ -1000,14 +1000,14 @@ def compile_gather_rows(N: int):
             row_idx = cta_idx * ROWS_PER_CTA + vec_idx // NUM_VECS
             with txl.if_(txl.And(vec_idx < NUM_VECS * ROWS_PER_CTA, row_idx < R)), txl.then_():
                 if EVICT_FIRST["rows"]:
-                    txl.ptx["ld.global.nc.L1::no_allocate.L2::cache_hint.v4.b32"](words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3], x.ptr_to([txl.cast(src_rows[i], "int64") * (N // 2) + (vec_idx % NUM_VECS) * 4]), evict_policy)
+                    txl.ptx["ld.global.nc.L1::no_allocate.L2::cache_hint.v4.b32"](words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3], x.ptr_to([txl.Cast("int64", src_rows[i]) * (N // 2) + (vec_idx % NUM_VECS) * 4]), evict_policy)
                 else:
-                    txl.ptx.ld.global_.nc.v4.b32(words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3], x.ptr_to([txl.cast(src_rows[i], "int64") * (N // 2) + (vec_idx % NUM_VECS) * 4]))
+                    txl.ptx.ld.global_.nc.v4.b32(words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3], x.ptr_to([txl.Cast("int64", src_rows[i]) * (N // 2) + (vec_idx % NUM_VECS) * 4]))
         for i in range(VECS_PER_THREAD):
             vec_idx = i * NUM_WARPS * 32 + tidx
             row_idx = cta_idx * ROWS_PER_CTA + vec_idx // NUM_VECS
             with txl.if_(txl.And(vec_idx < NUM_VECS * ROWS_PER_CTA, row_idx < R)), txl.then_():
-                txl.ptx.st.global_.v4.b32(out.ptr_to([txl.cast(row_idx, "int64") * (N // 2) + (vec_idx % NUM_VECS) * 4]), words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3])
+                txl.ptx.st.global_.v4.b32(out.ptr_to([txl.Cast("int64", row_idx) * (N // 2) + (vec_idx % NUM_VECS) * 4]), words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3])
 
     return entry_function(gather_rows.compile(TARGET))
 
@@ -1088,7 +1088,7 @@ def compile_segment_sum(N: int, has_idx: bool):
             else:
                 txl.assign(src_idx, row_idx)
             src_row = txl.Select(row_ok, src_idx, 0)
-            txl.ptx[copy_op](s_ring.ptr_to([(slot * THREADS + tidx) * LANE_WORDS]), x.ptr_to([txl.cast(src_row, "int64") * (N // 2) + safe_col // 2]), LANE_BYTES, txl.ptx.pred(txl.Not(row_ok)))
+            txl.ptx[copy_op](s_ring.ptr_to([(slot * THREADS + tidx) * LANE_WORDS]), x.ptr_to([txl.Cast("int64", src_row) * (N // 2) + safe_col // 2]), LANE_BYTES, txl.ptx.pred(txl.Not(row_ok)))
 
         def add_ring_slot(slot):
             if LANE_WORDS == 4:
@@ -1167,7 +1167,7 @@ def compile_segment_sum(N: int, has_idx: bool):
             add_round_sums(round_idx)
         out_col = col_block * COLS + tidx
         with txl.if_(txl.And(tidx < COLS, out_col < N)), txl.then_():
-            txl.ptx.st.global_.f32(out.ptr_to([txl.cast(group_idx, "int64") * N + out_col]), acc_total)
+            txl.ptx.st.global_.f32(out.ptr_to([txl.Cast("int64", group_idx) * N + out_col]), acc_total)
 
     return entry_function(segment_sum.compile(TARGET))
 
@@ -1273,9 +1273,9 @@ def compile_segment_chunks(N: int, has_idx: bool):
                 txl.assign(src_idx, row_idx)
             src_row = txl.Select(row_ok, src_idx, 0)
             if EVICT_FIRST["seg"]:
-                txl.ptx[copy_op + ".L2::cache_hint"](s_ring.ptr_to([(slot * THREADS + tidx) * LANE_WORDS]), x.ptr_to([txl.cast(src_row, "int64") * (N // 2) + safe_col // 2]), LANE_BYTES, txl.ptx.pred(txl.Not(row_ok)), evict_policy)
+                txl.ptx[copy_op + ".L2::cache_hint"](s_ring.ptr_to([(slot * THREADS + tidx) * LANE_WORDS]), x.ptr_to([txl.Cast("int64", src_row) * (N // 2) + safe_col // 2]), LANE_BYTES, txl.ptx.pred(txl.Not(row_ok)), evict_policy)
             else:
-                txl.ptx[copy_op](s_ring.ptr_to([(slot * THREADS + tidx) * LANE_WORDS]), x.ptr_to([txl.cast(src_row, "int64") * (N // 2) + safe_col // 2]), LANE_BYTES, txl.ptx.pred(txl.Not(row_ok)))
+                txl.ptx[copy_op](s_ring.ptr_to([(slot * THREADS + tidx) * LANE_WORDS]), x.ptr_to([txl.Cast("int64", src_row) * (N // 2) + safe_col // 2]), LANE_BYTES, txl.ptx.pred(txl.Not(row_ok)))
 
         def add_ring_slot(slot):
             if LANE_WORDS == 4:
@@ -1309,7 +1309,7 @@ def compile_segment_chunks(N: int, has_idx: bool):
                 add_ring_slot(j)
             with txl.if_(col_ok), txl.then_():
                 for i in range(LANE_ELEMS):
-                    txl.ptx.st.global_.f32(part.ptr_to([txl.cast(chunk_idx, "int64") * N + col + i]), acc[i])
+                    txl.ptx.st.global_.f32(part.ptr_to([txl.Cast("int64", chunk_idx) * N + col + i]), acc[i])
 
         for i in range(LANE_ELEMS):
             txl.assign(acc[i], txl.float32(0))
@@ -1350,11 +1350,11 @@ def compile_segment_combine(N: int, use_pdl: bool):
             with txl.serial(0, (num_chunks + 7) // 8) as block:
                 for k in range(8):
                     with txl.if_(block * 8 + k < num_chunks), txl.then_():
-                        txl.ptx.ld.global_.f32(chunk_sums[k], part.ptr_to([txl.cast(chunk_base + block * 8 + k, "int64") * N + col]))
+                        txl.ptx.ld.global_.f32(chunk_sums[k], part.ptr_to([txl.Cast("int64", chunk_base + block * 8 + k) * N + col]))
                 for k in range(8):
                     with txl.if_(block * 8 + k < num_chunks), txl.then_():
                         txl.assign(acc_total, acc_total + chunk_sums[k])
-            txl.ptx.st.global_.f32(out.ptr_to([txl.cast(group_idx, "int64") * N + col]), acc_total)
+            txl.ptx.st.global_.f32(out.ptr_to([txl.Cast("int64", group_idx) * N + col]), acc_total)
 
     return entry_function(segment_combine.compile(TARGET))
 
