@@ -342,7 +342,7 @@ def test_fp8_packed_weight_scale(case):
     m, n, k = (case["axes"][key] for key in ("M", "N", "K"))
     weight = fp8_linear_input((n, k), 17, 0.02)
     w, scale, wt, scale_t = fp8_quant_weight(weight)
-    quantize_input = torch.compile(FP8Linear.quantize_input, backend="aot_eager", fullgraph=True)
+    quantize_input = torch.compile(FP8Linear.quantize_input, fullgraph=True)
     for codes, compact in ((w, scale), (wt, scale_t)):
         rows, cols = codes.shape
         x = fp8_linear_input((m, cols), 18)
@@ -354,6 +354,37 @@ def test_fp8_packed_weight_scale(case):
         x_packed, packed_activation, _, _ = quantize_input(x)
         actual = fp8_gemm_nt(x_packed, packed_activation, codes, packed, m, rows, x.device, x.dtype)
         assert torch.equal(actual, expected)
+
+
+@pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
+        and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
+        and c["axes"]["M"] == MIN_LOCAL,
+    ),
+)
+def test_fp8_batched_backward_scales(case):
+    m, n, k = (case["axes"][key] for key in ("M", "N", "K"))
+    x, dy = fp8_linear_input((m, k), 23), fp8_linear_input((m, n), 24)
+    weight = fp8_linear_input((n, k), 25, 0.02)
+    _, _, wt, wts = fp8_quant_weight(weight)
+    wts = fp8_pack_dense_weight_scale(wts, k, n)
+    _, _, xt, xts = fp8_quant_act(x)
+    dy8, dys, dyt, dyts = fp8_quant_grad(dy)
+
+    expected_dx = fp8_gemm_nt(dy8, dys, wt, wts, m, k, x.device, x.dtype)
+    expected_dw = torch.ones((n, k), device=x.device, dtype=torch.float32)
+    actual_dw = expected_dw.clone()
+    fp8_wgrad(dyt, dyts, xt, xts, expected_dw, accumulate=True)
+    actual_dx, dw = fp8_gemm_bwd(
+        dy, wt, wts, xt, xts, k, actual_dw, (dy8, dys, dyt, dyts), accumulate=True
+    )
+    assert dw is None
+    assert torch.equal(actual_dx, expected_dx)
+    assert torch.equal(actual_dw, expected_dw)
 
 
 WGRAD_CASES = params(
