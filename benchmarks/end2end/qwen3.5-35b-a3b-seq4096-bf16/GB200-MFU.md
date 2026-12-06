@@ -25,11 +25,22 @@ previous step of that process and about 9.1 s in unprofiled runs with the same l
 unprofiled timings for MFU and treat the captured communication and idle costs as
 measurements of the instrumented run. See the [H200 profile and benchmark](../qwen3.5-35b-a3b-seq4096-fp8-dm/H200.md).
 
+A second all-rank capture on current source, job 9667152, took 14.66 s with Nsight
+and 10.42 s before capture on the same nodes. It measured 7.17 s of compute/copy,
+5.08 s exposed EP, 0.52 s exposed FSDP and 1.80 s GPU idle, including 1.18 s before
+the next matched submission. Changing Nsight's CUDA event tracing left substantial
+overhead and reproduced the main proportions of the earlier trace.
+
 The 28.8k tok/s/GPU result comes from PP1/EP8/mb2 on two nodes in the same NVL72 rack
 (job 9665861).
 PP1 still uses DualPipeV's local forward/backward chunk schedule. The attention and
 expert meshes each cover one pipeline stage, so eight GPUs support EP8 at PP1 and at
 most EP4 at PP2.
+
+## Attention validation
+
+- Job 9666958 imported Delta-Matching FA4 build `b2edfab9f8fa81205884cdc9c0b8859cd32934d3`. BF16 causal attention used B=2, S=4,096, 16 Q heads, 2 KV heads and D=256. The first loss was finite and the post-backward gradient norm was NaN. Isolated forward and backward at that shape were finite on both builds in job 9667234, so the failing kernel is unconfirmed. The released-package rerun 9667152 had finite losses and gradients in all nine steps.
+- The published BF16 35B timing used released FA4 4.0.0b28. Native SM100 FP8+DM dispatches through separate forward and backward kernels, which returned finite outputs and gradients in the mb4 probe. Its published 24-step loss check was finite.
 
 ## FLOP accounting
 
@@ -85,7 +96,10 @@ Even with all exposed waits removed, that leaves 2.19 s of GPU work to recover.
    EP includes data movement and skew from earlier work. Profiled peer waiting is large
    enough that this trace cannot establish the production link cost. PP1 has zero PP
    transfers or fills across ranks. Moving EP4 inside a node trades the cross-node expert
-   traffic for FSDP or pipeline traffic, depending on PP.
+   traffic for FSDP or pipeline traffic, depending on PP. The replay's cross-node BF16
+   expert payload is about 683 GB sent and 683 GB received per GPU per step, including
+   both directions of dispatch and combine. At 1.8 TB/s bidirectional NVLink peak this
+   implies a 0.76 s payload-only floor, before message latency, contention and overlap.
 2. **GPU submission gaps.** GPU idle is 1,874 ms in the captured GB200 step. It is 419 ms
    on H200. Of the GB200 gaps, 1,186 ms elapsed before submission of the next matched
    kernel. The trace has a median 177,155 GPU kernel launches per rank. Per-layer
@@ -109,6 +123,25 @@ Even with all exposed waits removed, that leaves 2.19 s of GPU work to recover.
    capture provides kernel times without DRAM counters, so it cannot establish an
    HBM-bound fraction. Norms/router/permute sped up 1.39× and head/loss sped up 2.48×.
    The head/loss and optimizer account for another 693 ms.
+
+## Measured tuning
+
+Both arms of job 9667152 used `5e94ad5`, released FA4, PP1/EP8, 512 sequences of 4,096
+tokens, routing replay, the default allocator and the same two nodes
+(`nvl72003-T01/T02`). The comparison uses the median of unprofiled steps 7 and 8.
+
+| PP1/EP8 recipe | Step | tok/s/GPU | MFU | Peak allocated/reserved GiB |
+| --- | ---: | ---: | ---: | ---: |
+| mb2 control | 10.417 s | 25,165 | 19.06% | 137.20 / 154.21 |
+| mb4, 1,024-row head chunks, activation memory budget 0.5 | 9.422 s | 27,823 | 21.07% | 164.44 / 177.41 |
+
+Doubling microbatch halves the number of EP exchanges and routing metadata handoffs for
+the same tokens. The combined mb4 recipe increased throughput by 10.6% over the fresh
+control. It used 23.2 GiB more reserved memory and remained 3.2% below the published
+28,750 tok/s/GPU result on the earlier source and nodes. Use `--micro-batch-size 4` on
+the [two-node BF16 recipe](gb200-2n4g/pp1-dp8-cp1-ep8/script.py) to reproduce the tuned
+configuration. The timings measure the combined change in batching, head chunking and
+recomputation.
 
 ### 122B confirmation
 
