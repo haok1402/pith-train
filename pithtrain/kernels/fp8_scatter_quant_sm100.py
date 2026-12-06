@@ -91,7 +91,7 @@ def pad_to_block(x):
     """
     x rounded up to a multiple of 128, as int32.
     """
-    return txl.shift_left(txl.shift_right(txl.Cast("int32", x) + 127, 7), 7)
+    return txl.shift_left(txl.shift_right(txl.cast(x, "int32") + 127, 7), 7)
 
 
 @functools.cache
@@ -129,7 +129,7 @@ def count_kernel(group_bound):
             txl.ptx["match.any.sync.b32"](match_mask, expert, txl.uint32(FULL_MASK))
             txl.ptx.popc.b32(match_count, match_mask)
             txl.ptx.bfind.u32(leader, match_mask)
-            with txl.if_(txl.And(is_valid, txl.Cast("uint32", lane) == leader)), txl.then_():
+            with txl.if_(txl.And(is_valid, txl.cast(lane, "uint32") == leader)), txl.then_():
                 txl.ptx.atom.shared.add.u32(prior_count, s_counts.ptr_to([expert]), match_count)
             txl.assign(slot_idx, slot_idx + THREADS)
         txl.ptx.bar.sync(txl.uint32(0), txl.uint32(THREADS))
@@ -151,7 +151,7 @@ def count_kernel(group_bound):
                 group_idx = lane * groups_per_lane + k
                 txl.ptx.ld.shared.u32(group_count, s_counts.ptr_to([group_idx]))
                 with txl.if_(group_idx < num_groups), txl.then_():
-                    txl.ptx.st.global_.s32(counts.ptr_to([group_idx]), txl.Cast("int32", group_count))
+                    txl.ptx.st.global_.s32(counts.ptr_to([group_idx]), txl.cast(group_count, "int32"))
                     txl.ptx.st.global_.s32(offs.ptr_to([group_idx]), acc_start + pad_to_block(group_count))
                     txl.ptx.st.global_.s32(ks_t.ptr_to([group_idx]), pad_to_block(group_count))
                 txl.assign(acc_start, acc_start + pad_to_block(group_count))
@@ -247,7 +247,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
         num_static_tiles = num_row_blocks * num_static_cols  # static tiles (columns < num_static_cols), split into equal contiguous ranges
 
         def tile_start_of(cta):
-            return txl.Cast("int32", txl.Cast("int64", cta) * num_static_tiles // num_ctas)
+            return txl.cast(txl.cast(cta, "int64") * num_static_tiles // num_ctas, "int32")
 
         tile_start, tile_end = txl.local_scalar("int32", init=tile_start_of(cta_idx)), txl.local_scalar("int32", init=tile_start_of(cta_idx + 1))
         first_row_block = txl.local_scalar("int32", init=tile_start // max(num_static_cols, 1))
@@ -320,8 +320,8 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 prefetch_unit = txl.local_scalar("int32", init=cta_idx * prefetch_chunk + lane * PREFETCH_UNITS)
                 with txl.while_(prefetch_unit < prefetch_end):
                     txl.ptx["cp.async.bulk.prefetch.L2.global"](
-                        gathered.ptr_to([txl.Cast("int64", prefetch_unit) * 4]),
-                        txl.Cast("uint32", min_fminf(prefetch_end - prefetch_unit, PREFETCH_UNITS) * 16),
+                        gathered.ptr_to([txl.cast(prefetch_unit, "int64") * 4]),
+                        txl.cast(min_fminf(prefetch_end - prefetch_unit, PREFETCH_UNITS) * 16, "uint32"),
                     )
                     txl.assign(prefetch_unit, prefetch_unit + 32 * PREFETCH_UNITS)
 
@@ -374,7 +374,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                     txl.assign(step_masks[unroll_idx], match_mask)
                     txl.ptx.popc.b32(match_count, match_mask)
                     txl.ptx.bfind.u32(leader, match_mask)
-                    with txl.if_(txl.And(step_experts[unroll_idx] >= 0, txl.Cast("uint32", lane) == leader)), txl.then_():
+                    with txl.if_(txl.And(step_experts[unroll_idx] >= 0, txl.cast(lane, "uint32") == leader)), txl.then_():
                         txl.ptx.red.shared.add.u32(hist.ptr_to([warp * group_bound + step_experts[unroll_idx]]), match_count)
                     with txl.if_(step_idx + unroll_idx < CACHE_STEPS), txl.then_():
                         txl.ptx.st.shared.s32(cache.ptr_to([cache_idx(step_idx + unroll_idx, 0)]), step_experts[unroll_idx])
@@ -403,7 +403,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 txl.assign(scratch_a, 0)
                 for warp_idx in range(WARPS):
                     txl.ptx.ld.shared.s32(before, hist.ptr_to([warp_idx * group_bound + stride_idx]))
-                    txl.assign(scratch_a, scratch_a + txl.Cast("int32", before))
+                    txl.assign(scratch_a, scratch_a + txl.cast(before, "int32"))
                 txl.assign(scratch_b, 0)
                 with txl.if_(scratch_a > 0), txl.then_():
                     txl.ptx.atom.global_.add.s32(scratch_b, group_total_addr(stride_idx), scratch_a)
@@ -424,7 +424,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 for warp_idx in range(WARPS):
                     txl.ptx.ld.shared.s32(before, hist.ptr_to([warp_idx * group_bound + stride_idx]))
                     txl.ptx.st.shared.s32(hist.ptr_to([warp_idx * group_bound + stride_idx]), scratch_a)
-                    txl.assign(scratch_a, scratch_a + txl.Cast("int32", before))
+                    txl.assign(scratch_a, scratch_a + txl.cast(before, "int32"))
                 txl.assign(stride_idx, stride_idx + THREADS)
 
         def rank_slots():
@@ -460,10 +460,10 @@ def fused_traced(N, group_bound, wide, is_large=False):
                     txl.ptx.ld.shared.s32(run_row, hist.ptr_to([warp * group_bound + expert]))
                 txl.ptx.bar.warp.sync(txl.uint32(FULL_MASK))
                 with txl.if_(expert >= 0), txl.then_():
-                    txl.assign(row, run_row + txl.Cast("int32", before))
-                    with txl.if_(txl.Cast("uint32", lane) == leader), txl.then_():
-                        txl.ptx.st.shared.s32(hist.ptr_to([warp * group_bound + expert]), run_row + txl.Cast("int32", match_count))
-                    txl.assign(row64, txl.Cast("int64", row))
+                    txl.assign(row, run_row + txl.cast(before, "int32"))
+                    with txl.if_(txl.cast(lane, "uint32") == leader), txl.then_():
+                        txl.ptx.st.shared.s32(hist.ptr_to([warp * group_bound + expert]), run_row + txl.cast(match_count, "int32"))
+                    txl.assign(row64, txl.cast(row, "int64"))
                     txl.ptx.st.global_.s64(reverse.ptr_to([slot_of_step(step_idx)]), row64)
                     txl.ptx.st.global_.s32(src_of_row.ptr_to([row]), source * src_stride)
                 txl.ptx.bar.warp.sync(txl.uint32(FULL_MASK))
@@ -524,17 +524,17 @@ def fused_traced(N, group_bound, wide, is_large=False):
             for j in range(rows_per_lane):
                 txl.ptx.ld.shared.s32(row_sources[j], slot_list.ptr_to([list_start + local_row(j)]))
             if is_large:
-                col_word = txl.local_scalar("int64", init=txl.Cast("int64", col // 2))
+                col_word = txl.local_scalar("int64", init=txl.cast(col // 2, "int64"))
             else:  # word index fits int32: padding rows (-1) stay negative, as 0 <= col/2 < N/2
                 col_word = txl.local_scalar("int32", init=col // 2)
             for j in range(rows_per_lane):
                 if is_large:
                     skip = row_sources[j] < 0 if not use_col_check else txl.Or(row_sources[j] < 0, col >= N)
-                    word_offset = col_word + txl.Cast("int64", row_sources[j]) * row_words
+                    word_offset = col_word + txl.cast(row_sources[j], "int64") * row_words
                 else:
                     word_idx = txl.local_scalar("int32", init=row_sources[j] + col_word)
                     skip = row_sources[j] < 0 if not use_col_check else txl.Or(row_sources[j] < 0, col >= N)
-                    word_offset = txl.Cast("int64", word_idx)
+                    word_offset = txl.cast(word_idx, "int64")
                 txl.ptx[copy_insn](stage_ptr(stage_idx, j), gathered.ptr_to([word_offset]), copy_bytes, txl.ptx.pred(skip))
 
         # column-outer order over the static tiles: every CTA sweeps the column tiles at about the
@@ -725,7 +725,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
             txl.assign(shfl_send, leaves[0])
             col_amax_bits = txl.bitwise_and(shfl_send, txl.uint32(0x7FFF7FFF))
             cvt_e8m0_pair(scale_pair, bf16_hi(col_amax_bits), bf16_lo(col_amax_bits))
-            scale_pair_u32 = txl.Cast("uint32", scale_pair)
+            scale_pair_u32 = txl.cast(scale_pair, "uint32")
             txl.assign(col_exp[0], txl.bitwise_and(scale_pair_u32, txl.uint32(0xFF)))
             txl.assign(col_exp[1], txl.shift_right(scale_pair_u32, txl.uint32(8)))
             txl.ptx.st.shared.u32(
@@ -758,7 +758,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                     # row j's exponent from the lane that reduced it
                     num_sel_bits = rows_per_lane.bit_length() - 1
                     src_lane = (lane & ~(lanes_per_row - 1)) + sum(((j >> (num_sel_bits - 1 - bit_idx)) & 1) * (lanes_per_row >> (bit_idx + 1)) for bit_idx in range(num_sel_bits))
-                    txl.ptx.shfl_sync.idx.b32(shfl_peer, row_exp, txl.uint32(src_lane) if isinstance(src_lane, int) else txl.Cast("uint32", src_lane), txl.uint32(31), txl.uint32(FULL_MASK))
+                    txl.ptx.shfl_sync.idx.b32(shfl_peer, row_exp, txl.uint32(src_lane) if isinstance(src_lane, int) else txl.cast(src_lane, "uint32"), txl.uint32(31), txl.uint32(FULL_MASK))
                     rcp_half = txl.shift_left(txl.uint32(254) - shfl_peer, txl.uint32(7))
                     txl.assign(row_rcp, rcp_half | txl.shift_left(rcp_half, txl.uint32(16)))
 
@@ -822,7 +822,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 txl.assign(tail_source, -1)
                 with txl.if_(row_block + block_offset < num_row_blocks), txl.then_():
                     txl.ptx.ld.global_.s32(tail_source, src_of_row.ptr_to([tail_row]))
-                tail_word_offset = txl.Cast("int64", tail_source) * (row_words // src_stride) + (col_start // 2) + col_lane * 4
+                tail_word_offset = txl.cast(tail_source, "int64") * (row_words // src_stride) + (col_start // 2) + col_lane * 4
                 txl.ptx[copy_insn](s_stage.ptr_to([(j * THREADS + tidx) * 4]), gathered.ptr_to([tail_word_offset]), copy_bytes, txl.ptx.pred(tail_source < 0))
             txl.ptx.cp.async_.commit_group()
             txl.ptx.cp.async_.wait_group(0)
@@ -845,7 +845,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 amax_bits = txl.bitwise_and(row_max[0], txl.uint32(0x7FFF7FFF))
                 amax = max_fmaxf(bf16_lo(amax_bits), bf16_hi(amax_bits))
                 cvt_e8m0_pair(scale_pair, txl.float32(0.0), amax)
-                txl.assign(row_exp, txl.bitwise_and(txl.Cast("uint32", scale_pair), txl.uint32(0xFF)))
+                txl.assign(row_exp, txl.bitwise_and(txl.cast(scale_pair, "uint32"), txl.uint32(0xFF)))
                 rcp_half = txl.shift_left(txl.uint32(254) - row_exp, txl.uint32(7))
                 txl.assign(row_rcp, rcp_half | txl.shift_left(rcp_half, txl.uint32(16)))
                 tail_row = (row_block + block_offset) * BLOCK + warp_in_block * 32 + j * 4 + row_sub
@@ -860,7 +860,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                         txl.ptx.cvt.rn.satfinite.e4m3x2.bf16x2(fp8_pairs[k], scaled)
                     txl.ptx.mov.b32(packed[0], fp8_pairs[0], fp8_pairs[1])
                     txl.ptx.mov.b32(packed[1], fp8_pairs[2], fp8_pairs[3])
-                    txl.ptx.st.global_.v2.b32(x_fp8.ptr_to([txl.Cast("int64", tail_row) * (N // 4) + col_start // 4 + col_lane * 2]), packed[0], packed[1])
+                    txl.ptx.st.global_.v2.b32(x_fp8.ptr_to([txl.cast(tail_row, "int64") * (N // 4) + col_start // 4 + col_lane * 2]), packed[0], packed[1])
 
         def fold_tail_col_scales(tail):
             """
@@ -889,7 +889,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 txl.ptx[MAX_ABS](leaves[0], leaves[0], leaves[1])
                 col_amax_bits = txl.bitwise_and(leaves[0], txl.uint32(0x7FFF7FFF))
                 cvt_e8m0_pair(scale_pair, bf16_hi(col_amax_bits), bf16_lo(col_amax_bits))
-                scale_pair_u32 = txl.Cast("uint32", scale_pair)
+                scale_pair_u32 = txl.cast(scale_pair, "uint32")
                 txl.assign(col_exp[0], txl.bitwise_and(scale_pair_u32, txl.uint32(0xFF)))
                 txl.assign(col_exp[1], txl.shift_right(scale_pair_u32, txl.uint32(8)))
                 txl.ptx.st.shared.u32(
@@ -917,7 +917,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                         txl.ptx.cvt.rn.satfinite.e4m3x2.bf16x2(fp8_pairs[k], scaled)
                     txl.ptx.mov.b32(packed[0], fp8_pairs[0], fp8_pairs[1])
                     txl.ptx.mov.b32(packed[1], fp8_pairs[2], fp8_pairs[3])
-                    txl.ptx.st.global_.v2.b32(x_ch.ptr_to([txl.Cast("int64", tail_row) * (N // 4) + col_start // 4 + col_lane * 2]), packed[0], packed[1])
+                    txl.ptx.st.global_.v2.b32(x_ch.ptr_to([txl.cast(tail_row, "int64") * (N // 4) + col_start // 4 + col_lane * 2]), packed[0], packed[1])
 
         sort_range = start_range("sort")
         mark("entry")
@@ -931,7 +931,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
         match_count = txl.local_scalar("uint32")
         leader = txl.local_scalar("uint32")
         before = txl.local_scalar("uint32")  # lanes of the match before this one; also a histogram load
-        lanes_below = txl.shift_left(txl.uint32(1), txl.Cast("uint32", lane)) - txl.uint32(1)
+        lanes_below = txl.shift_left(txl.uint32(1), txl.cast(lane, "uint32")) - txl.uint32(1)
         # loop counter and two scratch registers, reused by the sort phases
         stride_idx = txl.local_scalar("int32")
         scratch_a = txl.local_scalar("int32")
@@ -1042,7 +1042,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
             amax_bits = txl.bitwise_and(row_max[0], txl.uint32(0x7FFF7FFF))
             amax = max_fmaxf(bf16_lo(amax_bits), bf16_hi(amax_bits))
             cvt_e8m0_pair(scale_pair, txl.float32(0.0), amax)
-            txl.assign(row_exp, txl.bitwise_and(txl.Cast("uint32", scale_pair), txl.uint32(0xFF)))
+            txl.assign(row_exp, txl.bitwise_and(txl.cast(scale_pair, "uint32"), txl.uint32(0xFF)))
             lane_row_start = row_start + warp * rows_per_warp + row_sub
             with txl.if_(txl.And((lane & (lanes_per_row // rows_per_lane - 1)) == 0, scale_col < num_scale_cols)), txl.then_():
                 txl.ptx.st.global_.f32(
@@ -1058,7 +1058,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 txl.ptx.st.shared.s32(s_dynamic_slots.ptr_to([store_slot * BLOCK + tidx - (THREADS - BLOCK)]), slot_value)
             with txl.if_(warp >= num_fold_warps), txl.then_():
                 txl.ptx.bar.arrive(txl.uint32(1), txl.uint32(THREADS))
-            txl.assign(out_word_base, txl.Cast("int64", lane_row_start) * (N // 4) + txl.Cast("int64", col // 4))
+            txl.assign(out_word_base, txl.cast(lane_row_start, "int64") * (N // 4) + txl.cast(col // 4, "int64"))
             if blocks_per_insn > 1:
                 # wide (one CTA per SM, no sibling CTA to hide the fold): the fold warps fold first
                 # and publish the column scales with bar.arrive(2), then quantize their x_fp8 rows;

@@ -90,7 +90,7 @@ def e8m0_scale_bits(amax):
     txl.ptx.cvt.rp.satfinite.ue8m0x2.f32(scale_pair, txl.float32(0.0), scale_f32)
     # The E8M0 byte becomes an fp32 exponent, at least 2^-126; the reciprocal negates the exponent.
     scale_bits = txl.local_scalar("uint32")
-    txl.ptx.max.u32(scale_bits, (txl.Cast("uint32", scale_pair) & txl.uint32(0xFF)) << txl.uint32(23), txl.uint32(1 << 23))
+    txl.ptx.max.u32(scale_bits, (txl.cast(scale_pair, "uint32") & txl.uint32(0xFF)) << txl.uint32(23), txl.uint32(1 << 23))
     rcp_bits = txl.local_scalar("uint32", init=txl.uint32(254 << 23) - scale_bits)
     return scale_bits, rcp_bits
 
@@ -104,7 +104,7 @@ def cast_e4m3x2(hi, lo, rcp):
     txl.ptx.mul.rn.f32(lo_scaled, lo, rcp)
     packed = txl.local_scalar("uint16")
     txl.ptx.cvt.rn.satfinite.e4m3x2.f32(packed, hi_scaled, lo_scaled)
-    return txl.Cast("uint32", packed)
+    return txl.cast(packed, "uint32")
 
 
 def bf16_word_to_fp8x2(word, rcp):
@@ -383,7 +383,7 @@ def compile_quant_generic(dtype):
                 if is_bf16:
                     value_bf16 = txl.local_scalar("uint16")
                     txl.ptx.ld.global_.nc.b16(value_bf16, x.ptr_to([x_offset + sxn * (2 * i)]))
-                    txl.ptx.mov.b32(values[i], txl.Cast("uint32", value_bf16) << txl.uint32(16))
+                    txl.ptx.mov.b32(values[i], txl.cast(value_bf16, "uint32") << txl.uint32(16))
                 else:
                     txl.ptx.ld.global_.nc.b32(values[i], x.ptr_to([x_offset + sxn * (2 * i)]))
             txl.ptx.max.u32(acc_amax, acc_amax, values[i] & txl.uint32(0x7FFFFFFF))
@@ -395,7 +395,7 @@ def compile_quant_generic(dtype):
             n_idx = tile_row * BLOCK + row_parity + 2 * i
             fp8_pair = cast_e4m3x2(txl.float32(0.0), txl.reinterpret(values[i], ty="float32"), rcp)
             with txl.if_(txl.And(k_ok, n_idx < N)), txl.then_():
-                byte = txl.Cast("uint8", fp8_pair)
+                byte = txl.cast(fp8_pair, "uint8")
                 txl.ptx.st.global_.b8(out.ptr_to([(as_i64(group_idx) * as_i64(N) + as_i64(n_idx)) * as_i64(K) + as_i64(k_idx)]), byte)
                 txl.ptx.st.global_.b8(out_t.ptr_to([(as_i64(group_idx) * as_i64(K) + as_i64(k_idx)) * as_i64(N) + as_i64(n_idx)]), byte)
         store_tile_scale(tid, sc, sct, scale_bits, group_idx, tile_row, tile_col, R, C)
@@ -517,7 +517,7 @@ def amax_or_cast_shard_tile(tid, warp, lane, s_reduce, x_addr, out_addr, amax_ad
         with txl.if_(tid == 0), txl.then_():
             amax_bf16 = txl.local_scalar("uint16")
             txl.ptx.cvt.rn.bf16.f32(amax_bf16, txl.reinterpret(amax_bits, ty="float32"))
-            txl.ptx.st.global_.f32(amax_addr, txl.reinterpret(txl.Cast("uint32", amax_bf16) << txl.uint32(16), ty="float32"))
+            txl.ptx.st.global_.f32(amax_addr, txl.reinterpret(txl.cast(amax_bf16, "uint32") << txl.uint32(16), ty="float32"))
         return
 
     amax = txl.local_scalar("float32")
@@ -539,8 +539,8 @@ def amax_or_cast_shard_tile(tid, warp, lane, s_reduce, x_addr, out_addr, amax_ad
         else:
             value_bf16 = txl.local_scalar("uint16")
             txl.ptx.cvt.rn.bf16.f32(value_bf16, txl.reinterpret(values[pass_idx], ty="float32"))
-            fp8_pair = cast_e4m3x2(txl.float32(0.0), txl.reinterpret(txl.Cast("uint32", value_bf16) << txl.uint32(16), ty="float32"), rcp)
-            txl.ptx.st.global_.b8(addr, txl.Cast("uint8", fp8_pair), pred=row_ok)
+            fp8_pair = cast_e4m3x2(txl.float32(0.0), txl.reinterpret(txl.cast(value_bf16, "uint32") << txl.uint32(16), ty="float32"), rcp)
+            txl.ptx.st.global_.b8(addr, txl.cast(fp8_pair, "uint8"), pred=row_ok)
 
 
 CAST_SPLIT = 4
@@ -907,11 +907,11 @@ def find_entry(s_table, num_entries, fields, start_field, key):
 def read_shared_field(s_table, entry_idx, fields, field_idx, dtype="int32"):
     value = txl.local_scalar("int64")
     txl.ptx.ld.shared.s64(value, s_table.ptr_to([entry_idx * fields + field_idx]))
-    return txl.local_scalar(dtype, init=txl.Cast(dtype, value)) if dtype != "int64" else value
+    return txl.local_scalar(dtype, init=txl.cast(value, dtype)) if dtype != "int64" else value
 
 
 def offset_handle(base, offset, elem_bytes):
-    return txl.reinterpret(txl.Cast("uint64", base) + txl.Cast("uint64", offset * elem_bytes), ty="handle")
+    return txl.reinterpret(txl.cast(base, "uint64") + txl.cast(offset * elem_bytes, "uint64"), ty="handle")
 
 
 def table_capacity(num_entries):
@@ -924,7 +924,7 @@ def table_capacity(num_entries):
 def read_global_field(table, entry_idx, field_idx, dtype="int32"):
     value = txl.local_scalar("int64")
     txl.ptx.ld.global_.nc.s64(value, table.ptr_to([as_i64(entry_idx * SA_FIELDS + field_idx)]))
-    return txl.local_scalar(dtype, init=txl.Cast(dtype, value)) if dtype != "int64" else value
+    return txl.local_scalar(dtype, init=txl.cast(value, dtype)) if dtype != "int64" else value
 
 
 @functools.cache
