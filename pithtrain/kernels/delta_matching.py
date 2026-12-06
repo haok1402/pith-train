@@ -1,5 +1,5 @@
 """
-Dispatch the Delta-Matching attention used by the Qwen3.5 MoE training recipes.
+Dispatch the Delta-Matching attention used by the Qwen3.5 training recipes.
 """
 
 import torch
