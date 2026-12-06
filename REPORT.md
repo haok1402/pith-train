@@ -1,7 +1,19 @@
 # Dense Qwen3.5 on H200
 
+| Model | 4K | 64K ring | 64K head |
+| --- | ---: | ---: | ---: |
+| 0.8B | 1.132× | 1.196× | 1.218× |
+| 2B | 1.276× | 1.240× | 1.257× |
+| 4B | 1.300× | 1.275× | 1.330× |
+| 9B | 1.345× | 1.322× | 1.364× |
+| 27B | 1.314× | 1.422× | 1.421× |
+
+The table shows FP8+DM throughput relative to BF16.
+
+## Benchmark method
+
 All runs use H200s. The 0.8B through 9B models use eight GPUs and 27B uses 16.
-Both MFUs use the H200 BF16 dense peak of 0.99 PFLOP/s.
+MFU for both precisions uses the H200 BF16 dense peak of 0.99 PFLOP/s.
 Each comparison runs 12 steps in BF16/FP8/FP8/BF16 order in the same allocation.
 Throughput averages the two medians for steps 7–12, with zero timed JIT
 compilations on every rank. The loss gap is the largest absolute difference
