@@ -58,22 +58,19 @@ def received_tokens(rows: int, H: int, gen: torch.Generator) -> torch.Tensor:
     return x.to(torch.bfloat16)
 
 
-@pytest.mark.parametrize("case", params("fp8_scatter_quant", keep=REALISTIC))
-def test_scatter_quant(case: dict) -> None:
-    a = case["axes"]
-    G, H, counts = a["G"], a["hidden"], a["group_sizes"]
-    gen = torch.Generator(device="cuda").manual_seed(seed_of(case))
-    inp = stage3_input(case, gen)
-    expert_idxs, expand_idx = inp["expert_idxs"], inp["expand_idx"]
-    gathered = received_tokens(inp["num_src"], H, gen)
-    quantized, reverse, offs, ks, ks_tensor = scatter_quant(gathered, expert_idxs, G, expand_idx, group_counts=inp["group_counts"])  # fmt: skip
+def check_scatter_quant(gathered, expert_idxs, expand_idx, counts, result):
+    quantized, reverse, offs, ks, ks_tensor = result
+    G, H = len(counts), gathered.size(1)
     check_layout(offs, ks_tensor, ks, counts)
     M = sum(ks)
-    assert M == a["fp8_rows"]
-    check_placement(reverse, expert_idxs, counts, ks, M)
     x_fp8, x_scale, x_ch, x_ch_scale = quantized
+    stable = torch.cuda.get_device_capability()[0] == 9
+    check_placement(reverse, expert_idxs, counts, ks, M, stable=stable)
     assert x_fp8.shape == (M, H) and x_scale.shape == (M, -(-H // BLOCK))
-    assert x_ch.shape == (M * H,) and x_ch_scale.shape == (H, M // BLOCK)  # K-major per group
+    if stable:
+        assert x_ch.shape == (M * H,) and x_ch_scale.shape == (H, M // BLOCK)
+    else:
+        assert x_ch.shape == (M, H) and x_ch_scale.shape == (M // BLOCK, H)
     src = torch.full((M,), -1, **I64)
     src[reverse] = expand_idx if expand_idx is not None else torch.arange(expert_idxs.numel(), **I64)  # fmt: skip
     for group, group_start, start, end in routing_row_chunks(ks):
@@ -85,14 +82,60 @@ def test_scatter_quant(case: dict) -> None:
         assert_fp8_equal(x_fp8[start:end], q, "x_fp8")
         assert_scale_equal(x_scale[start:end], s, "x_scale")
         q, s = fp8_quant_grad_reference(dense.T)  # per channel: 128 rows x 1 column blocks
-        size, first, last = ks[group], start - group_start, end - group_start
-        data = x_ch[group_start * H : (group_start + size) * H].view(H, size)[:, first:last]
-        scale = x_ch_scale[:, start // BLOCK : end // BLOCK]
+        if stable:
+            size, first, last = ks[group], start - group_start, end - group_start
+            data = x_ch[group_start * H : (group_start + size) * H].view(H, size)[:, first:last]
+            scale = x_ch_scale[:, start // BLOCK : end // BLOCK]
+        else:
+            data = x_ch[start:end].T
+            scale = x_ch_scale[start // BLOCK : end // BLOCK].T
         assert_fp8_equal(data, q, "x_ch_fp8")
         assert_scale_equal(scale, s, "x_ch_scale")
     hint = fp8_group_indices(offs, M)
-    want = torch.repeat_interleave(torch.arange(G, device="cuda", dtype=torch.int32), ks_tensor, output_size=M)  # fmt: skip
-    assert hint.dtype == torch.int32 and hint.shape == (M,) and torch.equal(hint, want)
+    if stable:
+        want = torch.repeat_interleave(torch.arange(G, device="cuda", dtype=torch.int32), ks_tensor, output_size=M)  # fmt: skip
+        assert hint.dtype == torch.int32 and hint.shape == (M,) and torch.equal(hint, want)
+    else:
+        assert hint is None
+
+
+@pytest.mark.parametrize("case", params("fp8_scatter_quant", keep=REALISTIC))
+def test_scatter_quant(case: dict) -> None:
+    a = case["axes"]
+    G, H, counts = a["G"], a["hidden"], a["group_sizes"]
+    gen = torch.Generator(device="cuda").manual_seed(seed_of(case))
+    inp = stage3_input(case, gen)
+    expert_idxs, expand_idx = inp["expert_idxs"], inp["expand_idx"]
+    gathered = received_tokens(inp["num_src"], H, gen)
+    result = scatter_quant(gathered, expert_idxs, G, expand_idx, group_counts=inp["group_counts"])
+    assert sum(result[3]) == a["fp8_rows"]
+    check_scatter_quant(gathered, expert_idxs, expand_idx, counts, result)
+
+
+@pytest.mark.parametrize("H", [2048, 3072])
+@pytest.mark.parametrize("G", [16, 32])
+@pytest.mark.parametrize("m", [131072, 262144])
+def test_scatter_quant_large(H: int, G: int, m: int) -> None:
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100 static row ranges")
+    gathered, experts, expand, counts = large_scatter_inputs(H, G, m)
+    result = scatter_quant(gathered, experts, G, expand, group_counts=counts)
+    check_scatter_quant(gathered, experts, expand, counts, result)
+
+
+def large_scatter_inputs(H: int, G: int, m: int):
+    # Route each token to eight distinct experts out of 256, then select the local routes.
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    global_experts = 256
+    tokens = (m + max(1024, m // 16)) * global_experts // (G * 8)
+    scores = torch.rand((tokens, global_experts), generator=gen, device="cuda")
+    routes = scores.topk(8, dim=1, sorted=False).indices
+    token, rank = (routes < G).nonzero(as_tuple=True)
+    assert token.numel() >= m
+    experts = routes[token[:m], rank[:m]]
+    sources, expand = torch.unique_consecutive(token[:m], return_inverse=True)
+    counts = torch.bincount(experts, minlength=G).tolist()
+    return received_tokens(sources.numel(), H, gen), experts, expand, counts
 
 
 @pytest.mark.parametrize(

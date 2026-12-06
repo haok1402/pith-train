@@ -79,7 +79,7 @@ WIDE_MIN_ROW_BLOCKS = 250  # wide from 250 row blocks: Qwen EP2 (285+) and GPT-O
 UNROLL = 4  # slot loads in flight per lane in the count pass
 STAGES = 3
 SM_COUNT = 148
-MAX_STATIC_ROW_BLOCKS = 8  # row blocks a CTA's static tile range may touch
+STATIC_CACHE_ROW_BLOCKS = 8  # cache short static ranges; longer ranges read the row map directly
 CLAIM_AHEAD = 5  # dynamic tiles claimed ahead (claim, store, load: one iteration each)
 CLAIM_RING = 8  # claimed dynamic tiles in flight: (row block | column << 20) and their slot lists
 MAX_CACHE_STEPS = 16  # count-pass steps cached in the idle stage ring: warps x steps x 32 lanes x 3 words
@@ -161,11 +161,11 @@ def count_kernel(group_bound):
 
 
 @functools.cache
-def fused_kernel(N, group_bound, wide, is_large=False):
+def fused_kernel(N, group_bound, wide, is_large, cache_static):
     """
     The compiled cooperative kernel for one compile-time configuration.
     """
-    prim_func = fused_traced(N, group_bound, wide, is_large).func  # cooperative launch: LaunchConfig(cooperative=True)
+    prim_func = fused_traced(N, group_bound, wide, is_large, cache_static).func  # cooperative launch: LaunchConfig(cooperative=True)
     return entry_function(tvm_tirx.tirx.compile(tvm_tirx.IRModule({"main": prim_func}), target=TARGET, pipeline="tirx"))
 
 
@@ -185,7 +185,7 @@ def smem_bytes(N, group_bound, wide):
     Shared memory one CTA of the fused kernel uses.
     """
     warps, _, TILE_N = stream_config(N, wide)
-    return STAGES * BLOCK * TILE_N * 2 + (MAX_STATIC_ROW_BLOCKS + CLAIM_RING) * BLOCK * 4 + 2 * warps * TILE_N * 2 + TILE_N * 4 + 3 * group_bound * 4 + 512
+    return STAGES * BLOCK * TILE_N * 2 + (STATIC_CACHE_ROW_BLOCKS + CLAIM_RING) * BLOCK * 4 + 2 * warps * TILE_N * 2 + TILE_N * 4 + 3 * group_bound * 4 + 512
 
 
 class TailTask:
@@ -204,7 +204,7 @@ class TailTask:
 
 
 @functools.cache
-def fused_traced(N, group_bound, wide, is_large=False):
+def fused_traced(N, group_bound, wide, is_large, cache_static):
     """
     The traced cooperative kernel: count, rank, then stream (module docstring).
     """
@@ -259,7 +259,8 @@ def fused_traced(N, group_bound, wide, is_large=False):
         s_group_count = smem.alloc([group_bound], txl.i32)
         s_group_start = smem.alloc([group_bound], txl.i32)
         s_cta_base = smem.alloc([group_bound], txl.i32)
-        s_static_slots = smem.alloc([MAX_STATIC_ROW_BLOCKS * BLOCK], txl.i32)
+        if cache_static:
+            s_static_slots = smem.alloc([STATIC_CACHE_ROW_BLOCKS * BLOCK], txl.i32)
         s_dynamic_slots = smem.alloc([CLAIM_RING * BLOCK], txl.i32)
         s_claimed = smem.alloc([CLAIM_RING], txl.i32)
         s_col_partials = smem.alloc([2 * WARPS * TILE_N // 2], txl.u32)
@@ -471,7 +472,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 txl.assign(step_idx, step_idx + 1)
 
         def load_static_slot_lists():
-            for piece in range(MAX_STATIC_ROW_BLOCKS * BLOCK // THREADS):
+            for piece in range(STATIC_CACHE_ROW_BLOCKS * BLOCK // THREADS):
                 slot_pos = piece * THREADS + tidx
                 with txl.if_(txl.And(tile_end > tile_start, first_row_block + (slot_pos >> 7) <= last_row_block)), txl.then_():
                     txl.ptx.ld.global_.b32(scratch_b, src_of_row.ptr_to([(first_row_block + (slot_pos >> 7)) * BLOCK + (slot_pos & 127)]))
@@ -481,18 +482,25 @@ def fused_traced(N, group_bound, wide, is_large=False):
             txl.ptx.atom.global_.add.s32(claimed_ordinal, ws.ptr_to([group_bound]), txl.int32(1))
 
         def store_claim(ring_slot):  # thread THREADS - 1
-            claim_col = txl.local_scalar("int32", init=claimed_ordinal // num_row_blocks)
-            txl.ptx.st.shared.s32(
-                s_claimed.ptr_to([ring_slot]),
-                txl.Select(claimed_ordinal < num_dynamic, (claimed_ordinal - claim_col * num_row_blocks) | txl.shift_left(claim_col + num_static_cols, 20), txl.int32(-1)),
-            )
+            if cache_static:
+                claim_col = txl.local_scalar("int32", init=claimed_ordinal // num_row_blocks)
+                claim_id = (claimed_ordinal - claim_col * num_row_blocks) | txl.shift_left(claim_col + num_static_cols, 20)
+            else:
+                claim_id = claimed_ordinal
+            txl.ptx.st.shared.s32(s_claimed.ptr_to([ring_slot]), txl.Select(claimed_ordinal < num_dynamic, claim_id, txl.int32(-1)))
+
+        def claimed_row_block(claim_id):
+            return claim_id & 0xFFFFF if cache_static else claim_id % num_row_blocks
+
+        def claimed_tile_col(claim_id):
+            return claim_id >> 20 if cache_static else num_static_cols + claim_id // num_row_blocks
 
         def load_dynamic_slots(ring_slot):  # 128 threads
             # the last four warps: never fold warps, so the synchronous slot-list load stays off the column-scale chain
             with txl.if_(tidx >= THREADS - BLOCK), txl.then_():
                 txl.ptx.ld.shared.s32(scratch_a, s_claimed.ptr_to([ring_slot]))
                 with txl.if_(scratch_a >= 0), txl.then_():
-                    txl.ptx.ld.global_.b32(scratch_b, src_of_row.ptr_to([(scratch_a & 0xFFFFF) * BLOCK + tidx - (THREADS - BLOCK)]))
+                    txl.ptx.ld.global_.b32(scratch_b, src_of_row.ptr_to([claimed_row_block(scratch_a) * BLOCK + tidx - (THREADS - BLOCK)]))
                     txl.ptx.st.shared.s32(s_dynamic_slots.ptr_to([ring_slot * BLOCK + tidx - (THREADS - BLOCK)]), scratch_b)
 
         def preclaim_dynamic_tiles():
@@ -520,10 +528,13 @@ def fused_traced(N, group_bound, wide, is_large=False):
 
         use_col_check = not (N % TILE_N == 0 or has_tail64)  # else every stream tile column lies inside N
 
-        def issue_tile(slot_list, list_start, tile_col, stage_idx):
+        def issue_tile(slot_list, list_start, tile_col, stage_idx, global_slots=False):
             col = tile_col * TILE_N + col_sub * BLOCK + col_lane * lane_elems
             for j in range(rows_per_lane):
-                txl.ptx.ld.shared.s32(row_sources[j], slot_list.ptr_to([list_start + local_row(j)]))
+                if global_slots:
+                    txl.ptx.ld.global_.b32(row_sources[j], slot_list.ptr_to([list_start + local_row(j)]))
+                else:
+                    txl.ptx.ld.shared.s32(row_sources[j], slot_list.ptr_to([list_start + local_row(j)]))
             if is_large:
                 col_word = txl.local_scalar("int64", init=txl.cast(col // 2, "int64"))
             else:  # word index fits int32: padding rows (-1) stay negative, as 0 <= col/2 < N/2
@@ -568,14 +579,17 @@ def fused_traced(N, group_bound, wide, is_large=False):
             def issue_dynamic():
                 txl.ptx.ld.shared.s32(issue_id, s_claimed.ptr_to([(ordinal - num_static) & (CLAIM_RING - 1)]))
                 with txl.if_(issue_id >= 0), txl.then_():
-                    issue_tile(s_dynamic_slots, ((ordinal - num_static) & (CLAIM_RING - 1)) * BLOCK, issue_id >> 20, stage_idx)
+                    issue_tile(s_dynamic_slots, ((ordinal - num_static) & (CLAIM_RING - 1)) * BLOCK, claimed_tile_col(issue_id), stage_idx)
 
             if num_static_cols == 0:
                 issue_dynamic()
                 return
             with txl.if_(ordinal < num_static):
                 with txl.then_():
-                    issue_tile(s_static_slots, (issue_block - first_row_block) * BLOCK, issue_col, stage_idx)
+                    if cache_static:
+                        issue_tile(s_static_slots, (issue_block - first_row_block) * BLOCK, issue_col, stage_idx)
+                    else:
+                        issue_tile(src_of_row, issue_block * BLOCK, issue_col, stage_idx, global_slots=True)
                     iter_next(issue_block, issue_col)
                 with txl.else_():
                     issue_dynamic()
@@ -609,11 +623,11 @@ def fused_traced(N, group_bound, wide, is_large=False):
                         txl.assign(tile_col, proc_col)
                         iter_next(proc_block, proc_col)
                     with txl.else_():
-                        txl.assign(row_block, proc_id & 0xFFFFF)
-                        txl.assign(tile_col, proc_id >> 20)
+                        txl.assign(row_block, claimed_row_block(proc_id))
+                        txl.assign(tile_col, claimed_tile_col(proc_id))
             else:
-                txl.assign(row_block, proc_id & 0xFFFFF)
-                txl.assign(tile_col, proc_id >> 20)
+                txl.assign(row_block, claimed_row_block(proc_id))
+                txl.assign(tile_col, claimed_tile_col(proc_id))
             return row_block, tile_col
 
         def advance_claims():
@@ -628,7 +642,7 @@ def fused_traced(N, group_bound, wide, is_large=False):
                 with txl.if_(tidx >= THREADS - BLOCK), txl.then_():
                     txl.ptx.ld.shared.s32(scratch_a, s_claimed.ptr_to([load_slot]))
                     with txl.if_(scratch_a >= 0), txl.then_():
-                        txl.ptx.ld.global_.b32(slot_value, src_of_row.ptr_to([(scratch_a & 0xFFFFF) * BLOCK + tidx - (THREADS - BLOCK)]))
+                        txl.ptx.ld.global_.b32(slot_value, src_of_row.ptr_to([claimed_row_block(scratch_a) * BLOCK + tidx - (THREADS - BLOCK)]))
                         txl.assign(store_slot, load_slot)
                 txl.assign(load_slot, -1)
             with txl.if_(claim_slot >= 0), txl.then_():
@@ -974,7 +988,8 @@ def fused_traced(N, group_bound, wide, is_large=False):
             with txl.while_(stride_idx < group_bound):
                 txl.ptx.st.global_.s32(group_total_addr(stride_idx), txl.int32(0))
                 txl.assign(stride_idx, stride_idx + THREADS)
-        load_static_slot_lists()
+        if cache_static:
+            load_static_slot_lists()
 
         # dynamic tiles: ordinal q -> column num_static_cols + q // num_row_blocks, row block
         # q % num_row_blocks (column-major: the whole GPU sweeps the last columns in order)
@@ -1183,7 +1198,7 @@ def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padd
     ks = [(count + BLOCK - 1) // BLOCK * BLOCK for count in group_counts]
     rows = sum(ks)
     num_row_blocks = rows // BLOCK
-    # one cooperative wave of co-resident CTAs; contiguous equal tile ranges (<= MAX_STATIC_ROW_BLOCKS row blocks each)
+    # One cooperative wave of co-resident CTAs, with equal contiguous static tile ranges.
     wide = num_row_blocks >= WIDE_MIN_ROW_BLOCKS
     _, ctas_per_sm, TILE_N = stream_config(N, wide)
     blocks_per_insn = TILE_N // BLOCK
@@ -1192,8 +1207,10 @@ def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padd
     # 228 KiB of shared memory per SM, 1 KiB of it reserved per CTA
     num_resident = SM_COUNT * (ctas_per_sm if smem_bytes(N, group_bound, wide) * ctas_per_sm <= (228 - ctas_per_sm) << 10 else 1)
     num_ctas = min(num_resident, ntiles)
-    num_dynamic_cols = max(1, num_tile_cols // 2)
-    assert -(-num_row_blocks * (num_tile_cols - num_dynamic_cols) // num_ctas) <= (MAX_STATIC_ROW_BLOCKS - 1) * max(num_tile_cols - num_dynamic_cols, 1), "static ranges would exceed MAX_STATIC_ROW_BLOCKS row blocks"
+    num_static_cols = num_tile_cols - max(1, num_tile_cols // 2)
+    # A range may start mid-block, so reserve one extra row block beyond its tile count.
+    max_static_tiles = -(-num_row_blocks * num_static_cols // num_ctas)
+    cache_static = max_static_tiles <= (STATIC_CACHE_ROW_BLOCKS - 1) * max(num_static_cols, 1) and num_row_blocks <= 1 << 20 and num_tile_cols <= 1 << 11
     reverse = torch.empty((m,), dtype=torch.int64, device=device)
     x_fp8 = torch.empty((rows, N), dtype=torch.float8_e4m3fn, device=device)
     # MN-major scale storage: logical (M, ceil(N/128)), physical strides (1, M).
@@ -1208,5 +1225,5 @@ def scatter_quant_sm100(gathered, expert_idxs, num_groups, expand_idx=None, padd
         x_fp8.view(-1).view(torch.int32), x_scale_t.view(-1), x_ch.view(-1).view(torch.int32), x_ch_scale.view(-1),
         ws, src_of_row, m, num_groups, ntiles, int(expand_idx is None), num_ctas, min(gathered.numel() * 2, PREFETCH_CAP_BYTES) // 16,
     ] + group_counts + [0] * (group_bound - num_groups)
-    fused_kernel(N, group_bound, wide, gathered.numel() // 2 >= 2**31 - 1)(*args)
+    fused_kernel(N, group_bound, wide, gathered.numel() // 2 >= 2**31 - 1, cache_static)(*args)
     return (x_fp8, x_scale, x_ch, x_ch_scale), reverse, offs, ks, ks_t

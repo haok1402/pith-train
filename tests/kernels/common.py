@@ -390,9 +390,9 @@ def stable_rank(expert_idxs: torch.Tensor, G: int) -> torch.Tensor:
     return rank
 
 
-def check_placement(reverse: torch.Tensor, expert_idxs: torch.Tensor, counts: list[int], ks: list[int], M: int) -> None:  # fmt: skip
+def check_placement(reverse: torch.Tensor, expert_idxs: torch.Tensor, counts: list[int], ks: list[int], M: int, *, stable: bool = True) -> None:  # fmt: skip
     """
-    Each slot in its expert's first count rows, one slot per row, in slot order within an expert.
+    Each slot in its expert's first count rows, one slot per row, in slot order if requested.
     """
     assert reverse.dtype == torch.int64 and reverse.shape == expert_idxs.shape
     starts = torch.tensor(cumsum_list(ks)[:-1], **I64)
@@ -400,7 +400,8 @@ def check_placement(reverse: torch.Tensor, expert_idxs: torch.Tensor, counts: li
     assert bool((pos >= 0).all()) and bool((pos < torch.tensor(counts, **I64)[expert_idxs]).all())
     if reverse.numel():
         assert int(torch.bincount(reverse, minlength=M).max()) <= 1, "two slots on one row"
-    assert torch.equal(pos, stable_rank(expert_idxs, len(counts))), "not in slot order"
+    if stable:
+        assert torch.equal(pos, stable_rank(expert_idxs, len(counts))), "not in slot order"
 
 
 def check_layout(offs: torch.Tensor, ks_tensor: torch.Tensor, ks: list[int], counts: list[int]) -> None:  # fmt: skip
