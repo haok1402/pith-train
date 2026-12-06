@@ -1,6 +1,6 @@
 # Dense Qwen3.5 handoff
 
-This is the uncurated WIP based on PR #165's head, `44c2b86`. The completed one-node benchmarks used `ef34d40`, four GB200s on one node, pure FSDP2 (PP=CP=EP=1), sequence 4096, global batch 64, AdamW, and the default allocator. BF16 used released FA4 4.0.0b28. FP8+DM used native packed scales, Delta-Matching `d4cf731), and the DM FA4 build. Each final row is a same-node BF16/FP8/FP8/BF16 run with medians over steps 7–12 and no logged timed recompiles or recaptures. Peak GiB is allocated/reserved. MFU references 2.5 PFLOP/s BF16 and 5.0 PFLOP/s FP8.
+This is the uncurated WIP based on PR #165's head, `44c2b86`. The completed one-node benchmarks used `ef34d40`, four GB200s on one node, pure FSDP2 (PP=CP=EP=1), sequence 4096, global batch 64, AdamW, and the default allocator. BF16 used released FA4 4.0.0b28. FP8+DM used native packed scales, Delta-Matching `d4cf731`, and the DM FA4 build. Each final row is a same-node BF16/FP8/FP8/BF16 run with medians over steps 7–12 and no logged timed recompiles or recaptures. Peak GiB is allocated/reserved. MFU references 2.5 PFLOP/s BF16 and 5.0 PFLOP/s FP8.
 
 | Model | BF16 tok/s/GPU | BF16 MFU | FP8+DM tok/s/GPU | FP8+DM MFU | Speedup | Peak GiB BF16 → FP8 | Commit | Node | Job |
 |---|---:|---:|---:|---:|---:|---|---|---|---:|
