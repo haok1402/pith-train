@@ -4,7 +4,7 @@ FP8+DM throughput speedups over BF16 by model and context.
 
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
-| 0.8B | Pending | Pending | Pending |
+| 0.8B | Pending | 1.151× | Pending |
 | 2B | Pending | Pending | Pending |
 | 4B | 1.318× | 1.284× | 1.317× |
 | 9B | 1.371× | 1.308× | 1.348× |
@@ -111,7 +111,24 @@ FP8+DM ring exchanges FP8 KV. FP8+DM head exchanges BF16 Q/K/V before local Delt
 
 #### Ring exchange
 
-Pending.
+**1.151× speedup** · Max loss gap 0.0031
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 75,372 | 86,742 |
+| MFU | 28.52% | 32.82% |
+| TFLOP/s/GPU | 713.0 | 820.5 |
+| Peak GiB, allocated / reserved | 91.80 / 104.98 | 88.16 / 102.23 |
+| GPUs | 4 | 4 |
+| CP degree | 2 | 2 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP2 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, 16,384-token head chunks.
+- **FP8+DM recipe** · CP2 ring, microbatch 1, 8-layer FSDP groups, retain decoder groups, 16,384-token head chunks.
+
+Slurm job `9680668` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** · Step-7 paired analysis pending (job `9680669`).
 
 #### Head exchange
 
