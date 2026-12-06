@@ -22,7 +22,10 @@ from pithtrain.modules.checkpoint import (
 )
 from pithtrain.modules.dataset import ConcatDataset, MemmapDataset, SyntheticDataset
 from pithtrain.modules.distributed import DistributedCfg, setup_distributed
-from pithtrain.modules.fp8_param_gather import precompute_fp8_param_scales
+from pithtrain.modules.fp8_param_gather import (
+    precompute_fp8_param_scales,
+    release_retained_fp8_shards,
+)
 from pithtrain.modules.hf_loader import load_hf_into_model
 from pithtrain.modules.load_balance import MoELoadBalanceLossTracker
 from pithtrain.modules.logging import LoggingCfg, activate_wandb, setup_logging
@@ -238,6 +241,8 @@ def train_step(cfg: PretrainLMCfg, dataset: ConcatDataset, step: int) -> None:
     scale_grads_(local_grads(model), 1.0 / num_tokens)
     gradient_norm = clip_grad_norm(model, max_norm=1.0, norm_type=2)
 
+    if training.fp8:
+        release_retained_fp8_shards()
     for optimizer, scheduler in zip(optimizers, schedulers):
         optimizer.step()
         optimizer.zero_grad(set_to_none=True)

@@ -49,6 +49,7 @@ __all__ = [
     "install_fp8_param_gather",
     "install_raw_fp8_param_gather",
     "precompute_fp8_param_scales",
+    "release_retained_fp8_shards",
 ]
 
 BLOCK = 128
@@ -74,6 +75,7 @@ class FP8ParamState:
     """
     The (G, ceil(N / 128), ceil(K / 128)) amax grid, a view into its shard group's packed buffer.
     """
+    keep_shard: bool = False
     version: int = -1
     """
     Version counter of the local shard when amax was last computed.
@@ -179,7 +181,8 @@ class FP8ParamState:
         # Both run on the current stream, so the free is ordered.
         for output in self.fsdp_param.all_gather_outputs:
             free_storage(output)
-        free_storage(self.fp8_shard)
+        if not self.keep_shard:
+            free_storage(self.fp8_shard)
         if out is not None:
             return None
         return self.packed.view(torch.bfloat16).view(self.shape), (self.packed,)
@@ -275,6 +278,12 @@ def install_fp8_param_gather(model: nn.Module, fp8_classes: tuple[type, ...]) ->
             module.fp8_param_gather = True
             row_offset, group_offset = (offset, 0) if len(shape) == 2 else (0, offset)
             state = FP8ParamState(module, fsdp_param, shape, row_offset, group_offset, torch.empty(0))  # fmt: skip
+            # Dense shards are small and are recast on every unshard of a resharding group.
+            state.keep_shard = (
+                len(shape) == 2
+                and fp8_dense_scale_packing_supported()
+                and bool(param_group._reshard_after_forward)
+            )
             group = mesh_info.shard_process_group
             entry = by_group.setdefault(id(group), (group, []))
             entry[1].append((state, G * grid[1] * grid[2]))
@@ -327,6 +336,14 @@ def precompute_fp8_param_scales() -> None:
                 fp8_scales(state.amax, *scale_grids(state.module))
             state.cast_shard()
             state.version = state.fsdp_param._sharded_local_tensor._version
+
+
+def release_retained_fp8_shards() -> None:
+    """Release the reused dense FP8 copies before the optimizer allocates its temporaries."""
+    for _, _, states in fp8_groups:
+        for state in states:
+            if state.keep_shard and state.fp8_shard is not None:
+                free_storage(state.fp8_shard)
 
 
 def scale_grids(module: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
