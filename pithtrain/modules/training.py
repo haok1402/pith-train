@@ -22,8 +22,6 @@ from pithtrain.models.gpt_oss import GptOssStage
 from pithtrain.models.qwen3_moe import Qwen3MoeStage
 from pithtrain.models.qwen35 import Qwen35TextModel, Qwen35TextStage
 from pithtrain.models.qwen35_moe import (
-    Qwen35MoeRMSNorm,
-    Qwen35MoeRMSNormGated,
     Qwen35MoeRotaryEmbedding,
     Qwen35MoeTextModel,
     Qwen35MoeTextStage,
@@ -307,13 +305,14 @@ def init_weights(
         # Routed experts are stacked (local experts, ...), the local ones of this EP rank.
         if ".experts." in name and param.dim() == 3:
             first_expert = distributed.ep_rank * param.shape[0] + offset
-            if local.shape[0] == 0:
-                continue
+            scratch = None
+            if local.device != init_device:
+                scratch = torch.empty(param.shape[1:], device=init_device, dtype=param.dtype)
             for idx, expert in enumerate(local):
                 generator = weight_generator(seed, name, init_device, first_expert + idx)
-                matrix = torch.empty_like(expert, device=init_device) if expert.device != init_device else expert
+                matrix = expert if scratch is None else scratch
                 nn.init.normal_(matrix, mean=0.0, std=std, generator=generator)
-                if matrix is not expert:
+                if scratch is not None:
                     expert.copy_(matrix)
         else:
             generator = weight_generator(seed, name, init_device)
@@ -365,31 +364,18 @@ def init_dense_weights(model: Qwen35TextModel, module_config, cfg: TrainingCfg) 
 
 
 @torch.no_grad()
-def init_qwen35_moe_vectors(model: nn.Module, seed: int, *, pipeline_chunks: bool) -> None:
-    """Initialize MoE norms, biases, and DeltaNet decay independently of the sharding layout."""
-    modules = dict(model.named_modules())
-    for name, param in model.named_parameters():
-        if param.ndim != 1:
-            continue
-        path, _, leaf = name.rpartition(".")
-        owner = modules[path]
-        canonical = name.split(".", 1)[1] if pipeline_chunks else name
-        local, offset = local_init_target(param)
-        if leaf == "dt_bias" or isinstance(owner, Qwen35MoeRMSNormGated):
-            local.fill_(1)
-        elif isinstance(owner, Qwen35MoeRMSNorm):
-            local.zero_()
-        else:
-            values = torch.empty(param.shape, dtype=param.dtype, device="cpu")
-            generator = weight_generator(seed, canonical, values.device)
-            if leaf == "A_log":
-                values.uniform_(0, 16, generator=generator).log_()
-            elif leaf == "bias" and isinstance(owner, nn.Linear):
-                bound = owner.in_features**-0.5
-                values.uniform_(-bound, bound, generator=generator)
-            else:
-                raise ValueError(f"No initializer for {canonical}")
-            local.copy_(values.narrow(0, offset, local.shape[0]))
+def init_qwen35_moe_vectors(model: Qwen35MoeTextModel, module_config, seed: int) -> None:
+    """Copy the constructor-initialized vectors in the same seeded order as the PP=1 recipe."""
+    parameters = dict(model.named_parameters())
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(seed)
+        for phase in range(2):
+            initial = Qwen35MoeTextStage(module_config, phase)
+            for name, vector in initial.named_parameters():
+                if vector.ndim == 1:
+                    local, offset = local_init_target(parameters[name])
+                    local.copy_(vector.narrow(0, offset, local.shape[0]))
+            del initial
 
 
 def setup_moe_routing(layers, cfg: TrainingCfg, group: torch.distributed.ProcessGroup) -> None:
@@ -478,7 +464,7 @@ def setup_model(cfg: TrainingCfg) -> None:
                 register_fsdp_forward_method(experts, "forward_from_tokens")
             if not from_hf:
                 init_weights(model, num_layers, cfg.init_std, cfg.seed, pipeline_chunks=False)
-                init_qwen35_moe_vectors(model, cfg.seed, pipeline_chunks=False)
+                init_qwen35_moe_vectors(model, module_config, cfg.seed)
             if cfg.fp8:
                 install_fp8_param_gather(model, (FP8Linear, FP8GroupedLinear))
                 if not from_hf:
@@ -498,8 +484,6 @@ def setup_model(cfg: TrainingCfg) -> None:
         raise ValueError("DualPipeV cannot tie word embeddings; use pipeline_parallel_size=1")
     modules = nn.Sequential(ModelClass(module_config, phase=0), ModelClass(module_config, phase=1))
     init_weights(modules, module_config.num_hidden_layers, cfg.init_std, cfg.seed)
-    if model_type == "qwen3_5_moe_text":
-        init_qwen35_moe_vectors(modules, cfg.seed, pipeline_chunks=True)
     attn_mesh = distributed.attn_mesh["dp", "cp"]._flatten()
     shard_pipeline(modules, attn_mesh, distributed.expt_mesh["dp"])
 
