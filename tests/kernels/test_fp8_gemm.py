@@ -29,7 +29,7 @@ from pithtrain.kernels import (
     silu_mul_fwd,
 )
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
-from pithtrain.operators.linear import FP8Linear
+from pithtrain.operators.linear import FP8Linear, FP8SwiGLUGateUp
 from pithtrain.operators.silu_mul import silu_mul
 from tests.kernels.cases import MIN_LOCAL, params, select
 from tests.kernels.common import (
@@ -362,9 +362,11 @@ def test_wgrad_bf16_rounding(case: dict) -> None:
     "case",
     params(
         "fp8_gemm",
-        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
-        and "projection" in c["axes"]
-        and c["axes"]["M"] == MIN_LOCAL,
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and "projection" in c["axes"]
+            and c["axes"]["M"] == MIN_LOCAL
+        ),
     ),
 )
 def test_fp8_wgrad_accumulation(case):
@@ -379,6 +381,41 @@ def test_fp8_wgrad_accumulation(case):
     first = out.clone()
     fp8_wgrad(dy_t, dy_scale, x_t, x_scale, out, accumulate=True)
     torch.testing.assert_close(out, 2 * first, rtol=2e-6, atol=0.0)
+
+
+@pytest.mark.skipif(not fp8_dense_supported(), reason="requires fused FP8 linears")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b" and "mlp" in c["axes"] and c["axes"]["M"] == MIN_LOCAL
+        ),
+    ),
+)
+def test_compiled_shared_swiglu(case):
+    axes = case["axes"]
+    rows, width, hidden = axes["M"], axes["inter"], axes["hidden"]
+    gate, up, down = (
+        FP8Linear(inputs, outputs, bias=False, device=DEV, dtype=torch.bfloat16)
+        for inputs, outputs in ((hidden, width), (hidden, width), (width, hidden))
+    )
+    projections = gate, up, down
+    fused = FP8SwiGLUGateUp()
+    x = fp8_linear_input((rows, hidden), 23).requires_grad_()
+    dy = fp8_linear_input((rows, hidden), 24)
+
+    def run(project):
+        for layer in projections:
+            layer.main_grad = torch.zeros_like(layer.weight, dtype=torch.float32)
+        result = project(x, *projections)
+        (dx,) = torch.autograd.grad(result, (x,), dy)
+        return result, dx, *(layer.main_grad for layer in projections)
+
+    expected = run(fused.project)
+    actual = run(torch.compile(fused.project, backend="aot_eager", fullgraph=True))
+    for tensor, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(tensor, ref, rtol=0, atol=0)
 
 
 def quant_weight_pair(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
