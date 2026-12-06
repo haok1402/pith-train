@@ -62,7 +62,7 @@ class Output:
     """
 
     def __init__(self, tensors: tuple, num_rows, num_channels: int, channel_offset: int, col_block_offset: int) -> None:
-        self.tok_base, self.tok_scale_base, self.kmajor_base, self.kmajor_scale_base = (tensor.iterator.toint() for tensor in tensors)
+        self.tok_base, self.tok_scale_base, self.kmajor_base, self.kmajor_scale_base = (tensor.iterator.toint() if tensor is not None else Int64(0) for tensor in tensors)
         self.num_rows, self.num_channels = num_rows, num_channels
         self.channel_offset, self.col_block_offset = channel_offset, col_block_offset
 
@@ -91,9 +91,9 @@ class SiluMulQuant:
     tile's 128 rows lie inside one expert group.
     """
 
-    def __init__(self, N: int, backward: bool, num_ctas: int):
+    def __init__(self, N: int, backward: bool, num_ctas: int, layout: str = "both"):
         self.N = N
-        self.backward = backward
+        self.backward, self.layout = backward, layout
         self.num_col_blocks = (N + BLOCK - 1) // BLOCK
         self.num_inputs = 3 if backward else 2
         self.num_outputs = 2 if backward else 1
@@ -231,15 +231,18 @@ class SiluMulQuant:
     @cute.jit
     def quantize_output(self, words: list, output: Output, tile: Tile, thread: ThreadCoords, group_start: Int32, num_group_rows: Int64, smem: SharedBuffers):
         abs_words = [[abs2(words[k][j]) for j in range(4)] for k in range(4)]
-        self.reduce_col_amax(abs_words, thread, smem.s_col_amax)
-        row_amax = self.reduce_row_amax(abs_words)
-        self.quantize_rows(words, row_amax, output, tile, thread)
-        cute.arch.sync_threads()
-        self.store_col_scales(output, tile, thread.tidx, smem.s_col_amax, smem.s_col_rcp)
-        cute.arch.sync_threads()
-        self.quantize_cols(words, thread, smem.s_col_rcp, smem.s_kmajor)
-        cute.arch.sync_threads()
-        self.store_kmajor(output, tile, thread.tidx, group_start, num_group_rows, smem.s_kmajor)
+        if cutlass.const_expr(self.layout != "rowwise"):
+            self.reduce_col_amax(abs_words, thread, smem.s_col_amax)
+        if cutlass.const_expr(self.layout != "kmajor"):
+            row_amax = self.reduce_row_amax(abs_words)
+            self.quantize_rows(words, row_amax, output, tile, thread)
+        if cutlass.const_expr(self.layout != "rowwise"):
+            cute.arch.sync_threads()
+            self.store_col_scales(output, tile, thread.tidx, smem.s_col_amax, smem.s_col_rcp)
+            cute.arch.sync_threads()
+            self.quantize_cols(words, thread, smem.s_col_rcp, smem.s_kmajor)
+            cute.arch.sync_threads()
+            self.store_kmajor(output, tile, thread.tidx, group_start, num_group_rows, smem.s_kmajor)
 
     @cute.jit
     def reduce_col_amax(self, abs_words: list, thread: ThreadCoords, s_col_amax: Int32):
@@ -353,8 +356,8 @@ class SiluMulQuantGU(SiluMulQuant):
     Requires N % 128 == 0 (every tile inside one half).
     """
 
-    def __init__(self, N: int, backward: bool, num_ctas: int):
-        super().__init__(N, backward, num_ctas)
+    def __init__(self, N: int, backward: bool, num_ctas: int, layout: str = "both"):
+        super().__init__(N, backward, num_ctas, layout)
         assert N % BLOCK == 0
         self.gu_row_stride = 2 * N
         self.num_channels = self.num_outputs * N
@@ -401,8 +404,8 @@ def get_kernel(N: int, backward: bool, device: torch.device) -> object:
     return fn
 
 
-def get_kernel_gu(N: int, backward: bool, device: torch.device) -> object:
-    key = ("silu_mul_quant_gu", N, backward, device.index)
+def get_kernel_gu(N: int, backward: bool, device: torch.device, layout: str = "both") -> object:
+    key = ("silu_mul_quant_gu", N, backward, device.index, layout)
     fn = COMPILED.get(key)
     if fn is None:
         M = cute.sym_int()
@@ -411,7 +414,11 @@ def get_kernel_gu(N: int, backward: bool, device: torch.device) -> object:
         fp8_type = cutlass.Float8E4M3FN
         out = (fake(fp8_type, (M, num_channels), (num_channels, 1)), fake(Float32, (M, num_channels // BLOCK), (1, cute.sym_int64()), 16), fake(fp8_type, (cute.sym_int64(),), (1,)), fake(Float32, (num_channels, cute.sym_int()), (1, mn_pad(num_channels)), 16))
         offs = fake(Int32, (cute.sym_int(),), (1,), 4)
-        fn = cute.compile(SiluMulQuantGU(N, backward, SM_COUNT), fake(cutlass.BFloat16, (M, N), (N, 1)) if backward else None, gu_half, gu_half, offs, *out, fake_stream(), options="--enable-tvm-ffi")
+        if layout == "rowwise":
+            out = (*out[:2], None, None)
+        elif layout == "kmajor":
+            out = (None, None, *out[2:])
+        fn = cute.compile(SiluMulQuantGU(N, backward, SM_COUNT, layout), fake(cutlass.BFloat16, (M, N), (N, 1)) if backward else None, gu_half, gu_half, offs, *out, fake_stream(), options="--enable-tvm-ffi")
         COMPILED[key] = fn
     return fn
 
@@ -463,15 +470,21 @@ def fp8_silu_mul_bwd_sm90(dh: torch.Tensor, g: torch.Tensor, u: torch.Tensor, gr
     return grad_gate_out, grad_up_out
 
 
-def fp8_silu_mul_gu_fwd_sm90(gu: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def fp8_silu_mul_gu_fwd_sm90(gu: torch.Tensor, grouped_mm_offs: torch.Tensor, layout: str) -> tuple[torch.Tensor | None, ...]:
     M, N = gu.shape[0], gu.shape[1] // 2
-    if M == 0:
-        return alloc_rowwise_kmajor_outputs(0, N, gu.device)
-    if not silu_mul_quant_gu_fusable(N, M, grouped_mm_offs):
+    if M and not silu_mul_quant_gu_fusable(N, M, grouped_mm_offs):
         gate, up = gu[:, :N].contiguous(), gu[:, N:].contiguous()
-        return fp8cast_rowwise_kmajor_sm90(silu_mul_fwd_sm90(gate, up), grouped_mm_offs)
-    out = alloc_rowwise_kmajor_outputs(M, N, gu.device)
-    get_kernel_gu(N, False, gu.device)(None, gu[:, :N], gu[:, N:], grouped_mm_offs, *out)
+        out = fp8cast_rowwise_kmajor_sm90(silu_mul_fwd_sm90(gate, up), grouped_mm_offs)
+        if layout == "rowwise":
+            return (*out[:2], None, None)
+        if layout == "kmajor":
+            return (None, None, *out[2:])
+        return out
+    rowwise = (torch.empty((M, N), dtype=torch.float8_e4m3fn, device=gu.device), mn_major_scale(M, (N + BLOCK - 1) // BLOCK, gu.device)) if layout != "kmajor" else (None, None)
+    kmajor = (torch.empty(M * N, dtype=torch.float8_e4m3fn, device=gu.device), mn_major_scale(N, M // BLOCK, gu.device)) if layout != "rowwise" else (None, None)
+    out = (*rowwise, *kmajor)
+    if M:
+        get_kernel_gu(N, False, gu.device, layout)(None, gu[:, :N], gu[:, N:], grouped_mm_offs, *out)
     return out
 
 

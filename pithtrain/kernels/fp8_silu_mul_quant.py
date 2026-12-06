@@ -1,3 +1,5 @@
+from typing import Literal
+
 import torch
 
 from pithtrain.kernels.arch import ARCH_MAJOR
@@ -66,20 +68,26 @@ def fp8_silu_mul_bwd(dh: torch.Tensor, g: torch.Tensor, u: torch.Tensor, grouped
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
 
-def fp8_silu_mul_gu_fwd(gu: torch.Tensor, grouped_mm_offs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def fp8_silu_mul_gu_fwd(gu: torch.Tensor, grouped_mm_offs: torch.Tensor, layout: Literal["both", "rowwise", "kmajor"] = "both") -> tuple[torch.Tensor | None, ...]:
     """
     fp8_silu_mul_fwd(gu[:, :N].contiguous(), gu[:, N:].contiguous(), grouped_mm_offs) of a fused
     gate_up output gu: bf16 (M, 2N) contiguous, halves concatenated (not interleaved), not modified.
-    Returns the 4-tuple for the (M, N) h.
+    Returns the 4-tuple for the (M, N) h. A single-layout request returns None for the other
+    operand and scale. SM90 writes only the requested layout; SM100 computes both internally.
     """
     check_gate_up(gu, grouped_mm_offs)
     match ARCH_MAJOR:
         case 9:
             from pithtrain.kernels.fp8_silu_mul_quant_sm90 import fp8_silu_mul_gu_fwd_sm90
-            return fp8_silu_mul_gu_fwd_sm90(gu, grouped_mm_offs)
+            return fp8_silu_mul_gu_fwd_sm90(gu, grouped_mm_offs, layout)
         case 10:
             from pithtrain.kernels.fp8_silu_mul_quant_sm100 import fp8_silu_mul_gu_fwd_sm100
-            return fp8_silu_mul_gu_fwd_sm100(gu, grouped_mm_offs)
+            out = fp8_silu_mul_gu_fwd_sm100(gu, grouped_mm_offs)
+            if layout == "rowwise":
+                return (*out[:2], None, None)
+            if layout == "kmajor":
+                return (None, None, *out[2:])
+            return out
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 

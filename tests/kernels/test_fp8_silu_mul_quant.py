@@ -5,8 +5,15 @@ The fused SiLU-mul + FP8 quantizations at the fp8_silu_mul_quant cases, against 
 import pytest
 import torch
 
-from tests.kernels.cases import params
-from tests.kernels.common import FP8, check_fp8_expert_activation
+from pithtrain.kernels import fp8_silu_mul_gu_fwd
+from tests.kernels.cases import params, seed_of
+from tests.kernels.common import (
+    FP8,
+    assert_fp8_equal,
+    assert_scale_equal,
+    check_fp8_expert_activation,
+    randn,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -25,3 +32,31 @@ def no_tf32():
 @pytest.mark.parametrize("case", params("fp8_silu_mul_quant", keep=lambda c: FP8(c) and c["axes"]["act"] != "clamped_swiglu"))  # fmt: skip
 def test_fp8_silu_mul_quant(case: dict) -> None:
     check_fp8_expert_activation(case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_silu_mul_quant",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and c["axes"]["ep"] in (4, 8)
+            and c["axes"]["T"] == 4096
+            and c["axes"]["routing"] == "lognormal"
+        ),
+    ),
+)
+def test_swiglu_single_layout(case):
+    axes = case["axes"]
+    rng = torch.Generator(device="cuda").manual_seed(seed_of(case))
+    gu = randn(rng, axes["fp8_rows"], 2 * axes["inter"])
+    counts = [(count + 127) // 128 * 128 for count in axes["group_sizes"]]
+    offsets = torch.tensor(counts, device="cuda").cumsum(0, dtype=torch.int32)
+    both = fp8_silu_mul_gu_fwd(gu, offsets)
+    rowwise = fp8_silu_mul_gu_fwd(gu, offsets, layout="rowwise")
+    kmajor = fp8_silu_mul_gu_fwd(gu, offsets, layout="kmajor")
+    assert rowwise[2:] == kmajor[:2] == (None, None)
+    assert_fp8_equal(rowwise[0], both[0], "rowwise")
+    assert_scale_equal(rowwise[1], both[1], "rowwise scales")
+    assert_fp8_equal(kmajor[2], both[2], "K-major")
+    assert_scale_equal(kmajor[3], both[3], "K-major scales")

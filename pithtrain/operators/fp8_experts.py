@@ -280,7 +280,7 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         gate_up = fp8_grouped_gemm(
             (x_fp8, x_scale), quantized_gate_up[:2], two_inter, grouped_mm_offs, group_indices
         )
-        h_fp8, h_scale, _, _ = fp8_silu_mul_gu_fwd(gate_up, grouped_mm_offs)
+        h_fp8, h_scale, _, _ = fp8_silu_mul_gu_fwd(gate_up, grouped_mm_offs, layout="rowwise")
         y = fp8_grouped_gemm(
             (h_fp8, h_scale), quantized_down[:2], hidden, grouped_mm_offs, group_indices
         )
@@ -308,7 +308,9 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         dh = fp8_grouped_gemm(
             (dy_fp8, dy_scale), (w_down_t, w_down_scale_t), inter, grouped_mm_offs, group_indices
         )
-        _, _, h_kmajor, h_kmajor_scale = fp8_silu_mul_gu_fwd(gate_up, grouped_mm_offs)
+        _, _, h_kmajor, h_kmajor_scale = fp8_silu_mul_gu_fwd(
+            gate_up, grouped_mm_offs, layout="kmajor"
+        )
         fp8_grouped_wgrad(
             (dy_kmajor, dy_kmajor_scale),
             (h_kmajor, h_kmajor_scale),
