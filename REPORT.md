@@ -8,7 +8,7 @@ FP8+DM throughput speedups over BF16 by model and context.
 | 2B | Pending | Pending | Pending |
 | 4B | 1.318× | 1.284× | 1.317× |
 | 9B | 1.371× | 1.308× | 1.348× |
-| 27B | 1.349× | Pending | Pending |
+| 27B | 1.349× | 1.356× | Pending |
 
 Both MFUs use the GB200 BF16 dense peak of 2.5 PFLOP/s.
 Throughput averages the two arm medians for steps 7–12.
@@ -232,7 +232,32 @@ Slurm job `9674774` · pith-train `49d577c5e4f58f5f9ecd720dfdad78f65cb005f6` · 
 
 #### Ring exchange
 
-Pending.
+**1.356× speedup** · Max loss gap 0.2741
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 3,985 | 5,403 |
+| MFU | 30.82% | 41.78% |
+| TFLOP/s/GPU | 770.4 | 1,044.4 |
+| Peak GiB, allocated / reserved | 167.51 / 178.21 | 157.73 / 176.47 |
+| GPUs | 8 | 8 |
+| CP degree | 8 | 8 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP8 ring, microbatch 1, 1-layer FSDP groups, reshard, 512-token head chunks.
+- **FP8+DM recipe** · CP8 ring, microbatch 1, 2-layer FSDP groups, reshard, 1,024-token head chunks.
+
+Slurm jobs `9676895` / `9677417` · pith-train `c077183e8cfd3f7f89b5f390509b389f24027596` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+Both recipes use fused GPU AdamW with host-resident moments between steps. The FP8+DM backward uses workspace-free dS recomputation inside attention.
+
+All four loss trajectories declined overall. The maximum within-precision per-step gap was 0.0356 for BF16 and 0.0313 for FP8+DM.
+
+- **FP8+DM profile** · Separate Nsight step-7 captures in jobs `9675158` and `9674675`
+  recorded GEMMs falling from 6,162 to 3,987 ms/rank and attention from 3,522 to 2,397 ms.
+  Exposed NCCL fell from 2,939 to 1,816 ms. AdamW moment transfers moved 50.10 GiB/rank
+  in each trace, taking 378 ms in BF16 and 298 ms in FP8+DM. CUDA launch calls rose from
+  61,206–61,974 to 102,809–103,833 per rank.
 
 #### Head exchange
 
