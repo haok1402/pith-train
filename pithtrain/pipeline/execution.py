@@ -31,7 +31,7 @@ from torch.autograd import Variable
 from pithtrain.contexts import distributed, training
 from pithtrain.contexts.weight_grad_store import WeightGradStore
 from pithtrain.models.interface import AllToAllSplits, LayerProtocol, RoutingInfo, StageProtocol
-from pithtrain.operators.all_to_all import all_to_all_async, direct_all_to_all
+from pithtrain.operators.all_to_all import all_to_all_async, all_to_all_output, direct_all_to_all
 
 __all__ = [
     "ChunkRecord",
@@ -108,11 +108,20 @@ class ExecutionCtx:
 
 def comm_all_to_all(ctx: ExecutionCtx, send_tensor: torch.Tensor, output_splits: List[int], input_splits: List[int]):  # fmt: skip
     stream = ctx.comm_stream
+    output = None
+    if distributed.pp_size == 1:
+        # Put EP receive buffers in the allocator pool of their compute consumers. The
+        # receive must wait for any previous users of a recycled allocation on that stream.
+        output = all_to_all_output(send_tensor, output_splits)
+        stream.wait_stream(torch.cuda.current_stream(stream.device))
+        output.record_stream(stream)
     # Two direct stream switches instead of a torch.cuda.stream context, which costs more host time.
     prev = torch._C._cuda_getCurrentStream(stream.device_index)
     torch._C._cuda_setStream(stream.stream_id, stream.device_index, stream.device_type)
     try:
-        return all_to_all_async(send_tensor, output_splits, input_splits, distributed.ep_group)
+        return all_to_all_async(
+            send_tensor, output_splits, input_splits, distributed.ep_group, output=output
+        )
     finally:
         torch._C._cuda_setStream(*prev)
 

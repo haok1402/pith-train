@@ -10,7 +10,7 @@ import torch
 import torch.autograd
 import torch.distributed
 
-__all__ = ["all_to_all_async", "all_to_all_sync", "direct_all_to_all"]
+__all__ = ["all_to_all_async", "all_to_all_output", "all_to_all_sync", "direct_all_to_all"]
 
 all_to_all_single_eager = torch.compiler.disable(torch.distributed.all_to_all_single)
 
@@ -46,25 +46,35 @@ def without_grad(fn):
 ALLTOALL_PAD_ALIGNMENT = 1024
 
 
+def all_to_all_output(x: torch.Tensor, output_split_sizes: List[int]) -> torch.Tensor:
+    """Allocate the receive buffer on the caller's stream and round its backing storage."""
+    valid_size = sum(output_split_sizes)
+    padded_size = (
+        (valid_size + ALLTOALL_PAD_ALIGNMENT - 1) // ALLTOALL_PAD_ALIGNMENT * ALLTOALL_PAD_ALIGNMENT
+    )
+    return x.new_empty(padded_size, *x.shape[1:])[:valid_size]
+
+
 @without_grad
 def all_to_all_async(
     x: torch.Tensor,
     output_split_sizes: List[int],
     input_split_sizes: List[int],
     group: torch.distributed.ProcessGroup,
+    *,
+    output: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.distributed.Work]:
     """
     The caller waits on work before reading output. The split sizes and group are
-    those of torch.distributed.all_to_all_single.
+    those of torch.distributed.all_to_all_single. A supplied output must be ready for the
+    current stream and have the shape returned by all_to_all_output.
     """
-    valid_size = sum(output_split_sizes)
     # NCCL reads x by these splits; a mismatch would read past the tensor.
     assert sum(input_split_sizes) == x.shape[0], "input splits do not cover the input rows"
-    padded_size = (
-        (valid_size + ALLTOALL_PAD_ALIGNMENT - 1) // ALLTOALL_PAD_ALIGNMENT * ALLTOALL_PAD_ALIGNMENT
-    )
-    buf = x.new_empty(padded_size, *x.shape[1:])
-    output = buf[:valid_size]
+    if output is None:
+        output = all_to_all_output(x, output_split_sizes)
+    else:
+        assert output.shape[0] == sum(output_split_sizes), "output splits do not cover output"
     if group is not None and not torch.compiler.is_compiling():
         work = group.all_to_all_single(
             output, x, output_split_sizes, input_split_sizes, ASYNC_OPTIONS
