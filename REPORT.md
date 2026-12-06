@@ -145,7 +145,24 @@ Slurm job `1690604` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 #### Head exchange
 
-Pending.
+**1.218× speedup** · Max loss gap 0.0028
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 32,594 | 39,686 |
+| MFU | 31.1% | 37.9% |
+| TFLOP/s/GPU | 308.3 | 375.4 |
+| Peak GiB, allocated / reserved | 69.15 / 77.86 | 63.81 / 76.36 |
+| GPUs | 1×8 | 1×8 |
+| CP degree | 2 | 2 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP2 head, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 8,192.
+- **FP8+DM recipe** — CP2 head, microbatch 1, 8-layer FSDP groups, retain decoder groups, recompute none, head chunks 8,192.
+
+Slurm job `1690746` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Step 7 in job `1690747` recorded 4,273 → 5,437 GPU kernels and host launches per rank. Attention fell from 974 to 658 ms and represented 40% of the FP8 step. Linear GEMMs fell from 272 to 167 ms. FP8 spent 270 ms in GDN/conv, 211 ms in the BF16 head/CE and 58 ms in quantization and packing. FP8 GPU idle was 22 ms. Compared with the FP8 ring profile, attention launches fell from 1,200 to 204 per rank and casts and copies fell from 22 to 2 ms.
 
 ### 2B
 
