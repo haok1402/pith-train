@@ -60,11 +60,11 @@ def fp8_linear_fwd(
 
 @fp8_linear_fwd.register_fake
 def _(input_2d, weight, weight_fp8, scale_weight, weight_t_fp8, scale_weight_t):
-    (M, K), N = input_2d.shape, weight.shape[0]
+    M, N = input_2d.shape[0], weight.shape[0]
     output = torch.empty((M, N), dtype=input_2d.dtype, device=input_2d.device)
-    input_t_fp8 = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=input_2d.device)
-    size = ((K + 127) // 128, (M + 127) // 128)
-    scale_input_t = torch.empty(size, dtype=torch.float32, device=input_2d.device)
+    _, _, input_t_fp8, scale_input_t = quantized_activation_metadata(
+        input_2d, packed=fp8_dense_scale_packing_supported()
+    )
     return output, input_t_fp8, scale_input_t
 
 
@@ -588,7 +588,12 @@ class FP8SwiGLUInput(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        quantized = fp8_quantize_activation(x)
+        quantize = (
+            fp8_quantize_linear_input
+            if fp8_dense_scale_packing_supported()
+            else fp8_quantize_activation
+        )
+        quantized = quantize(x)
         ctx.mark_non_differentiable(*quantized)
         ctx.set_materialize_grads(False)
         return x.new_empty(()).expand(x.shape), *quantized
@@ -610,7 +615,7 @@ class FP8SwiGLUMainGrad(torch.autograd.Function):
         gate_quantized, up_quantized, down_quantized = qweights
         gate = fp8_linear_fwd_prequantized(input_gradient_link, gate_weight, *gate_quantized, *quantized_x)
         up = fp8_linear_fwd_prequantized(input_gradient_link, up_weight, *up_quantized, *quantized_x)
-        quantized_hidden = fp8_quant_swiglu(gate, up)
+        quantized_hidden = fp8_quant_swiglu(gate, up, packed=quantized_x[-1].dtype == torch.int32)
         ctx.save_for_backward(
             gate,
             up,

@@ -54,6 +54,7 @@ def prepare(model, group_size, reshard, replay, profile):
             ops.flash_attn4_mha_fwd.default,
             ops.delta_matching_attn_fwd.default,
             ops.fp8_quantize_activation.default,
+            ops.fp8_quantize_packed_linear_input.default,
         ]
         for layer in model.layers[:replay]:
             layer.forward_stage1 = partial(

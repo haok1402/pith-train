@@ -110,7 +110,10 @@ def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight
     if quantized_grad is None:
         quantized_grad = fp8_quant_grad(grad_2d, packed=packed)
     grad_fp8, scale_grad, grad_t_fp8, scale_grad_t = quantized_grad
-    if ARCH_MAJOR == 10 and not packed and M and N and k:
+    if packed and scale_grad.dtype == torch.float32:
+        # Dense SwiGLU reuses the grouped producer's pair of FP32 1x128 scales.
+        scale_grad, scale_grad_t = fp8_pack_dense_activation_scale(scale_grad), fp8_pack_dense_activation_scale(scale_grad_t)
+    elif ARCH_MAJOR == 10 and not packed and M and N and k:
         scale_grad, scale_grad_t, scale_input_t = fp8_pack_dense_backward_scales(scale_grad, scale_grad_t, scale_input_t, k)
     grad_input = fp8_gemm_nt(grad_fp8, scale_grad, weight_t_fp8, scale_weight_t, M, k, grad_2d.device, grad_2d.dtype)
     if main_grad is not None:

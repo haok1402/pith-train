@@ -32,11 +32,12 @@ def fp8_quant_act(x: torch.Tensor, *, packed: bool = False) -> tuple[torch.Tenso
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
 
-def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor, *, packed: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Quantize BF16-rounded silu(gate) * up with the same two layouts as fp8_quant_act, without
     changing either input. Requires aligned contiguous BF16 matrices of the same shape, whole
-    128-element tiles.
+    128-element tiles. With packed=True on SM100, both scales use the packed fp8_quant_act
+    layouts.
     """
     match ARCH_MAJOR:
         case 9:
@@ -45,7 +46,7 @@ def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor
         case 10:
             from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm100 import fp8_quant_act_sm100
             from pithtrain.kernels.silu_mul_sm100 import silu_mul_fwd_sm100
-            return fp8_quant_act_sm100(silu_mul_fwd_sm100(gate, up))
+            return fp8_quant_act_sm100(silu_mul_fwd_sm100(gate, up), packed)
         case _:
             raise NotImplementedError(f"PithTrain supports SM90 and SM100, got {ARCH_MAJOR}.x")
 
