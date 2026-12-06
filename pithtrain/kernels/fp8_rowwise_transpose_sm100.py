@@ -20,9 +20,11 @@ import tvm_tirx
 
 import tirx_kernels.tirx_lite as txl
 
+from pithtrain.kernels.fp8_delta_gate_math_sm100 import DELTA_GATE_TARGET, delta_gate_chunk, delta_gate_inverse_rms, delta_gate_load, delta_gate_load_rms, delta_gate_load_weight
+
 TARGET = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a", "backend_config": {"cuda": {"compiler": "nvcc", "target_format": "cubin"}}})
 
-__all__ = ["fp8_quant_grad_sm100"]
+__all__ = ["fp8_quant_grad_sm100", "fp8_quant_delta_grad_sm100"]
 
 
 EXECUTABLES = []  # keep the compiled modules alive behind the cached entry functions
@@ -46,7 +48,7 @@ def ceil_div(numerator, denominator):
 
 
 def i64(value):
-    return txl.Cast("int64", value)
+    return txl.cast(value, "int64")
 
 
 def u32(value):
@@ -482,7 +484,7 @@ def load_f32(x, dtype, elem_idx):
     raw_bits = txl.local_scalar("uint16")
     txl.ptx.ld.global_.b16(raw_bits, txl.address_of(x[elem_idx]))
     if dtype == "bfloat16":
-        return txl.reinterpret(txl.shift_left(txl.Cast("uint32", raw_bits), u32(16)), ty="float32")
+        return txl.reinterpret(txl.shift_left(txl.cast(raw_bits, "uint32"), u32(16)), ty="float32")
     value = txl.local_scalar("float32")
     txl.ptx.cvt.f32.f16(value, raw_bits)
     return value
@@ -539,7 +541,7 @@ def generic_kernel(dtype):
                 with txl.if_(col_idx < N), txl.then_():
                     txl.ptx.ld.shared.f32(elem_value, txl.address_of(s_tile[row * PITCH + half * 64 + i]))
                     quant = quantize_f32(elem_value, rcp)
-                    txl.ptx.st.global_.b8(txl.address_of(out_tok[i64(row_start + row) * i64(N) + i64(col_idx)]), txl.Cast("uint8", quant))
+                    txl.ptx.st.global_.b8(txl.address_of(out_tok[i64(row_start + row) * i64(N) + i64(col_idx)]), txl.cast(quant, "uint8"))
             with txl.if_(half == 0), txl.then_():
                 txl.ptx.st.global_.b32(txl.address_of(scale_tok[i64(tile_col_idx) * i64(M) + i64(row_start + row)]), scale_bits)
 
@@ -561,7 +563,7 @@ def generic_kernel(dtype):
                 with txl.if_(row_idx < M), txl.then_():
                     txl.ptx.ld.shared.f32(elem_value, txl.address_of(s_tile[(half * 64 + i) * PITCH + col]))
                     quant = quantize_f32(elem_value, col_rcp)
-                    txl.ptx.st.global_.b8(txl.address_of(out_t[i64(col_start + col) * i64(M) + i64(row_idx)]), txl.Cast("uint8", quant))
+                    txl.ptx.st.global_.b8(txl.address_of(out_t[i64(col_start + col) * i64(M) + i64(row_idx)]), txl.cast(quant, "uint8"))
             with txl.if_(half == 0), txl.then_():
                 txl.ptx.st.global_.b32(txl.address_of(scale_t[i64(tile_row_idx) * i64(N) + i64(col_start + col)]), col_scale_bits)
 
@@ -600,3 +602,69 @@ def fp8_quant_grad_sm100(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, t
     else:
         generic_kernel(GENERIC_DTYPES[x.dtype])(x_flat, out_tok.view(torch.uint8).view(-1), scale_tok.T.view(-1).view(torch.int32), out_t.view(torch.uint8).view(-1), scale_t.T.view(-1).view(torch.int32), M, N, row_stride, col_stride, x_offset)
     return out_tok, scale_tok, out_t, scale_t
+
+
+@functools.cache
+def delta_grad_kernel(weight_dtype, compute_inverse_rms):
+    """
+    Feed rounded gate gradients into the same 128x128 tile as the plain gradient quantizer.
+    """
+
+    @txl.kernel()
+    def fp8_quant_delta_grad_tile(grad: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), x: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), gate: txl.Tensor((txl.int64(),), txl.bf16, data_alignment=1), weight: txl.Tensor((BLOCK,), weight_dtype), inverse_rms: txl.Tensor((txl.int64(),), txl.f32), out_tok: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_tok: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1), out_t: txl.Tensor((txl.int64(),), txl.u8, data_alignment=1), scale_t: txl.Tensor((txl.int64(),), txl.i32, data_alignment=1), M: txl.int32, N: txl.int32, eps: txl.float32):
+        txl.device_entry(launch=txl.cuda.LaunchConfig(grid=(N >> 7) * (M >> 7), block=THREADS), kernel_attrs=txl.cuda.KernelAttributes(min_blocks_per_sm=2))
+        bx, warp, lane = txl.cta_id(), txl.warp_id(), txl.lane_id()
+        col_blocks = N >> 7
+        tile_row_idx, tile_col_idx = txl.truncdiv(bx, col_blocks), txl.truncmod(bx, col_blocks)
+        row_start, col_start = tile_row_idx * BLOCK, tile_col_idx * BLOCK
+        chunk, thread_row = lane & 7, warp * 4 + (lane >> 3)
+        tile = TileThread(warp, lane, chunk, thread_row, row_start, col_start, tile_row_idx, tile_col_idx, M, N, i64(M), i64(N))
+        pool = txl.smem_pool()
+        s_tile, s_row_scale = pool.alloc([TILE_WORDS], "uint32", align=128), pool.alloc([BLOCK], "uint32", align=16)
+        words = txl.alloc_local([32], "uint32")
+
+        col = chunk * 8
+        weights = [delta_gate_load_weight(weight, weight_dtype, col + half * 64) for half in range(2)]
+        for row_group in range(4):
+            row = row_start + thread_row + 32 * row_group
+            offset = i64(row) * N + col_start + col
+            x_lo, x_hi = delta_gate_load(x, offset), delta_gate_load(x, offset + 64)
+            if compute_inverse_rms:
+                rms = delta_gate_inverse_rms(x_lo, x_hi, eps)
+            else:
+                rms = delta_gate_load_rms(inverse_rms, row * col_blocks + tile_col_idx)
+            for half, x_words in enumerate((x_lo, x_hi)):
+                gate_words, grad_words = delta_gate_load(gate, offset + 64 * half), delta_gate_load(grad, offset + 64 * half)
+                base = row_group * 8 + half * 4
+                delta_gate_chunk([words[base + i] for i in range(4)], x_words, gate_words, weights[half], rms, grad_words)
+
+        stage_tile(s_tile, words, tile)
+        quantize_tile_rows(out_tok, s_row_scale, words, tile)
+        txl.ptx.bar.sync(u32(0), u32(THREADS))
+        store_row_scales(scale_tok, s_row_scale, tile)
+        quantize_tile_columns(out_t, scale_t, s_tile, tile)
+
+    return entry_function(fp8_quant_delta_grad_tile.compile(DELTA_GATE_TARGET))
+
+
+def fp8_quant_delta_grad_sm100(grad, x, gate, weight, inverse_rms, eps):
+    """
+    Quantize the DeltaNet gradient with rowwise scales for both layouts.
+    """
+    M, K = x.shape
+    if M == 0 or K == 0:
+        return fp8_quant_grad_sm100(x)
+    if M % BLOCK or K % BLOCK or weight.data_ptr() % 16 or x.data_ptr() % 16 or gate.data_ptr() % 16 or grad.data_ptr() % 16:
+        values = x.reshape(M, -1, BLOCK).float()
+        rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt() if inverse_rms is None else inverse_rms.reshape(M, -1, 1)
+        affine = (values * rms) * weight.float()
+        dz = torch.ops.aten.silu_backward(grad.reshape_as(values).float() * affine, gate.reshape_as(values).float()).to(x.dtype)
+        return fp8_quant_grad_sm100(dz.reshape(M, K))
+    device = x.device
+    out = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device)
+    scale = torch.empty((K // BLOCK, M), dtype=torch.float32, device=device)
+    out_t = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
+    scale_t = torch.empty((M // BLOCK, K), dtype=torch.float32, device=device)
+    rms_arg = x.view(torch.float32).flatten() if inverse_rms is None else inverse_rms.flatten()
+    delta_grad_kernel(GENERIC_DTYPES[weight.dtype], inverse_rms is None)(grad.flatten(), x.flatten(), gate.flatten(), weight, rms_arg, out.view(torch.uint8).flatten(), scale.view(torch.int32).flatten(), out_t.view(torch.uint8).flatten(), scale_t.view(torch.int32).flatten(), M, K, eps)
+    return out, scale.T, out_t, scale_t.T
