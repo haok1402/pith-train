@@ -17,7 +17,24 @@ Pending.
 
 ### 2B
 
-Pending.
+**1.276× speedup** · Max loss gap 0.0052
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 40,128 | 51,198 |
+| MFU | 47.4% | 60.5% |
+| TFLOP/s/GPU | 469.7 | 599.3 |
+| Peak GiB, allocated / reserved | 59.21 / 66.54 | 93.28 / 96.41 |
+| GPUs | 1×8 | 1×8 |
+| CP degree | 1 | 1 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP1, microbatch 4, 12-layer FSDP groups, retain decoder groups, recompute none, unchunked head.
+- **FP8+DM recipe** — CP1, microbatch 8, 12-layer FSDP groups, retain decoder groups, recompute none, unchunked head.
+
+Slurm job `1690540` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Pending.
 
 ### 4B
 
