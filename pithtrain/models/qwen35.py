@@ -7,7 +7,7 @@ from torch import nn
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
 from pithtrain.contexts import distributed, training
-from pithtrain.kernels import delta_matching_external_attention, stage_compile_options
+from pithtrain.kernels import stage_compile_options
 from pithtrain.models.qwen35_moe import (
     Qwen35MoeAttention,
     Qwen35MoeGatedDeltaNet,
@@ -15,6 +15,7 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeRotaryEmbedding,
     Qwen35MoeTextStage,
 )
+from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     cp_position_ids,
@@ -43,11 +44,11 @@ class Qwen35Attention(Qwen35MoeAttention):
 
     def __init__(self, config: Qwen3_5TextConfig) -> None:
         super().__init__(config)
-        self.matched_attention = (
-            delta_matching_external_attention(distributed.cp_size)
-            if training.fp8_attention
-            else None
-        )
+        self.matched_attention = None
+        if training.fp8_attention and distributed.cp_size > 1 and training.cp_mode == "ring":
+            from delta_matching.context_parallel import matched_attention
+
+            self.matched_attention = matched_attention
 
     def attend(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None
@@ -58,6 +59,10 @@ class Qwen35Attention(Qwen35MoeAttention):
             raise ValueError("Delta-Matching requires unpacked input")
         if self.matched_attention is not None:
             return self.matched_attention(q, k, v, group=distributed.cp_group)
+        if distributed.cp_size > 1:
+            return cp_head(
+                q, k, v, self.scaling, distributed.cp_group, attention=delta_matching_attn_func
+            )
         return delta_matching_attn_func(q, k, v)
 
 

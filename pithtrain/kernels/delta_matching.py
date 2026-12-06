@@ -10,7 +10,6 @@ from pithtrain.kernels.arch import ARCH_MAJOR
 
 __all__ = [
     "delta_matching_supported",
-    "delta_matching_external_attention",
     "delta_matching_fwd",
     "delta_matching_fwd_fake",
     "delta_matching_bwd",
@@ -26,17 +25,6 @@ def delta_matching_supported(head_dim: int, sequence: int) -> bool:
     return (ARCH_MAJOR in (9, 10) and head_dim == 256 and sequence % 128 == 0) or (
         ARCH_MAJOR == 9 and head_dim == 128 and sequence % 256 == 0
     )
-
-
-def delta_matching_external_attention(cp_size: int):
-    """
-    Load upstream matched attention for a zigzag context-parallel group.
-    """
-    if cp_size == 1:
-        return None
-    from delta_matching.context_parallel import matched_attention
-
-    return matched_attention
 
 
 class DeltaMatchingState:

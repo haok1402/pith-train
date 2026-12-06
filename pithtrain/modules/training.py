@@ -372,13 +372,14 @@ def setup_model(cfg: TrainingCfg) -> None:
     module_config.max_position_embeddings = cfg.sequence_length
 
     training.cp_mode = cfg.cp_mode
-    attention_block = cfg.sequence_length // (2 * cp_size if cp_size > 1 else 1)
+    attention_block = cfg.sequence_length
+    if cp_size > 1 and cfg.cp_mode == "ring":
+        attention_block //= 2 * cp_size
     if cfg.fp8_attention and (
         model_type != "qwen3_5_text"
-        or (cp_size > 1 and cfg.cp_mode != "ring")
         or not delta_matching_supported(module_config.head_dim, attention_block)
     ):
-        raise ValueError("Delta-Matching requires dense Qwen3.5 and a supported zigzag layout")
+        raise ValueError("Delta-Matching requires dense Qwen3.5 and a supported attention shape")
     training.fp8_attention = cfg.fp8_attention
     num_layers, stage_count = module_config.num_hidden_layers, 2 * distributed.pp_size
     layout = cfg.pp_layout or split_layers(num_layers, stage_count)
