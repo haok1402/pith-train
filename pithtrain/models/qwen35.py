@@ -15,6 +15,7 @@ from pithtrain.models.qwen35_moe import (
     Qwen35MoeRotaryEmbedding,
     Qwen35MoeTextStage,
 )
+from pithtrain.operators.cp_head import cp_head
 from pithtrain.operators.cp_sequence import (
     contiguous_to_zigzag,
     cp_position_ids,
@@ -48,6 +49,17 @@ class Qwen35Attention(Qwen35MoeAttention):
             return super().attend(q, k, v, cu_seqlens)
         if cu_seqlens is not None:
             raise ValueError("Delta-Matching requires unpacked input")
+        if distributed.cp_size > 1:
+            if training.cp_mode == "head":
+                return cp_head(
+                    q,
+                    k,
+                    v,
+                    self.scaling,
+                    distributed.cp_group,
+                    attention=delta_matching_attn_func,
+                )
+            return delta_matching_attn_func(q, k, v, group=distributed.cp_group)
         return delta_matching_attn_func(q, k, v)
 
 

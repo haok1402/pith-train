@@ -3,6 +3,7 @@ Compile-compatible causal FP8 Delta-Matching attention.
 """
 
 import torch
+from torch.distributed import ProcessGroup
 
 from pithtrain.kernels import delta_matching_bwd, delta_matching_fwd, delta_matching_fwd_fake
 
@@ -57,9 +58,18 @@ attention_fwd.register_autograd(backward, setup_context=setup_context)
 
 
 def delta_matching_attn_func(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    group: ProcessGroup | None = None,
 ) -> torch.Tensor:
     """
     Apply causal Delta-Matching FP8 attention to BF16 BSHD inputs.
+    A context group uses batch-aligned zigzag sequence shards.
     """
+    if group is not None:
+        from delta_matching.context_parallel import matched_attention
+
+        return matched_attention(query, key, value, group=group)
     return attention_fwd(query, key, value)[0]

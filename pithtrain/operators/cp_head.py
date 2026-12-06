@@ -6,6 +6,8 @@ Ulysses-style context parallelism exchanges contiguous sequence shards for local
     after:          S × H0  S × H1  S × H2  S × H3
 """
 
+from collections.abc import Callable
+
 import torch
 from torch.distributed import ProcessGroup, all_to_all_single, get_rank, get_world_size
 from torch.distributed.distributed_c10d import _resolve_process_group
@@ -52,12 +54,14 @@ def cp_head(
     *,
     window_size: tuple[int | None, int | None] = (None, None),
     learnable_sink: torch.Tensor | None = None,
+    attention: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """
     Causal attention over the cp_group ranks. q (B, S_local, Hq, D), k (B, S_local, Hkv, D)
     and v (B, S_local, Hkv, Dv) hold contiguous sequence shards in rank order. Hq and Hkv
     must be divisible by cp_size. For packed input, B is one and cu_seqlens holds the whole
     sample's document boundaries. The sink has one logit per query head.
+    The optional attention function handles unpacked, dense causal attention.
     Returns (B, S_local, Hq, Dv) in q.dtype and in the input sharding.
     """
     batch, local_seq, num_heads, qk_dim = q.shape
@@ -78,7 +82,9 @@ def cp_head(
     if learnable_sink is not None:
         sink = learnable_sink.narrow(0, get_rank(cp_group) * local_heads, local_heads)
     kwargs = dict(softmax_scale=sm_scale, causal=True, window_size=window_size, learnable_sink=sink)
-    if cu_seqlens is None:
+    if attention is not None:
+        out = attention(q, k, v)
+    elif cu_seqlens is None:
         out = flash_attn_func(q, k, v, **kwargs)
     else:
         q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)

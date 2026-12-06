@@ -1,4 +1,6 @@
-"""Benchmark Qwen3.5 dense with FSDP2 on GB200."""
+"""
+Benchmark Qwen3.5 dense with FSDP2 on GB200.
+"""
 
 import argparse
 from functools import partial
@@ -159,6 +161,8 @@ def main():
     )
     parser.add_argument("--forward-prefetch", action="store_true")
     parser.add_argument("--head-chunk-size", type=int, default=0)
+    parser.add_argument("--cp", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--cp-mode", choices=("ring", "head"), default="ring")
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--profile-step", type=int)
     args = parser.parse_args()
@@ -167,9 +171,10 @@ def main():
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
     cfg.distributed.pipeline_parallel_size = 1
-    cfg.distributed.context_parallel_size = 1
+    cfg.distributed.context_parallel_size = args.cp
     cfg.distributed.expert_parallel_size = 1
     t = cfg.training
+    t.cp_mode = args.cp_mode
     t.fp8 = args.precision == "fp8"
     t.fp8_attention = t.fp8
     t.model = Path("examples/pretrain_lm", f"qwen3.5-{args.model}")
@@ -180,7 +185,10 @@ def main():
         replay=args.replay,
         profile=args.profile_step is not None,
         cuda_graphs=(
-            t.fp8 and args.model == "0.8b" and not (args.reshard or args.replay or args.recompute)
+            t.fp8
+            and args.model == "0.8b"
+            and args.cp == 1
+            and not (args.reshard or args.replay or args.recompute)
         ),
         recompute=args.recompute,
         keep_gathered=args.keep_gathered,
@@ -191,9 +199,9 @@ def main():
     t.lr = 1e-5
     t.max_steps = args.steps
     t.micro_batch_size = args.microbatch
-    t.global_batch_size = 64
+    t.global_batch_size = 64 if args.cp == 1 else 8
     t.head_chunk_size = args.head_chunk_size
-    t.sequence_length = 4096
+    t.sequence_length = 4096 if args.cp == 1 else 65536
     t.benchmark = True
     if args.profile_step is not None:
         t.optimizer = profiled_optimizer

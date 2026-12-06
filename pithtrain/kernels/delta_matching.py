@@ -9,13 +9,24 @@ from pithtrain.kernels.arch import ARCH_MAJOR
 __all__ = ["delta_matching_supported", "delta_matching_fwd", "delta_matching_fwd_fake", "delta_matching_bwd"]
 
 
-def delta_matching_supported(head_dim: int, sequence: int) -> bool:
+def delta_matching_supported(head_dim: int, sequence: int, cp_size: int = 1) -> bool:
     """
-    Whether the device and geometry support this causal Delta-Matching path.
+    Whether causal Delta-Matching supports this head dimension and global sequence length.
+    With CP, each rank holds two zigzag blocks of the sequence.
     """
-    if sequence <= 0:
+    if sequence <= 0 or sequence % cp_size:
         return False
-    return (ARCH_MAJOR in (9, 10) and head_dim == 256 and sequence % 128 == 0) or (ARCH_MAJOR == 9 and head_dim == 128 and sequence % 256 == 0)
+    if cp_size > 1:
+        local_sequence = sequence // cp_size
+        if ARCH_MAJOR == 10:
+            return head_dim in (128, 256) and local_sequence % 256 == 0
+        return ARCH_MAJOR == 9 and (
+            (head_dim == 128 and local_sequence % 512 == 0)
+            or (head_dim == 256 and local_sequence % 256 == 0)
+        )
+    return (ARCH_MAJOR in (9, 10) and head_dim == 256 and sequence % 128 == 0) or (
+        ARCH_MAJOR == 9 and head_dim == 128 and sequence % 256 == 0
+    )
 
 
 def delta_matching_fwd(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
