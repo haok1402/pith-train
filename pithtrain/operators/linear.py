@@ -456,7 +456,9 @@ class FP8Linear(nn.Linear):
         self,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.fp8_param_gather:
-            return self.weight_fp8, self.weight_scale, self.weight_t_fp8, self.weight_scale_t
+            scale = getattr(self, "weight_packed_scale", self.weight_scale)
+            scale_t = getattr(self, "weight_t_packed_scale", self.weight_scale_t)
+            return self.weight_fp8, scale, self.weight_t_fp8, scale_t
         if torch.compiler.is_compiling():
             return fp8_quant_weight(self.weight)
         ver = FP8WeightCacheControl.version

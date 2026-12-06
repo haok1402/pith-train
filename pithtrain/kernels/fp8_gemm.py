@@ -13,7 +13,23 @@ from pithtrain.kernels.fp8_rowwise_kmajor import fp8cast_rowwise_kmajor
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_grad
 from pithtrain.kernels.fp8_wgrad import fp8_wgrad
 
-__all__ = ["fp8_channels_as_rows", "fp8_gemm_fwd", "fp8_gemm_bwd", "fp8_fused_experts_supported", "fp8_gemm_nt", "fp8_grouped_wgrad_empty", "fp8_grouped_gemm", "k_grouped_fp8_gemm", "k_grouped_safe_size", "fp8_group_indices", "fp8_quant_grouped"]
+__all__ = ["fp8_channels_as_rows", "fp8_dense_scale_packing_supported", "fp8_pack_dense_weight_scale", "fp8_gemm_fwd", "fp8_gemm_bwd", "fp8_fused_experts_supported", "fp8_gemm_nt", "fp8_grouped_wgrad_empty", "fp8_grouped_gemm", "k_grouped_fp8_gemm", "k_grouped_safe_size", "fp8_group_indices", "fp8_quant_grouped"]
+
+
+def fp8_dense_scale_packing_supported() -> bool:
+    """
+    Whether the dense FP8 GEMM accepts prepacked E8M0 weight scales.
+    """
+    return ARCH_MAJOR == 10
+
+
+def fp8_pack_dense_weight_scale(scale: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
+    """
+    Pack a FP32 128x128 scale grid for an E4M3 weight of shape (rows, cols) on SM100.
+    Returns the new MN-major int32 E8M0 operand DeepGEMM otherwise builds at each call.
+    The weight's 128-row scale is replicated per row without changing its value.
+    """
+    return deep_gemm.transform_sf_into_required_layout(scale, rows, cols, (128, 128))
 
 
 def fp8_gemm_nt(a_fp8: torch.Tensor, a_scale: torch.Tensor, b_fp8: torch.Tensor, b_scale: torch.Tensor, m: int, n: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -23,7 +39,8 @@ def fp8_gemm_nt(a_fp8: torch.Tensor, a_scale: torch.Tensor, b_fp8: torch.Tensor,
     - a_fp8: e4m3 (M, K) row-major, or as fp8_channels_as_rows returns it; a_scale: its 1x128
       scale, fp32 (M, ceil(K / 128)), any strides.
     - b_fp8: e4m3 (N, K) row-major; b_scale: its 128x128 scale, fp32 (ceil(N / 128), ceil(K / 128))
-      row-major, as fp8_quant_weight returns it.
+      row-major, as fp8_quant_weight returns it. On SM100 it can instead be the int32 E8M0
+      layout from fp8_pack_dense_weight_scale.
     """
     out = torch.empty((m, n), device=device, dtype=dtype)
     deep_gemm.fp8_fp4_gemm_nt((a_fp8, a_scale), (b_fp8, b_scale), out)
