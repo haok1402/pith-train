@@ -8,7 +8,7 @@ import torch
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.utils.checkpoint import checkpoint
 
-from pithtrain.contexts import distributed
+from pithtrain.contexts import distributed, training
 from pithtrain.modules.training import make_constant_scheduler, make_muon_optimizer
 from pithtrain.tasks.pretrain_lm import PretrainLMCfg, launch
 
@@ -37,6 +37,25 @@ def prepare(model, *, layers_per_group=1, reshard_after_forward=True, recompute_
     fully_shard(model.embed_tokens, mesh=dense_mesh, mp_policy=mp, reshard_after_forward=True)
     fully_shard(model.lm_head, mesh=dense_mesh, mp_policy=mp, reshard_after_forward=True)
     fully_shard(model, mesh=dense_mesh, mp_policy=mp, reshard_after_forward=False)
+
+
+def prepare_one_node(model, *, global_batch_size, microbatch_size):
+    """Keep alternating dense FSDP groups gathered across the microbatches of a step."""
+    layers_per_group = 2
+    prepare(model, layers_per_group=layers_per_group)
+    retained = model.layers[layers_per_group :: 2 * layers_per_group]
+    last_microbatch = global_batch_size // (distributed.dp_size * microbatch_size) - 1
+    for layer in retained:
+        layer.set_reshard_after_forward(False, recurse=False)
+
+    def set_reshard_for_microbatch(_model, _args):
+        index = training.current_microbatch
+        # Restore the shards before the optimizer updates the weights.
+        if index in (0, last_microbatch):
+            for layer in retained:
+                layer.set_reshard_after_backward(index == last_microbatch, recurse=False)
+
+    model.register_forward_pre_hook(set_reshard_for_microbatch)
 
 
 def make_recipe(model, *, ep, microbatch, fp8, prepare_model=prepare):
@@ -71,6 +90,10 @@ if __name__ == "__main__":
         ep=4,
         microbatch=2,
         fp8=False,
-        prepare_model=partial(prepare, layers_per_group=2),
+    )
+    cfg.training.prepare = partial(
+        prepare_one_node,
+        global_batch_size=cfg.training.global_batch_size,
+        microbatch_size=cfg.training.micro_batch_size,
     )
     launch(cfg)
