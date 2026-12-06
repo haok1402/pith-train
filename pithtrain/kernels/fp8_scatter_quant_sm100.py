@@ -19,7 +19,8 @@ entry and one grid sync (before the stream) is enough:
    cp.async ring, takes 1x128 and 128x1 abs-maxima in bf16x2 and quantizes both layouts with exact
    power-of-two bf16x2 products and cvt.rn.satfinite.e4m3x2.bf16x2. For N=2880 the complete
    256-column tiles run wide, then the first CTAs to finish claim 512-row x 64-column tail tasks
-   from a second persistent queue; this removes the mostly predicated last wide-tile wave.
+   from a second queue and stream any remaining tail tasks in grid strides. This removes the
+   mostly predicated last wide-tile wave.
 Without host counts, a small counting kernel and the one allowed device-to-host copy size the
 outputs.
 """
@@ -812,17 +813,17 @@ def fused_traced(N, group_bound, wide, is_large, cache_static):
                 txl.ptx.st.shared.s32(s_claimed.ptr_to([0]), tail_id)
             cta_sync()
             txl.ptx.ld.shared.s32(tail_id, s_claimed.ptr_to([0]))
-            tail_range = txl.alloc_local([1], "uint32")
-            txl.assign(tail_range[0], txl.cuda.iket.sentinel_token("tail64"))
             with txl.if_(tail_id < num_tail_tasks), txl.then_():
-                with txl.if_(tidx == 0), txl.then_():
-                    txl.assign(tail_range[0], txl.cuda.iket.range_start("tail64"))
-                tail = TailTask(tail_id, warp, lane, N)
-                load_tail_tile(tail)
-                quantize_tail_rows(tail)
-                fold_tail_col_scales(tail)
-                quantize_tail_cols(tail)
-            txl.cuda.iket.range_end(tail_range[0])
+                tail_range = start_range("tail64")
+                # One initial claim per CTA gives a unique starting task for each grid stride.
+                with txl.while_(tail_id < num_tail_tasks):
+                    tail = TailTask(tail_id, warp, lane, N)
+                    load_tail_tile(tail)
+                    quantize_tail_rows(tail)
+                    fold_tail_col_scales(tail)
+                    quantize_tail_cols(tail)
+                    txl.assign(tail_id, tail_id + num_ctas)
+                txl.cuda.iket.range_end(tail_range[0])
 
         def load_tail_tile(tail):
             """
