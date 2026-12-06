@@ -13,7 +13,24 @@ Peak memory is the maximum across ranks and the two runs for each precision.
 
 ### 0.8B
 
-Pending.
+**1.132× speedup** · Max loss gap 0.0034
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 75,139 | 85,057 |
+| MFU | 37.4% | 42.4% |
+| TFLOP/s/GPU | 370.4 | 419.3 |
+| Peak GiB, allocated / reserved | 77.90 / 80.21 | 73.61 / 76.19 |
+| GPUs | 1×8 | 1×8 |
+| CP degree | 1 | 1 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** — CP1, microbatch 8, 8-layer FSDP groups, retain decoder groups, recompute none, unchunked head.
+- **FP8+DM recipe** — CP1, microbatch 8, 8-layer FSDP groups, retain decoder groups, recompute none, unchunked head, GDN forward CUDA graphs.
+
+Slurm job `1690652` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Pending.
 
 ### 2B
 
