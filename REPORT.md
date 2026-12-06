@@ -1,7 +1,10 @@
 # Dense Qwen3.5 on H200
 
 Both MFUs use the H200 BF16 dense peak of 0.99 PFLOP/s.
-Throughput averages the two arm medians for steps 7–12.
+Each comparison runs 12 steps in BF16/FP8/FP8/BF16 order in the same allocation.
+Throughput averages the two medians for steps 7–12, with zero timed JIT
+compilations on every rank. The loss gap is the largest absolute difference
+at the same step across the BF16 and FP8 repeats.
 Peak memory is the maximum across ranks and the two runs for each precision.
 
 ## 4K pretraining
@@ -197,7 +200,11 @@ Slurm job `1689572` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 **1.419× speedup** · Max loss gap 0.1850
 
-The largest loss gap occurred at step 12. The FP8 repeats differed by 0.2300 at that step, and the BF16 repeats differed by 0.0431. All four losses declined and all gradient norms remained finite.
+The largest loss gap occurred at step 12. The FP8 repeats differed by 0.2300
+at that step, and the BF16 repeats differed by 0.0431. The FP8 repeats already
+differed by 0.0007 in step 1 with the same initialized parameter shards. The
+cause of the repeat spread is unresolved. All four runs ended below their
+step-1 loss and all gradient norms remained finite.
 
 | Metric | BF16 | FP8+DM |
 | --- | ---: | ---: |
@@ -241,6 +248,8 @@ Slurm job `1689837` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 ## Fusion and quantization findings
 
+### Profiled kernels
+
 At 4K, direct SM90 Delta-Matching cut the 4B attention operator forward and
 backward from 8.44 to 4.22 ms in a same-H200 comparison against the distributed
 API at CP1. The 4B training step spent 27 ms per rank in fused SwiGLU quantization,
@@ -257,7 +266,9 @@ and weight scales and packing (65 ms). The 9B FP8 ring profile spent 230 ms more
 in attention and about 330 ms more in active CP NCCL than head exchange. GPU
 idle differed by 32 ms per rank. These are kernel times in the full recipes.
 
-### Missing SM90 fusions
+### Proposed SM90 fusions
+
+The benchmark recipes use separate operations for the three fusion targets below.
 
 - **GQA dK/dV backward epilogue.** Fold D256 4:1 and 6:1 head groups before
   writing out BF16 `[B, Sk, Hkv, 256]`. Cover 4K batches, full 64K head exchange,
