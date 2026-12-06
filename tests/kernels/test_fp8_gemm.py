@@ -600,19 +600,29 @@ def test_delta_gate_preserves_quantized_gradient() -> None:
             assert torch.equal(got, want)
 
 
-@pytest.mark.parametrize("batch", [1, 2, 4])
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "gated_delta_rule_pinned",
+        keep=lambda c: c["model"] == "qwen3.5-35b-a3b"
+        and c["axes"]["cp"] == 1
+        and c["axes"]["T_local"] == MIN_LOCAL,
+    ),
+)
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
-def test_delta_gate_blackwell(batch, weight_dtype):
+def test_delta_gate_blackwell(case, weight_dtype):
     if fp8_dense_supported() or not fp8_fused_experts_supported():
         pytest.skip("This case exercises Blackwell's fused RMS and BF16 weight paths")
 
+    axes = case["axes"]
+    batch, tokens, width = axes["mbs"], axes["T_local"], axes["V"]
     generator = torch.Generator(device="cuda").manual_seed(113 + batch)
-    shape = (batch * 4096, 32, BLOCK)
+    shape = (batch * tokens, axes["HV"] // batch, width)
     value, gate, grad = [
         torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=generator)
         for _ in range(3)
     ]
-    weight = torch.randn((BLOCK,), dtype=weight_dtype, device="cuda", generator=generator)
+    weight = torch.randn((width,), dtype=weight_dtype, device="cuda", generator=generator)
     eps = 3e-6
     values = value.float()
     inverse_rms = (values.square().mean(-1, keepdim=True) + eps).rsqrt()
