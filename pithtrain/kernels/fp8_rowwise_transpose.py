@@ -50,6 +50,8 @@ def fp8_quant_delta_grad(grad, value, gate, weight, inverse_rms, *, eps: float =
             assert grad.dtype == value.dtype == gate.dtype == torch.bfloat16
             assert grad.is_contiguous() and value.is_contiguous() and gate.is_contiguous() and weight.shape == (128,) and weight.is_contiguous()
             assert (value.ndim == 2 or value.shape[-1] == 128) and value.shape[-1] % 128 == 0
+            assert weight.dtype in (torch.float32, torch.bfloat16)
+            assert inverse_rms is None or (inverse_rms.dtype == torch.float32 and inverse_rms.numel() == value.numel() // 128)
             return fp8_quant_delta_grad_sm100(grad.flatten(1), value.flatten(1), gate.flatten(1), weight, inverse_rms, eps)
         case _:
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
