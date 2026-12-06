@@ -672,11 +672,6 @@ def test_quantized_swiglu():
         dtype = torch.uint8 if got.dtype == torch.float8_e4m3fn else got.dtype
         assert torch.equal(got.view(dtype), want.view(dtype))
     if fp8_dense_scale_packing_supported():
-        packed_forward = fp8_quant_swiglu(gate, up, packed=True)
-        expected_forward = fp8_quant_act(silu_mul_fwd(gate, up), packed=True)
-        for found, reference in zip(packed_forward, expected_forward, strict=True):
-            dtype = torch.uint8 if found.dtype == torch.float8_e4m3fn else found.dtype
-            assert torch.equal(found.view(dtype), reference.view(dtype))
         grad = torch.randn_like(gate)
         offsets = torch.full((1,), gate.shape[0], dtype=torch.int32, device=gate.device)
         raw = fp8_silu_mul_bwd(grad, gate, up, offsets)
@@ -686,3 +681,25 @@ def test_quantized_swiglu():
             assert_fp8_equal(packed_t, transposed, "packed SwiGLU channel data")
             assert torch.equal(packed_scale, fp8_pack_dense_activation_scale(scale))
             assert torch.equal(packed_scale_t.T, fp8_pack_dense_activation_scale(scale_t.T))
+
+
+@pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-0.8b"
+            and c["axes"].get("projection") == "down_proj"
+            and c["axes"]["M"] == 4 * MIN_LOCAL
+        ),
+    ),
+)
+def test_fp8_packed_swiglu_forward(case):
+    m, k = (case["axes"][key] for key in ("M", "K"))
+    gate, up = fp8_linear_input((m, k), 29), fp8_linear_input((m, k), 30)
+    actual = fp8_quant_swiglu(gate, up, packed=True)
+    expected = fp8_quant_act(silu_mul_fwd(gate, up), packed=True)
+    for found, reference in zip(actual, expected, strict=True):
+        dtype = torch.uint8 if found.dtype == torch.float8_e4m3fn else found.dtype
+        assert torch.equal(found.view(dtype), reference.view(dtype))

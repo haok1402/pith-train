@@ -682,10 +682,11 @@ def swiglu_kernel(packed):
 
 def fp8_quant_swiglu_sm100(gate, up, packed=False):
     """
-    Quantize the BF16-rounded SwiGLU product without writing the intermediate on full tiles.
+    Fuse SwiGLU and quantization on long, aligned BF16 activations.
     """
     M, K = gate.shape
-    if gate.shape != up.shape or gate.dtype != torch.bfloat16 or up.dtype != torch.bfloat16 or not gate.is_contiguous() or not up.is_contiguous() or not (M and K) or M % BLOCK or K % BLOCK or gate.data_ptr() % 16 or up.data_ptr() % 16:
+    # The one-shot fused kernel wins on the tested 16K and 32K token shapes.
+    if M < 16_384 or not K or M % BLOCK or K % BLOCK or gate.shape != up.shape or gate.dtype != torch.bfloat16 or up.dtype != torch.bfloat16 or not gate.is_contiguous() or not up.is_contiguous() or gate.data_ptr() % 16 or up.data_ptr() % 16:
         return fp8_quant_act_sm100(silu_mul_fwd_sm100(gate, up), packed)
     device = gate.device
     out, out_t = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=device), torch.empty((K, M), dtype=torch.float8_e4m3fn, device=device)
