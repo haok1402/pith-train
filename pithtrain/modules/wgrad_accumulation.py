@@ -9,7 +9,7 @@ bf16 and no bf16 temporary is allocated. setup_model enables it on FSDP paramete
 install_wgrad_accumulation connects these layers to FSDP2 after fully_shard by extending two methods
 of each parameter group:
 - pre_backward allocates and zeroes main_grad at the first backward of the step. Direct dense
-  BF16 training instead allocates on the first write and uses a zero buffer for an unused weight.
+  training instead allocates on the first write and uses a zero buffer for an unused weight.
 - post_backward, when the group reduces, hands main_grad to FSDP2 as the gradient of the parameter
   and releases its memory once FSDP2 has copied it into the reduce-scatter input.
 
@@ -38,12 +38,13 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from pithtrain.contexts import training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    fp8_dense_supported,
     fp8_fused_experts_supported,
     fp8_grouped_wgrad_empty,
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.operators.main_grad import MAIN_GRADS
 
 __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumulation"]
@@ -53,6 +54,9 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     """
     Give FSDP-managed linear weights and tied embeddings a main_grad.
     """
+    linear_types = BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad
+    if fp8_dense_supported():
+        linear_types += (FP8Linear,)
     seen_groups = set()
     for module in model.modules():
         if not isinstance(module, FSDPModule):
@@ -71,16 +75,14 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 owner = info.module
                 if info.param_name != "weight":
                     continue
-                if not isinstance(
-                    owner, (BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad)
-                ):
+                if not isinstance(owner, linear_types):
                     continue
                 if lazy:
                     if isinstance(owner, BF16Linear):
                         owner.lazy_main_grad = True
-                    elif not isinstance(owner, EmbeddingWithMainGrad):
+                    elif not isinstance(owner, (EmbeddingWithMainGrad, FP8Linear)):
                         raise ValueError(
-                            "First-write wgrad requires BF16 linears or tied embeddings"
+                            "First-write wgrad requires dense linears or tied embeddings"
                         )
                 size, device = fsdp_param._orig_size, fsdp_param.device
                 if isinstance(owner, FP8GroupedLinear):
@@ -110,9 +112,14 @@ def _attach_main_grads(
     Make the group reduce main_grad in place of a .grad.
     """
     orig_pre_backward, orig_post_backward = group.pre_backward, group.post_backward
+    eager_grads = [
+        main_grad
+        for param, main_grad in pairs
+        if not isinstance(param._module_info.module, FP8Linear)
+    ]
 
     def pre_backward(*args: Any) -> None:
-        for _, main_grad in pairs:
+        for main_grad in eager_grads:
             if main_grad.untyped_storage().size() == 0:
                 main_grad.untyped_storage().resize_(main_grad.numel() * main_grad.element_size())
                 main_grad.zero_()
@@ -125,9 +132,10 @@ def _attach_main_grads(
         # Keep any gradient the weight got outside its layer, e.g. kv_b_proj in MLA ring attention.
         for fsdp_param, main_grad in pairs:
             storage = main_grad.untyped_storage()
+            fp8 = isinstance(fsdp_param._module_info.module, FP8Linear)
             if storage.nbytes() == 0:
                 # FSDP may call post_backward on a group that has never been unsharded.
-                if not lazy or not hasattr(fsdp_param, "_unsharded_param"):
+                if not (lazy or fp8) or not hasattr(fsdp_param, "_unsharded_param"):
                     continue
                 if not fsdp_param.unsharded_param.requires_grad:
                     continue
@@ -138,6 +146,8 @@ def _attach_main_grads(
             if param.grad is not None:
                 main_grad.add_(param.grad)
             # A transposed main_grad is made contiguous once per step for the reduce-scatter.
+            if fp8:
+                param.grad_dtype = None
             param.grad = main_grad.contiguous()
         orig_post_backward(*args)
         # FSDP2 has copied main_grad into the reduce-scatter input on this stream.
