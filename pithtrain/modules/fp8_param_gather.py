@@ -211,14 +211,17 @@ def copy_out_fp8_gather(
             destinations.append(output.view(world_size, -1).view(torch.uint8))
             other_sources.append(source)
     if destinations:
-        # The rank-major slices have gaps between rows. Present contiguous rows to the batched
-        # copy so foreach can issue one multi-tensor launch instead of copying each parameter.
-        destination_rows = [row for destination in destinations for row in destination.unbind()]
-        source_rows = [row for source in other_sources for row in source.unbind()]
         with torch.autograd._unsafe_preserve_version_counter(
             tuple(t for t in destinations if not t.is_inference())
         ):
-            torch._foreach_copy_(destination_rows, source_rows)
+            if len(destinations) == 1:
+                destinations[0].copy_(other_sources[0])
+            else:
+                # Compact the ordinary weights across each rank, then let FSDP's native batched
+                # copy unpack them. Only the small ordinary tensors pass through the temporary.
+                compact = torch.cat(other_sources, dim=1)
+                widths = [source.size(1) for source in other_sources]
+                torch.ops.fsdp.split_with_sizes_copy(compact, widths, dim=1, out=destinations)
 
 
 fp8_groups: list[tuple[dist.ProcessGroup, torch.Tensor, list[FP8ParamState]]] = []
