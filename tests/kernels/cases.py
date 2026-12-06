@@ -379,6 +379,7 @@ FAMILIES = {
     'bf16_expert_slots': dict(shapes=['moe_experts'], kernels=['bf16_expert_group_slots', 'bf16_expert_gather_rows', 'bf16_expert_gather_sum', 'bf16_expert_segment_sum']),
     'causal_conv1d': dict(shapes=['causal_conv1d'], kernels=['causal_conv1d_fwd', 'causal_conv1d_bwd', 'causal_conv1d_empty']),
     'clamped_swiglu': dict(shapes=['moe_experts'], kernels=['clamped_swiglu_fwd', 'clamped_swiglu_bwd']),
+    'delta_matching': dict(shapes=['delta_matching'], kernels=['delta_matching_supported', 'delta_matching_fwd', 'delta_matching_bwd']),
     'ep_dispatch': dict(shapes=['moe_experts'], kernels=['ep_dispatch_send_idx', 'ep_dispatch_recv_idx']),
     'flash_attn_memoize': dict(shapes=['attention'], kernels=['memoized_launch']),
     'fp8_clamped_swiglu_quant': dict(shapes=['moe_experts'], kernels=['fp8_clamped_swiglu_rowwise', 'fp8_clamped_swiglu_kmajor', 'fp8_clamped_swiglu_bwd']),
@@ -718,6 +719,8 @@ def shapes_of(model: Model) -> list[str]:
     shapes = ["dense_gemm", "weight_quant"]
     shapes += ["moe_experts"] if model.experts is not None else []
     shapes += ["attention"] + (["cp_ring"] if model.attention.supports_cp else [])
+    if model.model_type == "qwen3_5_moe_text" and model.attention.head_dim == 256:
+        shapes.append("delta_matching")
     shapes += ["gated_delta_rule", "causal_conv1d"] if model.linear_attention is not None else []
     shapes += ["cross_entropy"] + (["swiglu_dense"] if model.swiglu_widths else [])
     return shapes + ["pointwise_layers"]
@@ -759,6 +762,9 @@ GENERATORS = dict(
     pointwise_layers=pointwise_cases,
 )
 GENERATORS["cp_ring"] = ring_cases
+GENERATORS["delta_matching"] = lambda model, meshes: attention_cases(
+    model, [mesh for mesh in meshes if mesh.cp == 1]
+)
 
 
 @cache
