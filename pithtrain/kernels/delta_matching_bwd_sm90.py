@@ -862,7 +862,7 @@ class PipelinedKeyValueGradients:
         key_block_idx, query_head_idx, key_head_idx = coords
         s_keys, s_values = resident
         s_queries, _, s_lse = query_buffers
-        s_grads, _, s_delta = grad_buffers
+        s_grads, _, _ = grad_buffers
         s_prob, s_score_grad, s_score_output, s_amax, s_key_weights = score_buffers
         resident_ready, ready, released = barriers
         score_coords = cute.make_identity_tensor((BLOCK_QUERY, self.tile_keys))
@@ -910,12 +910,10 @@ class PipelinedKeyValueGradients:
                 cute.arch.mbarrier_arrive(released + query_stage)
             log2_scales = ((query_scale * key_scales[0]) * LOG2_E, (query_scale * key_scales[1]) * LOG2_E)
             if cutlass.const_expr(not early_direct_delta):
+                # The producer can refill the shared slot before a scalar Delta read completes.
                 for row_idx in cutlass.range_constexpr(cute.size(delta_rows)):
                     query_row = positions_rows[row_idx, 0][0]
-                    if cutlass.const_expr(PEER_OUTPUT):
-                        delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
-                    else:
-                        delta_rows[row_idx] = s_delta[query_row, 0, grad_stage]
+                    delta_rows[row_idx] = mDelta[query_head_idx, query_block_idx * BLOCK_QUERY + query_row]
             warpgroup.wait_group(0)
             cute.arch.sync_warp()
             if tidx % 32 == 0:
