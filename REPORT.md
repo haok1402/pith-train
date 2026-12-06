@@ -165,7 +165,26 @@ Pending.
 
 #### Head exchange
 
-Pending.
+**1.421× speedup** · Max loss gap 0.1588
+
+The largest loss gap occurred at step 9. BF16 repeats differed by up to 0.0849, and the FP8 repeats had equal logged losses.
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 1,910 | 2,714 |
+| MFU | 37.3% | 53.0% |
+| TFLOP/s/GPU | 369.1 | 524.6 |
+| Peak GiB, allocated / reserved | 112.99 / 130.82 | 98.43 / 116.36 |
+| GPUs | 2×8 | 2×8 |
+| CP degree | 4 | 4 |
+| Decoder recompute | 46 blocks | 48 blocks |
+
+- **BF16 recipe** — CP4 head, microbatch 1, 2-layer FSDP groups, reshard decoder groups, recompute 46 blocks, head chunks 2,048.
+- **FP8+DM recipe** — CP4 head, microbatch 1, 2-layer FSDP groups, reshard decoder groups, recompute 48 blocks, head chunks 2,048.
+
+Slurm job `1689837` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Step 7 in job `1689835` recorded 13,846–14,274 → 19,793–20,225 GPU and host launches per rank. Linear GEMMs fell from 8.68 to 4.80 s and attention fell from 4.66 to 3.41 s. FP8 spent 1.26 s in GDN/conv, 0.53 s in the BF16 head/CE, and 0.49 s in quantization and packing. Exposed NCCL fell from 1.10 to 0.88 s and GPU idle rose from 50 to 59 ms.
 
 ## Fusion and quantization findings
 
