@@ -539,7 +539,7 @@ def test_delta_gate_preserves_quantized_gradient() -> None:
 @pytest.mark.parametrize("batch", [1, 2, 4])
 @pytest.mark.parametrize("weight_dtype", [torch.float32, torch.bfloat16])
 def test_delta_gate_blackwell(batch, weight_dtype):
-    if torch.cuda.get_device_capability()[0] != 10:
+    if fp8_dense_supported() or not fp8_fused_experts_supported():
         pytest.skip("This case exercises Blackwell's fused RMS and BF16 weight paths")
 
     generator = torch.Generator(device="cuda").manual_seed(113 + batch)
