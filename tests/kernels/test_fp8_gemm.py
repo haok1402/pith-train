@@ -379,8 +379,10 @@ def test_fp8_wgrad_accumulation(case):
     out = torch.full((rows, cols), torch.nan, dtype=torch.float32, device=DEV)
     fp8_wgrad(dy_t, dy_scale, x_t, x_scale, out)
     first = out.clone()
+    prior = fp8_linear_input((rows, cols), 19).float()
+    out.copy_(prior)
     fp8_wgrad(dy_t, dy_scale, x_t, x_scale, out, accumulate=True)
-    torch.testing.assert_close(out, 2 * first, rtol=2e-6, atol=0.0)
+    torch.testing.assert_close(out, prior + first, rtol=2e-6, atol=0.0)
 
 
 @pytest.mark.skipif(not fp8_dense_supported(), reason="requires fused FP8 linears")
