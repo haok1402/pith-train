@@ -40,12 +40,14 @@ def prepare(model, *, layers_per_group=1, reshard_after_forward=True, recompute_
 
 
 def prepare_one_node(model, *, global_batch_size, microbatch_size):
-    """Keep alternating dense FSDP groups gathered across the microbatches of a step."""
+    """Keep dense weights through backward and alternate which groups keep them for the step."""
     layers_per_group = 2
     prepare(model, layers_per_group=layers_per_group)
-    retained = model.layers[layers_per_group :: 2 * layers_per_group]
+    dense_groups = model.layers[::layers_per_group]
+    retained = dense_groups[1::2]
     last_microbatch = global_batch_size // (distributed.dp_size * microbatch_size) - 1
-    for layer in retained:
+    # Keep the first group resharding to use per-microbatch gradient reduction at this memory budget.
+    for layer in dense_groups[1:]:
         layer.set_reshard_after_forward(False, recurse=False)
 
     def set_reshard_for_microbatch(_model, _args):

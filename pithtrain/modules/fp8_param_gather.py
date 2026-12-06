@@ -109,6 +109,9 @@ class FP8ParamState:
     ) -> tuple[tuple[torch.Tensor, ...], None]:
         if self.shard_freed():
             self.cast_shard()
+            # Reuse this dense shard if another microbatch gathered the same weight version.
+            if self.packed_scale_version == self.version:
+                self.keep_shard = True
         assert self.fsdp_param._sharded_local_tensor._version == self.version, (
             "FP8 shard is stale: call precompute_fp8_param_scales after changing the weights"
         )
