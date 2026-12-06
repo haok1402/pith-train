@@ -21,6 +21,21 @@ def pop_range(*_):
     torch.cuda.nvtx.range_pop()
 
 
+def profile_lm_head(_module, inputs, output):
+    pop_range()
+    backward_range = None
+
+    def start_backward(_gradient):
+        nonlocal backward_range
+        backward_range = torch.cuda.nvtx.range_start("lm_head_backward")
+
+    def end_backward(_gradient):
+        torch.cuda.nvtx.range_end(backward_range)
+
+    output.register_hook(start_backward)
+    inputs[0].register_hook(end_backward)
+
+
 def profiled_optimizer(cfg):
     optimizers = make_adamw_optimizer(cfg)
     for optimizer in optimizers:
@@ -64,9 +79,7 @@ def prepare(model, group_size, reshard, replay, profile):
     if profile:
         head = model.lm_head
         head.register_forward_pre_hook(partial(push_range, "lm_head_forward"))
-        head.register_forward_hook(pop_range)
-        head.register_full_backward_pre_hook(partial(push_range, "lm_head_backward"))
-        head.register_full_backward_hook(pop_range)
+        head.register_forward_hook(profile_lm_head)
 
 
 def main():

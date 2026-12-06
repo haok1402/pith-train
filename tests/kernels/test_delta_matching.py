@@ -5,7 +5,7 @@ Matched FP8 attention against an FP32 reference at the Qwen3.5 4K training shape
 import pytest
 import torch
 
-from pithtrain.kernels import delta_matching_bwd, delta_matching_fwd
+from pithtrain.kernels import delta_matching_bwd, delta_matching_fwd, delta_matching_supported
 from pithtrain.operators.delta_matching import delta_matching_attn_func
 from tests.kernels.cases import params, seed_of
 from tests.kernels.common import flash_attn_memoize_reference, randn, rel_l2
@@ -24,6 +24,7 @@ def is_qwen35_4k(case):
 def test_delta_matching(case):
     axes = case["axes"]
     batch, sequence, dim = (axes[key] for key in ("B", "Sq", "D"))
+    assert delta_matching_supported(dim, sequence)
     heads, kv_heads = axes["Hq"], axes["Hkv"]
     rng = torch.Generator(device="cuda").manual_seed(seed_of(case))
     q, k, v = [
