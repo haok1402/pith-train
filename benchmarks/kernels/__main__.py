@@ -318,7 +318,7 @@ def mla_qkv_pack_ops(axes: dict, gen: torch.Generator) -> dict:
     try:
         from pithtrain.kernels import mla_qkv_pack_fwd
     except ImportError:
-        # Before the packed projection kernel, Inductor fused rotary and the QKV cats.
+
         @torch.compile(fullgraph=True, options={"cpp_wrapper": True})
         def mla_qkv_pack_fwd(query, key_value, key_tail, cos, sin, peers):
             def rotate(tail):

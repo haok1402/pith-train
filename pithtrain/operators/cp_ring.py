@@ -866,8 +866,6 @@ def mla_zigzag_backward(
             d_normed_kv_block = d_normed_kv_2d.view(batch, kv_len, lora_rank).to(torch.float32)
             dW += dW_block.to(torch.float32)
         else:
-            # FA4 already returns BF16 gradients. Keep the GEMM operands in that dtype and
-            # accumulate their results in FP32 across ring steps.
             x = normed_kv_block.reshape(batch * kv_len, lora_rank)
             dx = torch.mm(dy, kv_b_weight, out_dtype=torch.float32)
             d_normed_kv_block = dx.view(batch, kv_len, lora_rank)
