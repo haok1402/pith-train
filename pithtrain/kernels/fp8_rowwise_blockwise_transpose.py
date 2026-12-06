@@ -40,14 +40,25 @@ def fp8_quant_swiglu(gate: torch.Tensor, up: torch.Tensor) -> tuple[torch.Tensor
     return fp8_quant_act_sm90(gate, up)
 
 
-def fp8_quant_delta_gate(x: torch.Tensor, weight: torch.Tensor, inverse_rms: torch.Tensor, gate: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def fp8_quant_delta_gate(x: torch.Tensor, weight: torch.Tensor, inverse_rms: torch.Tensor | None, gate: torch.Tensor, *, eps: float = 1e-6) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Quantize the BF16-rounded result of RMS normalization, weighting and SiLU gating.
 
-    x and gate are aligned contiguous BF16 (M, K), with both dimensions multiples of 128.
-    weight is FP32 (128,), reused for each 128-column head. inverse_rms is contiguous FP32
-    (M, K / 128), one inverse RMS per row and head. Returns the same E4M3 tensors and FP32
-    scales as fp8_quant_act. Requires SM90.
+    SM100 accepts contiguous BF16 x and gate as (M, K) or (M, heads, 128), and a shared FP32
+    or BF16 weight (128,). Pass None for inverse_rms to normalize in the quantizer with eps.
+    A supplied contiguous FP32 inverse_rms has M * K / 128 entries in token/head order.
+    SM90 takes aligned BF16 matrices with both dimensions divisible by 128, precomputed inverse
+    RMS, and FP32 weight. Returns the same E4M3 tensors and FP32 scales as fp8_quant_act.
     """
-    from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
-    return fp8_quant_act_sm90(x, weight, inverse_rms, gate)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm90 import fp8_quant_act_sm90
+            return fp8_quant_act_sm90(x, weight, inverse_rms, gate)
+        case 10:
+            from pithtrain.kernels.fp8_rowwise_blockwise_transpose_sm100 import fp8_quant_delta_gate_sm100
+            assert x.shape == gate.shape and x.ndim in (2, 3) and x.dtype == gate.dtype == torch.bfloat16
+            assert x.is_contiguous() and gate.is_contiguous() and weight.shape == (128,) and weight.is_contiguous()
+            assert (x.ndim == 2 or x.shape[-1] == 128) and x.shape[-1] % 128 == 0
+            return fp8_quant_delta_gate_sm100(x.flatten(1), weight, inverse_rms, gate.flatten(1), eps)
+        case _:
+            raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")

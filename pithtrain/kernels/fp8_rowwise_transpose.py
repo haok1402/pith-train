@@ -30,13 +30,26 @@ def fp8_quant_grad(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.T
             raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
 
 
-def fp8_quant_delta_grad(grad, value, gate, weight, inverse_rms):
+def fp8_quant_delta_grad(grad, value, gate, weight, inverse_rms, *, eps: float = 1e-6):
     """
     Quantize the BF16-rounded gradient of the DeltaNet SiLU gate.
 
-    grad, value and gate are aligned contiguous BF16 (M, K), with both dimensions multiples
-    of 128. weight is FP32 (128,), and inverse_rms holds FP32 (M, K / 128) row/head values.
-    Returns rowwise E4M3 (M, K) and (K, M) with the FP32 scales of fp8_quant_grad. Requires SM90.
+    SM100 accepts contiguous BF16 grad, value and gate as (M, K) or (M, heads, 128), and a shared
+    FP32 or BF16 weight (128,). Pass None for inverse_rms to recompute it with eps. A supplied
+    contiguous FP32 inverse_rms has M * K / 128 entries in token/head order. SM90 takes aligned
+    BF16 matrices with both dimensions divisible by 128, precomputed inverse RMS, and FP32 weight.
+    Returns rowwise E4M3 (M, K) and (K, M) with the FP32 scales of fp8_quant_grad.
     """
-    from pithtrain.kernels.fp8_rowwise_transpose_sm90 import fp8_quant_delta_grad_sm90
-    return fp8_quant_delta_grad_sm90(grad, value, gate, weight, inverse_rms)
+    match ARCH_MAJOR:
+        case 9:
+            from pithtrain.kernels.fp8_rowwise_transpose_sm90 import fp8_quant_delta_grad_sm90
+            return fp8_quant_delta_grad_sm90(grad, value, gate, weight, inverse_rms)
+        case 10:
+            from pithtrain.kernels.fp8_rowwise_transpose_sm100 import fp8_quant_delta_grad_sm100
+            assert grad.shape == value.shape == gate.shape and value.ndim in (2, 3)
+            assert grad.dtype == value.dtype == gate.dtype == torch.bfloat16
+            assert grad.is_contiguous() and value.is_contiguous() and gate.is_contiguous() and weight.shape == (128,) and weight.is_contiguous()
+            assert (value.ndim == 2 or value.shape[-1] == 128) and value.shape[-1] % 128 == 0
+            return fp8_quant_delta_grad_sm100(grad.flatten(1), value.flatten(1), gate.flatten(1), weight, inverse_rms, eps)
+        case _:
+            raise NotImplementedError(f"pithtrain.kernels supports SM90 and SM100, not compute capability {ARCH_MAJOR}.x")
