@@ -148,7 +148,28 @@ Slurm job `9674499` · pith-train `49d577c5e4f58f5f9ecd720dfdad78f65cb005f6` · 
 
 #### Ring exchange
 
-Pending.
+**1.308× speedup** · Max loss gap 0.0167
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 15,228 | 19,912 |
+| MFU | 37.04% | 48.43% |
+| TFLOP/s/GPU | 926.0 | 1,210.8 |
+| Peak GiB, allocated / reserved | 138.26 / 157.99 | 128.72 / 143.26 |
+| GPUs | 4 | 4 |
+| CP degree | 4 | 4 |
+| Decoder recompute | none | none |
+
+- **BF16 recipe** · CP4 ring, microbatch 1, 4-layer FSDP groups, reshard, retain final groups covering 8 layers, forward prefetch, 4,096-token head chunks.
+- **FP8+DM recipe** · CP4 ring, microbatch 1, 4-layer FSDP groups, reshard, retain final groups covering 8 layers, forward prefetch, 4,096-token head chunks.
+
+Slurm job `9674903` · pith-train `49d577c5e4f58f5f9ecd720dfdad78f65cb005f6` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** · Nsight step 7 in job `9674902` recorded GEMMs falling from 3,384 to
+  1,978 ms/rank and attention from 2,125 to 1,535 ms. GDN took 511 ms and the BF16 head and
+  loss took 692 ms. Exposed NCCL fell from 815 to 585 ms, with send/receive falling from 528 to
+  368 ms. CUDA launch calls rose from 25,594–25,978 to 41,789–42,301 per rank. The FP8+DM
+  device was idle for 84 ms, with 17 ms overlapping launch calls.
 
 #### Head exchange
 
