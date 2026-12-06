@@ -8,6 +8,7 @@ import torch
 from pithtrain.kernels import (
     fp8_dispatch_supported,
     fp8_group_indices,
+    fp8_quant_grouped,
     pack_fp8_dispatch,
     scatter_quant,
 )
@@ -139,3 +140,16 @@ def test_dispatch_payload(case):
     check_layout(offsets, sizes_tensor, sizes, axes["group_sizes"])
     assert_fp8_equal(kmajor, decoded_quant[2], "decoded K-major codes")
     assert_scale_equal(kmajor_scales, decoded_quant[3], "decoded K-major scales")
+
+    grad = received_tokens(expert_idxs.numel(), hidden, rng)
+    padded_grad = grad.new_zeros((sum(sizes), hidden))
+    padded_grad.index_copy_(0, reverse, grad)
+    reference = fp8_quant_grouped(padded_grad, offsets)
+    fused, reverse_grad, *_ = scatter_quant(
+        grad, expert_idxs, groups, group_counts=inp["group_counts"]
+    )
+    assert torch.equal(reverse, reverse_grad)
+    assert_fp8_equal(fused[0], reference[0], "fused gradient rowwise")
+    assert_scale_equal(fused[1], reference[1], "fused gradient rowwise scales")
+    assert_fp8_equal(fused[2], reference[2], "fused gradient K-major")
+    assert_scale_equal(fused[3], reference[3], "fused gradient K-major scales")

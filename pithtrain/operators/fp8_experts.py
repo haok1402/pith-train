@@ -33,6 +33,7 @@ from pithtrain.kernels import (
     segment_sum,
 )
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, fp8_grouped_wgrad
+from pithtrain.operators.token_scatter import padded_index_gather
 
 __all__ = [
     "FP8ClampedSwiGLUExpertsFunc",
@@ -272,6 +273,7 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         quantized_gate_up: tuple[torch.Tensor, ...],
         quantized_down: tuple[torch.Tensor, ...],
         quantized_input: tuple[torch.Tensor, ...] | None = None,
+        expert_slots: tuple[torch.Tensor, torch.Tensor, list[int]] | None = None,
     ) -> torch.Tensor:
         if quantized_input is None:
             quantized_input = fp8_quant_grouped(x, grouped_mm_offs)
@@ -284,27 +286,38 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
         y = fp8_grouped_gemm(
             (h_fp8, h_scale), quantized_down[:2], hidden, grouped_mm_offs, group_indices
         )
+        slot_experts, slot_rows, slot_counts = expert_slots or (None, None, None)
         # The K-major h for down_proj's wgrad is not saved: the backward quantizes it again from
         # gate_up, the same bytes.
         ctx.save_for_backward(
             gate_up, x_kmajor, x_kmajor_scale, grouped_mm_offs, ks_tensor,
             quantized_gate_up[2], quantized_gate_up[3], quantized_down[2], quantized_down[3],
+            slot_experts,
         )  # fmt: skip
         ctx.weights = (w_gate_up, w_down)
         ctx.ks, ctx.group_indices = ks, group_indices
-        return y
+        ctx.slot_counts = slot_counts
+        return padded_index_gather(y, slot_rows) if slot_rows is not None else y
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
         (
             gate_up, x_kmajor, x_kmajor_scale, grouped_mm_offs, ks_tensor,
-            w_gate_up_t, w_gate_up_scale_t, w_down_t, w_down_scale_t,
+            w_gate_up_t, w_gate_up_scale_t, w_down_t, w_down_scale_t, slot_experts,
         ) = ctx.saved_tensors  # fmt: skip
         w_gate_up, w_down = ctx.weights
         ks, group_indices = ctx.ks, ctx.group_indices
         inter, hidden = w_down.shape[2], w_down.shape[1]
 
-        dy_fp8, dy_scale, dy_kmajor, dy_kmajor_scale = fp8_quant_grouped(dy, grouped_mm_offs)
+        if slot_experts is None:
+            quantized_grad = fp8_quant_grouped(dy, grouped_mm_offs)
+        else:
+            # Same stable expert order and padding as the forward. Read the BF16 gradient in
+            # slot order and emit both FP8 layouts without materializing a grouped BF16 matrix.
+            quantized_grad, *_ = scatter_quant(
+                dy, slot_experts, w_down.shape[0], group_counts=ctx.slot_counts
+            )
+        dy_fp8, dy_scale, dy_kmajor, dy_kmajor_scale = quantized_grad
         dh = fp8_grouped_gemm(
             (dy_fp8, dy_scale), (w_down_t, w_down_scale_t), inter, grouped_mm_offs, group_indices
         )
@@ -332,7 +345,7 @@ class FP8SwiGLUGateUpExpertsFunc(torch.autograd.Function):
             w_gate_up,
             tuple(w_gate_up.shape),
         )
-        return dx, None, None, None, None, None, None, None, None, None
+        return dx, None, None, None, None, None, None, None, None, None, None
 
 
 def fp8_swiglu_gate_up_experts(
@@ -344,14 +357,17 @@ def fp8_swiglu_gate_up_experts(
     ks_tensor: torch.Tensor,
     group_indices: torch.Tensor,
     quantized_input: tuple[torch.Tensor, ...] | None = None,
+    expert_slots: tuple[torch.Tensor, torch.Tensor, list[int]] | None = None,
 ) -> torch.Tensor:
     """
     down_proj(silu(g) * u) with [g | u] = gate_up_proj(x), both FP8GroupedLinear. With
     quantized_input (from fp8_scatter_quant) x is only a gradient carrier and is never read.
+    expert_slots gives expert IDs, grouped row IDs and counts to return results in slot order
+    and quantize that order directly in backward.
     """
     return FP8SwiGLUGateUpExpertsFunc.apply(
         x, gate_up_proj.weight, down_proj.weight, grouped_mm_offs, ks, ks_tensor, group_indices,
-        gate_up_proj.get_quantized_weight(), down_proj.get_quantized_weight(), quantized_input,
+        gate_up_proj.get_quantized_weight(), down_proj.get_quantized_weight(), quantized_input, expert_slots,
     )  # fmt: skip
 
 

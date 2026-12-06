@@ -412,9 +412,8 @@ class Qwen35MoeExperts(nn.Module):
         packed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
-        Stage 3 from the received tokens on Hopper: returns (expert outputs, reverse_shuffle_idxs),
-        or the outputs in slot order with None for the BF16 CuTe experts. A method of its own,
-        registered with FSDP, so the FP8 input never meets FSDP's bf16 input cast.
+        Stage 3 from received tokens. Return outputs and reverse_shuffle_idxs, or slot-ordered
+        outputs and None if the expert operation handles the inverse permutation.
         """
         if not training.fp8:
             from pithtrain.operators.bf16_experts import bf16_swiglu_experts
@@ -425,6 +424,14 @@ class Qwen35MoeExperts(nn.Module):
         x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(
             *args, packed=packed
         )
+        if packed is not None and x.shape[0]:
+            group_indices = precompute_group_indices(offs, x.shape[0])
+            expert_slots = expert_idxs, reverse_shuffle_idxs, expert_counts
+            outs = fp8_swiglu_gate_up_experts(
+                self.gate_up_proj, self.down_proj, x, offs, ks, ks_tensor,
+                group_indices, quantized_input, expert_slots,
+            )  # fmt: skip
+            return outs, None
         # self.forward, not self(...): calling the module re-enters FSDP's input cast.
         outs = self.forward(x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quantized_input)
         return outs, reverse_shuffle_idxs
@@ -634,7 +641,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
                 gathered_tokens, idxs, expand, counts, packed
             )
             del gathered_tokens
-            return padded_index_gather(outs, reverse_idxs)
+            return outs if reverse_idxs is None else padded_index_gather(outs, reverse_idxs)
         if self.keeps_stage3_input():
             outs, _ = experts.forward_from_tokens(gathered_tokens, idxs, expand, None)
             return outs
