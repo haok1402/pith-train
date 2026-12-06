@@ -43,7 +43,7 @@ def packed_scale_metadata(rows, cols, device):
     return fp8_packed_scale_like(rows, (cols + 127) // 128, device)
 
 
-@torch.library.custom_op("pithtrain::fp8_linear_forward", mutates_args=())
+@torch.library.custom_op("pithtrain::fp8_linear_forward_with_input", mutates_args=())
 def fp8_linear_fwd(
     input_2d: torch.Tensor,
     weight: torch.Tensor,
@@ -62,11 +62,11 @@ def fp8_linear_fwd(
 
 @fp8_linear_fwd.register_fake
 def _(input_2d, weight, weight_fp8, scale_weight, weight_t_fp8, scale_weight_t):
-    (M, K), N = input_2d.shape, weight.shape[0]
-    output = torch.empty((M, N), dtype=input_2d.dtype, device=input_2d.device)
-    input_t_fp8 = torch.empty((K, M), dtype=torch.float8_e4m3fn, device=input_2d.device)
-    size = ((K + 127) // 128, (M + 127) // 128)
-    scale_input_t = torch.empty(size, dtype=torch.float32, device=input_2d.device)
+    M, N = input_2d.shape[0], weight.shape[0]
+    output = input_2d.new_empty((M, N))
+    _, _, input_t_fp8, scale_input_t = quantized_activation_metadata(
+        input_2d, packed=fp8_dense_scale_packing_supported()
+    )
     return output, input_t_fp8, scale_input_t
 
 

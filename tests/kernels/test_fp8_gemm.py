@@ -33,7 +33,7 @@ from pithtrain.kernels import (
     silu_mul_fwd,
 )
 from pithtrain.operators.fp8_swiglu_mlp import fp8_swiglu_mlp
-from pithtrain.operators.linear import FP8Linear, FP8SwiGLUGateUp
+from pithtrain.operators.linear import FP8Linear, FP8SwiGLUGateUp, fp8_linear_fwd
 from pithtrain.operators.silu_mul import silu_mul
 from tests.kernels.cases import MIN_LOCAL, params, select
 from tests.kernels.common import (
@@ -344,6 +344,7 @@ def test_fp8_packed_weight_scale(case):
     weight = fp8_linear_input((n, k), 17, 0.02)
     w, scale, wt, scale_t = fp8_quant_weight(weight)
     quantize_input = torch.compile(FP8Linear.quantize_input, fullgraph=True)
+    compiled_linear = torch.compile(fp8_linear_fwd, fullgraph=True)
     for codes, compact in ((w, scale), (wt, scale_t)):
         rows, cols = codes.shape
         x = fp8_linear_input((m, cols), 18)
@@ -355,6 +356,15 @@ def test_fp8_packed_weight_scale(case):
         x_packed, packed_activation, _, _ = quantize_input(x)
         actual = fp8_gemm_nt(x_packed, packed_activation, codes, packed, m, rows, x.device, x.dtype)
         assert torch.equal(actual, expected)
+    packed_weight = fp8_pack_dense_weight_scale(scale, n, k)
+    packed_weight_t = fp8_pack_dense_weight_scale(scale_t, k, n)
+    actual, actual_t, actual_scale_t = compiled_linear(
+        x, weight.T, wt, packed_weight_t, w, packed_weight
+    )
+    assert torch.equal(actual, expected)
+    _, _, expected_t, expected_scale_t = quantize_input(x)
+    assert_fp8_equal(actual_t, expected_t, "compiled transpose")
+    assert torch.equal(actual_scale_t, expected_scale_t)
 
 
 @pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
@@ -364,7 +374,8 @@ def test_fp8_packed_weight_scale(case):
         "fp8_gemm",
         keep=lambda c: (
             c["model"] == "qwen3.5-35b-a3b"
-            and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "shared_down_proj")
+            and c["axes"].get("projection")
+            in ("in_proj_qkv", "out_proj", "shared_gate_up_proj", "shared_down_proj")
             and c["axes"]["M"] == MIN_LOCAL
         ),
     ),
