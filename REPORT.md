@@ -368,36 +368,68 @@ became one of the largest costs in both context exchanges. Profile the complete 
 at the target sequence length and topology since those settings change which fusion
 can save the most time.
 
+The estimates below count the logical bytes read, written, or transferred at each
+boundary. Use hardware counters and the step timeline to check how caching, tiling,
+and overlap affect the realized savings.
+
 ### General FP8 training and Delta-Matching extensions
 
 #### General FP8 training
 
-- **Emit FP8 operands at the activation producer.** Combine pointwise work and
-  quantization where they consume the same activation tile. Write the forward and
-  weight-gradient layouts in one pass and share quantized inputs across projections.
-  SwiGLU and the GDN gate already use this pattern. Extend it to residual and RMSNorm
-  before linear projections and to the inverse-RMS reduction inside the GDN gate.
-  Preserve BF16 rounding, FP8 codes, scale layouts, and FP32 weight-gradient accumulation.
-  [Decoder stages](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35.py#L159),
-  [GDN gate projection](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/operators/linear.py#L376),
-  [scale layouts](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/kernels/fp8_rowwise_blockwise_transpose.py#L8)
-- **Make gathered weight layouts usable by GEMMs.** Consume the gathered forward
-  layout directly where supported and combine transposition with packing for backward.
-  Reuse packed operands and scales for the same weight version within the memory
-  budget. Profile the recurring packing and exposed communication together when
-  choosing how long to retain groups. Preserve the FP8 payload, scales, and shard padding.
-  [FSDP gather hook](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/modules/fp8_param_gather.py#L132)
-- **Size the vocabulary head to the memory budget.** Tune chunk size jointly with
-  microbatch size and FSDP retention. Chunking bounds logit workspace and can add a
-  second projection in backward. Fuse the projection tiles with cross-entropy to
-  reduce logit traffic while preserving BF16 rounding, loss semantics, and FP32
-  weight gradients.
-  [Chunked BF16 projection and loss](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/operators/cross_entropy.py#L59)
-- **Prioritize work that extends the step.** Use GPU idle and exposed communication
-  alongside kernel and launch counts. When ring used more launches at 64K, the
-  differences in GPU idle were smaller than the differences in attention time.
-  Validate fusion gains with unprofiled throughput and measure the memory cost
-  when choosing an exchange.
+##### Fuse activation producers with FP8 quantization
+
+SwiGLU and the GDN output gate already emit both GEMM layouts. Extend the same pattern
+to a linear's residual and RMSNorm producer, and fold the GDN's separate 128-channel
+FP32 inverse-RMS reduction into its gate producer. Share the quantized operands across
+projections. Preserve BF16 rounding, E4M3 codes, the FP32 1×128 and 128×128 scale
+layouts, and FP32 weight-gradient accumulation.
+[Decoder stages](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35.py#L159),
+[GDN gate projection](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/operators/linear.py#L376),
+[scale layouts](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/kernels/fp8_rowwise_blockwise_transpose.py#L8)
+
+For `T` tokens and hidden width `H`, eliminating one BF16 intermediate saves `4TH`
+bytes, one write and one read. At `T = H = 4,096`, that is **64 MiB** per intermediate.
+The saving falls to the avoided read if another consumer still needs the BF16 write.
+For GDN, computing inverse RMS on the tile already loaded for quantization can save
+one value read, or **256 bytes per token per 128-channel head**. Save the inverse RMS
+for backward as before.
+
+##### Consume gathered weights in GEMM-ready layouts
+
+Use the gathered buffer directly for forward when its strides and scales suit the GEMM.
+Produce the transposed operand during packing and reuse scales for the same weight version.
+Tune retention against exposed gather time and the lifetime of the packed operands.
+[FSDP gather hook](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/modules/fp8_param_gather.py#L132)
+
+For an E4M3 weight with `N × K` elements, a usable forward view of the gathered buffer
+saves `NK` bytes of writes per pack. The transpose still reads the source, and the
+forward view extends its lifetime. The traffic saving scales with the number of packs,
+so it has more leverage when groups repeatedly reshard and gather the same weights.
+
+##### Bound the vocabulary head workspace
+
+Tune chunk size jointly with microbatch size and FSDP retention. Fuse the vocabulary
+projection tiles with cross-entropy to reduce logit traffic. Preserve BF16 rounding
+before the loss, the loss reduction, and FP32 weight-gradient accumulation.
+[Chunked BF16 projection and loss](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/operators/cross_entropy.py#L59)
+
+For `T` tokens and vocabulary size `V`, a BF16 logits tensor occupies `2TV` bytes.
+A chunk of `C` tokens changes that term to `2CV`. At `C = 8,192` and `V = 248,320`,
+one chunk is **3.79 GiB**, so producing and then reading it for the forward loss
+moves **7.58 GiB** at that boundary. The current chunked backward reconstructs the
+logits, adding roughly `2TVH` FLOPs for hidden width `H`. A fused tile path can
+remove the forward logit round trip. Its backward still needs a way to obtain logits.
+
+##### Prioritize work that extends the step
+
+Use GPU idle and exposed communication alongside kernel and launch counts. When ring
+used more launches at 64K, the differences in GPU idle were smaller than the differences
+in attention time. Measure unprofiled throughput and peak memory to confirm a win.
+
+If a fusion speeds up a fraction `f` of exposed step time by a factor `s`, the step
+speedup is `1 / (1 - f + f/s)` with the rest of the step fixed. Halving a kernel that
+accounts for 10% of exposed time yields about **1.053×**. Estimate `f` from the timeline
+since kernel durations can overlap with other work.
 
 #### Delta-Matching extensions
 
@@ -405,35 +437,62 @@ Delta-Matching adds FP8 attention to these recipes. The producer and GQA fusions
 apply to other FP8 attention implementations. The matched backward prepass adds its
 own opportunities.
 
-- **Delta-Matching · Fuse attention input transforms with quantization.** Fold
-  Q/K normalization and RoPE into the producers so intermediate tensors stay local
-  to the kernel. Preserve the BF16 rounding boundary and the K centering reduction
-  over the full context. For SM90 D256, match the E4M3 codes, FP32 scales over 64 Q
-  or 32 K/V rows, and optional twins of the existing producer.
-  [Qwen attention](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L288),
-  [SM90 CP preparation](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L51),
-  [Q/K/V producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L358)
-- **Delta-Matching · Quantize dO at its backward producer.** For gated attention,
-  fuse the gate derivative that produces `dO` with its FP8 conversion. Keep the
-  BF16 `dO` rounding boundary and the gate gradient. For SM90 D256, emit identical
-  E4M3 dO, FP32 scales over 64 rows, and the optional pi-order twin.
-  [Qwen attention gate](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L300),
-  [dO producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L432)
-- **Delta-Matching · Fold GQA gradients at the backward epilogue.** Reduce query
-  heads sharing a KV head before writing dK/dV to avoid materializing per-query-head
-  tensors. Preserve per-head BF16 rounding, ordered FP32 reduction, and final BF16
-  rounding before the CP gradient ring. Validate bitwise across head ratios and
-  causal and rectangular tiles. For SM90 D256, the missing end-to-end paths in these
-  recipes cover 4:1 and 6:1 groups. Upstream's 4:1 standalone fold reads materialized
-  per-head gradients, and the fork's `2702edd` covers 8:1 and 16:1.
-  [Direct backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/attn.py#L110),
-  [SM90 ring backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L308)
-- **Delta-Matching-specific · Fuse matched reductions and reuse KV across passes.**
-  Accumulate each hop's numerator and mass directly into persistent FP32 row
-  statistics. Preserve tile and hop order, masks, and clamped division. Across CP
-  degrees, compare a second KV rotation with caching packets from the matched pass.
-  Reuse E4M3 payloads and FP32 scales when the memory budget permits. Preserve the
-  order of the two backward passes and require bitwise parity for the matched rows
-  and BF16 outputs after the FP32 gradient ring.
-  [Ring matched reduction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_ring.py#L148),
-  [SM90 ring backward passes](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L148)
+##### Delta-Matching · Fuse attention input transforms with quantization
+
+Fold Q/K normalization and partial RoPE into the quantization producers. Preserve BF16
+rounding and K centering over the full context. For SM90 D256, match the E4M3 codes,
+FP32 scales over 64 Q or 32 K/V rows, and optional twins of the existing producer.
+[Qwen attention](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L288),
+[SM90 CP preparation](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L51),
+[Q/K/V producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L358)
+
+For `T` tokens, `Hq` query heads, `Hkv` KV heads, and width `D`, eliminating one
+BF16 intermediate for both Q and K saves `4TD(Hq + Hkv)` bytes. This counts the whole
+Q/K tensors crossing the boundary, even when RoPE rotates only part of each head.
+In ring CP, the K mean must be available across ranks before centering. The K portion
+of the saving requires a schedule that avoids materializing K across that reduction.
+
+##### Delta-Matching · Quantize dO at its backward producer
+
+Fuse the gated-output derivative that produces `dO` with its FP8 conversion. Keep
+the BF16 `dO` rounding boundary and the separate gate gradient. For SM90 D256, emit
+identical E4M3 `dO`, FP32 scales over 64 rows, and the optional pi-order twin.
+[Qwen attention gate](https://github.com/haok1402/pith-train/blob/788c85064dbaa35912a9092a5edf30a93671991b/pithtrain/models/qwen35_moe.py#L300),
+[dO producer](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/producers.py#L432)
+
+If the quantizer is the only `dO` consumer, eliminating its BF16 write and read saves
+`4THqD` bytes for `T` tokens and `Hq` query heads of width `D`. Round to BF16 in registers
+before computing scales so the fusion preserves the existing FP8 operands.
+
+##### Delta-Matching · Fold GQA gradients at the backward epilogue
+
+Reduce query heads sharing a KV head before writing dK/dV. Preserve per-head BF16
+rounding, ordered FP32 reduction, and final BF16 rounding before the CP gradient ring.
+Require bitwise parity across causal and rectangular tiles. The SM90 D256 paths in
+these recipes need 4:1 and 6:1 folding. Upstream's standalone 4:1 fold reads materialized
+per-head gradients, and the fork's `2702edd` covers 8:1 and 16:1.
+[Direct backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/attn.py#L110),
+[SM90 ring backward](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L308)
+
+Writing and reading both BF16 per-query-head gradients costs `8TkHqD` bytes, where
+`Tk` is the number of key tokens in the hop and `Hq` is the number of query heads.
+For `Tk = 16,384`, `Hq = 16`, and `D = 256`, that boundary carries **512 MiB**. A fused
+fold saves that intermediate traffic if the ordered reduction stays on chip. The final
+gradient payload still scales with the number of KV heads.
+
+##### Delta-Matching-specific · Fuse matched reductions and reuse KV across passes
+
+Accumulate each hop's numerator and mass directly into FP32 row statistics, preserving
+tile order, hop order, masks, and clamped division. Retain received KV packets for the
+gradient pass when memory permits. Keep the pass order and require bitwise parity for
+the matched rows and BF16 outputs after the FP32 gradient ring.
+[Ring matched reduction](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_ring.py#L148),
+[SM90 ring backward passes](https://github.com/jet-ai-projects/delta-matching/blob/3cdfa31f5527b6e99f6b2c1a905d215142a29536/delta_matching/_cp_sm90.py#L148)
+
+The matched epilogue can avoid **16 bytes per query row per hop** by removing the
+write and read of two FP32 partials. The packet tradeoff depends on the CP degree.
+For one sequence at D256, each hop carries `2TkHkvD` bytes of E4M3 K/V plus
+`8Hkv × ceil(Tk/32)` bytes of FP32 scales. At CP4 with 16,384 local tokens and four
+KV heads, retaining all remote packets ties up about **96 MiB per rank** of payload.
+Reusing them avoids sending and receiving about **96 MiB each** in the second
+rotation. Compare exposed communication saved with the longer buffer lifetimes.
