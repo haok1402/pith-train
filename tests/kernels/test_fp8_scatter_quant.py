@@ -6,7 +6,9 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_dispatch_supported,
     fp8_group_indices,
+    pack_fp8_dispatch,
     scatter_quant,
 )
 from tests.kernels.cases import params, seed_of
@@ -88,3 +90,52 @@ def test_scatter_quant(case: dict) -> None:
     hint = fp8_group_indices(offs, M)
     want = torch.repeat_interleave(torch.arange(G, device="cuda", dtype=torch.int32), ks_tensor, output_size=M)  # fmt: skip
     assert hint.dtype == torch.int32 and hint.shape == (M,) and torch.equal(hint, want)
+
+
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_scatter_quant",
+        keep=lambda c: (
+            c["model"] == "qwen3.5-35b-a3b"
+            and c["axes"]["ep"] in (4, 8)
+            and c["axes"]["T"] == 4096
+            and c["axes"]["routing"] == "lognormal"
+        ),
+    ),
+)
+def test_dispatch_payload(case):
+    axes = case["axes"]
+    groups, hidden = axes["G"], axes["hidden"]
+    if not fp8_dispatch_supported(hidden):
+        pytest.skip("requires the SM90 dispatch packer")
+    rng = torch.Generator(device="cuda").manual_seed(seed_of(case))
+    inp = stage3_input(case, rng)
+    expert_idxs, expand = inp["expert_idxs"], inp["expand_idx"]
+    source = received_tokens(inp["num_src"], hidden, rng)
+    gather = torch.randperm(source.size(0), generator=rng, device=source.device)
+    wire = pack_fp8_dispatch(source, gather)
+    codes, scales = fp8_quant_grad_reference(source[gather])
+    assert_fp8_equal(wire[:, :hidden].contiguous().view(torch.float8_e4m3fn), codes, "packed")
+    sent_scales = (wire[:, hidden:].to(torch.int32) << 23).view(torch.float32)
+    assert_scale_equal(sent_scales, scales, "packed scales")
+
+    args = expert_idxs, groups, expand
+    quantized, reverse, offsets, sizes, sizes_tensor = scatter_quant(
+        wire, *args, group_counts=inp["group_counts"]
+    )
+    rowwise, row_scales, kmajor, kmajor_scales = quantized
+    assert_fp8_equal(
+        rowwise.view(torch.uint8)[reverse].view(torch.float8_e4m3fn),
+        codes.view(torch.uint8)[expand].view(torch.float8_e4m3fn),
+        "received codes",
+    )
+    assert_scale_equal(row_scales[reverse], scales[expand], "received scales")
+    decoded = (codes.float().unflatten(1, (-1, BLOCK)) * scales.unsqueeze(-1)).flatten(1).bfloat16()
+    decoded_quant, decoded_reverse, *_ = scatter_quant(
+        decoded, *args, group_counts=inp["group_counts"]
+    )
+    assert torch.equal(reverse, decoded_reverse)
+    check_layout(offsets, sizes_tensor, sizes, axes["group_sizes"])
+    assert_fp8_equal(kmajor, decoded_quant[2], "decoded K-major codes")
+    assert_scale_equal(kmajor_scales, decoded_quant[3], "decoded K-major scales")

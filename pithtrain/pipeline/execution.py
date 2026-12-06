@@ -176,7 +176,7 @@ class Stage2Record:
     splits: Optional[AllToAllSplits] = None
 
 
-def stage2_f(ctx: ExecutionCtx, layer: LayerProtocol, dispatch_tokens: torch.Tensor, dispatch_splits: Optional[AllToAllSplits]):  # fmt: skip
+def stage2_f(ctx: ExecutionCtx, layer: LayerProtocol, dispatch_tokens: torch.Tensor, dispatch_splits: Optional[AllToAllSplits], dispatch_payload: Optional[torch.Tensor] = None):  # fmt: skip
     nvtx.range_push("layer%02d.stage2_f" % layer.idx)
     record = Stage2Record()
 
@@ -185,7 +185,10 @@ def stage2_f(ctx: ExecutionCtx, layer: LayerProtocol, dispatch_tokens: torch.Ten
     dispatch_tokens = dispatch_tokens.detach()
     record.splits = dispatch_splits
     if dispatch_splits is not None:
-        gathered_tokens, ctx.fwd_comm_work = comm_all_to_all(ctx, dispatch_tokens, dispatch_splits.output_splits, dispatch_splits.input_splits)  # fmt: skip
+        send = dispatch_tokens if dispatch_payload is None else dispatch_payload
+        if dispatch_payload is not None:
+            ctx.fwd_comm_deferred_free.append(dispatch_payload)
+        gathered_tokens, ctx.fwd_comm_work = comm_all_to_all(ctx, send, dispatch_splits.output_splits, dispatch_splits.input_splits)  # fmt: skip
     else:
         gathered_tokens, ctx.fwd_comm_work = dispatch_tokens, None
 
@@ -233,18 +236,39 @@ def layer_keeps_stage3_input(layer: LayerProtocol) -> bool:
     return keeps is not None and keeps()
 
 
+def stage3_input(gathered: torch.Tensor) -> torch.Tensor:
+    """
+    Create the BF16 gradient carrier for a packed dispatch, or detach the received activations.
+    """
+    if gathered.dtype != torch.uint8:
+        return gathered.detach().requires_grad_()
+    rows, wire_width = gathered.shape
+    hidden = wire_width // 129 * 128
+    return gathered.new_empty((), dtype=training.PARAM_DTYPE).expand(rows, hidden).requires_grad_()
+
+
+def run_experts(layer, received, activation, expert_idxs, expand_idx, expert_counts):
+    if received.dtype == torch.uint8:
+        return layer.forward_stage3(
+            activation, expert_idxs, expand_idx, expert_counts, packed=received
+        )
+    return layer.forward_stage3(activation, expert_idxs, expand_idx, expert_counts)
+
+
 def stage3_f(ctx: ExecutionCtx, layer: LayerProtocol, gathered_tokens: torch.Tensor, expert_idxs: Optional[torch.Tensor], expand_idx: Optional[torch.Tensor] = None, expert_counts: Optional[list[int]] = None):  # fmt: skip
     nvtx.range_push("layer%02d.stage3_f" % layer.idx)
     record = Stage3Record()
 
-    gathered_tokens = gathered_tokens.detach().requires_grad_()
-    record.args = Stage3Args(gathered_tokens)
+    activation = stage3_input(gathered_tokens)
+    record.args = Stage3Args(activation)
 
     if ctx.fwd_comm_work is not None:
         ctx.fwd_comm_work.wait()
     drain_deferred_free(ctx)
 
-    moe_outs = layer.forward_stage3(gathered_tokens, expert_idxs, expand_idx, expert_counts)
+    moe_outs = run_experts(
+        layer, gathered_tokens, activation, expert_idxs, expand_idx, expert_counts
+    )
     record.outs = Stage3Outs(moe_outs)
     # The backward needs only the grad of gathered_tokens, so free its values: only with EP, where
     # it does not share storage with dispatch_tokens, and when stage 3 did not save it.
@@ -579,7 +603,9 @@ def layer_forward(
     nvtx.range_push("layer%02d.stage2_f" % layer.idx)
     record = Stage2Record()
     record.splits = routing.dispatch_splits if has_experts else None
-    gathered_tokens = layer_forward_dispatch(dispatch_tokens.detach(), record.splits)
+    payload = routing.dispatch_payload if has_experts else None
+    send = dispatch_tokens.detach() if payload is None else payload
+    gathered_tokens = layer_forward_dispatch(send, record.splits)
     fwd_comm_work = getattr(gathered_tokens, "comm_work", None)
     setattr(gathered_tokens, "comm_work", None)
     layer_record.stage2 = record
@@ -587,8 +613,8 @@ def layer_forward(
 
     nvtx.range_push("layer%02d.stage3_f" % layer.idx)
     record = Stage3Record()
-    gathered_tokens = gathered_tokens.detach().requires_grad_()
-    record.args = Stage3Args(gathered_tokens)
+    activation = stage3_input(gathered_tokens)
+    record.args = Stage3Args(activation)
 
     if fwd_comm_work is not None:
         fwd_comm_work.wait()
@@ -597,7 +623,7 @@ def layer_forward(
     if has_experts and fwd_comm_work is not None:
         dispatch_tokens.untyped_storage().resize_(0)
 
-    moe_outs = layer.forward_stage3(gathered_tokens, routing.expert_idxs if has_experts else None, routing.expand_idx if has_experts else None, routing.expert_counts if has_experts else None)  # fmt: skip
+    moe_outs = run_experts(layer, gathered_tokens, activation, routing.expert_idxs if has_experts else None, routing.expand_idx if has_experts else None, routing.expert_counts if has_experts else None)  # fmt: skip
 
     record.outs = Stage3Outs(moe_outs)
     # The backward needs only the grad of gathered_tokens, so free its values: only with EP, where

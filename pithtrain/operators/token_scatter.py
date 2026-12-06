@@ -39,6 +39,18 @@ class ScatterForGroupedGemm(torch.autograd.Function):
         return grad_input_tokens, None, None, None, None
 
 
+def padded_index_scatter_add(grad_output, index, input_shape, alignment):
+    """
+    Gradient of a row gather, with allocator padding on its destination.
+    """
+    rows = input_shape[0]
+    padded_rows = (rows + alignment - 1) // alignment * alignment
+    grad_buf = grad_output.new_zeros((padded_rows, *input_shape[1:]))
+    grad = grad_buf[:rows]
+    grad.scatter_add_(0, index.unsqueeze(-1).expand_as(grad_output), grad_output)
+    return grad
+
+
 class PaddedIndexGather(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, index: torch.Tensor, pad_to_multiple: int) -> torch.Tensor:
@@ -54,16 +66,11 @@ class PaddedIndexGather(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (index,) = ctx.saved_tensors
-        rows = ctx.input_shape[0]
-        padded_rows = (rows + ctx.pad_to_multiple - 1) // ctx.pad_to_multiple * ctx.pad_to_multiple
-        grad_buf = torch.zeros(
-            padded_rows,
-            *ctx.input_shape[1:],
-            dtype=grad_output.dtype,
-            device=grad_output.device,
+        return (
+            padded_index_scatter_add(grad_output, index, ctx.input_shape, ctx.pad_to_multiple),
+            None,
+            None,
         )
-        grad_buf[:rows].scatter_add_(0, index.unsqueeze(-1).expand_as(grad_output), grad_output)
-        return grad_buf[:rows], None, None
 
 
 def padded_index_gather(

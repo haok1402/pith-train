@@ -11,6 +11,7 @@ from pithtrain.contexts import distributed, training
 from pithtrain.kernels import (
     bf16_experts_supported,
     fp8_dense_supported,
+    fp8_dispatch_supported,
     fp8_fused_experts_supported,
     fp8_wgrad_accumulation_supported,
     stage_compile_options,
@@ -410,6 +411,7 @@ class Qwen35MoeExperts(nn.Module):
         expert_idxs: torch.Tensor,
         expand_idx: torch.Tensor | None,
         expert_counts: list[int] | None,
+        packed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
         Stage 3 from the received tokens on Hopper: returns (expert outputs, reverse_shuffle_idxs),
@@ -422,7 +424,9 @@ class Qwen35MoeExperts(nn.Module):
             args = (gathered, expert_idxs, expand_idx, self.top_k)
             return bf16_swiglu_experts(self.gate_up_proj, None, self.down_proj, *args), None
         args = (gathered, expert_idxs, self.num_experts, expand_idx, expert_counts)
-        x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(*args)
+        x, reverse_shuffle_idxs, offs, ks, ks_tensor, quantized_input = fp8_scatter_quant(
+            *args, packed=packed
+        )
         # self.forward, not self(...): calling the module re-enters FSDP's input cast.
         outs = self.forward(x, offs, ks=ks, ks_tensor=ks_tensor, quantized_input=quantized_input)
         return outs, reverse_shuffle_idxs
@@ -530,6 +534,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
         """
         super().__init__()
         self.idx = layer_idx
+        self.fp8_dispatch = training.fp8 and fp8_dispatch_supported(config.hidden_size)
         layer_types = config.layer_types
         self.is_linear = layer_types[layer_idx] == "linear_attention"
         if self.is_linear:
@@ -601,7 +606,7 @@ class Qwen35MoeDecoderLayer(nn.Module):
             MoELoadBalanceLossTracker.add(lb_loss)
         mlp, ep_size, ep_group = self.mlp, distributed.ep_size, distributed.ep_group
         args = (topk_idx, topk_weight, mlp.num_experts, ep_size, mlp.experts_per_rank, ep_group)
-        dispatch_tokens, routing = prepare_dispatch(hidden_states, *args)
+        dispatch_tokens, routing = prepare_dispatch(hidden_states, *args, fp8=self.fp8_dispatch)
         return dispatch_tokens, residual, routing
 
     def keeps_stage3_input(self) -> bool:
@@ -617,6 +622,8 @@ class Qwen35MoeDecoderLayer(nn.Module):
         expert_idxs: torch.Tensor | None = None,
         expand_idx: torch.Tensor | None = None,
         expert_counts: list[int] | None = None,
+        *,
+        packed: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Run the local experts and return their outputs in token order.
@@ -625,7 +632,9 @@ class Qwen35MoeDecoderLayer(nn.Module):
         idxs, counts = expert_idxs, expert_counts
         expand = expand_idx if distributed.ep_size > 1 else None
         if training.fp8 and fp8_fused_experts_supported():
-            outs, reverse_idxs = experts.forward_from_tokens(gathered_tokens, idxs, expand, counts)
+            outs, reverse_idxs = experts.forward_from_tokens(
+                gathered_tokens, idxs, expand, counts, packed
+            )
             del gathered_tokens
             return padded_index_gather(outs, reverse_idxs)
         if self.keeps_stage3_input():

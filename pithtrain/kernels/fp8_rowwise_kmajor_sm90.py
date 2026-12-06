@@ -26,7 +26,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
 from pithtrain.kernels.cute_ptx_sm90 import asm, ld_b32, ld_u16, ld_v4, lds_b32, lds_b32_pred, lds_v4, max_u16x2, prmt, selp, st_b32, st_u8, st_v2, sts_b32, sts_b32_nopred, f32_hex, u32_as_f32
-from pithtrain.kernels.fp8_e8m0_scale_sm90 import FP8_MAX_RCP, e8m0_scale_bf16x2, quant4_e4m3
+from pithtrain.kernels.fp8_e8m0_scale_sm90 import FP8_MAX_RCP, e8m0_scale_bf16x2, quant4_e4m3, quantize_four_from_bits
 from pithtrain.kernels.fp8_scale_layout import mn_major_scale, mn_pad
 
 __all__ = ["RowwiseKmajor", "StagedRowwiseKmajor", "THREADS", "TILE", "fp8cast_rowwise_kmajor_sm90", "supports_rowwise_kmajor"]
@@ -130,7 +130,7 @@ class RowwiseKmajor:
         """
         return [ld_v4(x_base + ((sub_block.row0 + i) * self.N + sub_block.col0) * 2, sub_block.col_ok) for i in range(8)]
 
-    def quantize_tile(self, rows, pid_row, pid_col, tidx, M, bases, s_red) -> None:
+    def quantize_tile(self, rows, pid_row, pid_col, tidx, M, bases, s_red, packed_rows=(), packed_scales=()) -> None:
         """
         M is the column stride of the MN-major rowwise scale; s_red is the address of RED_WORDS
         words of shared memory.
@@ -138,10 +138,10 @@ class RowwiseKmajor:
         _, offs_base, tok_base, tok_scale_base, kmajor_base, kmajor_scale_base = bases
         sub_block = SubBlock(self.thread_coords(tidx), pid_row, pid_col, self.N)
         group_start, num_group_rows = self.find_group(offs_base, sub_block)
-        row_amax, col_amax = self.reduce_thread_amax(rows)
+        row_amax, col_amax = self.reduce_thread_amax(rows, not packed_rows)
         row_amax, col_amax = self.reduce_tile_amax(row_amax, col_amax, sub_block, s_red)
-        row_rcp, col_rcp = self.store_scales(row_amax, col_amax, tok_scale_base, kmajor_scale_base, M, sub_block)
-        self.quantize_and_store(rows, row_rcp, col_rcp, tok_base, kmajor_base, group_start, num_group_rows, sub_block)
+        row_rcp, col_rcp = self.store_scales(row_amax, col_amax, tok_scale_base, kmajor_scale_base, M, sub_block, packed_scales)
+        self.quantize_and_store(rows, row_rcp, col_rcp, tok_base, kmajor_base, group_start, num_group_rows, sub_block, packed_rows)
 
     def find_group_idx(self, offs_base, lane, row_start):
         """
@@ -162,7 +162,7 @@ class RowwiseKmajor:
         group_end, group_start = Int64(ld_b32(offs_base + Int64(group_idx) * 4, Int32(1), Int32(0))), Int64(ld_b32(offs_base + Int64(group_idx - 1) * 4, Int32(group_idx > 0), Int32(0)))
         return group_start, group_end - group_start
 
-    def reduce_thread_amax(self, rows):
+    def reduce_thread_amax(self, rows, rowwise=True):
         """
         Amax of the sub-block's row pairs and column pairs, as packed bf16 bit patterns:
         row_amax[pair] packs rows (2 * pair, 2 * pair + 1), col_amax[k] columns (2k, 2k + 1).
@@ -175,7 +175,7 @@ class RowwiseKmajor:
                 acc_amax = max_u16x2(acc_amax, abs_rows[i][k])
             col_amax.append(acc_amax)
         row_amax = []
-        for pair in range(4):
+        for pair in range(4 if rowwise else 0):
             amax_even, amax_odd = (max_u16x2(max_u16x2(abs_rows[i][0], abs_rows[i][1]), max_u16x2(abs_rows[i][2], abs_rows[i][3])) for i in (2 * pair, 2 * pair + 1))
             row_amax.append(max_u16x2(prmt(amax_even, amax_odd, 0x5410), prmt(amax_even, amax_odd, 0x7632)))
         return row_amax, col_amax
@@ -192,13 +192,14 @@ class RowwiseKmajor:
             col_amax = [max_u16x2(amax, cute.arch.shuffle_sync_bfly(amax, offset=offset)) for amax in col_amax]
         # 2 warps share each row (along col_vec_idx), 4 share each column (along row_block_idx)
         s_row_amax, s_col_amax = s_red, s_red + 64 * 2 * 4
-        for pair in range(4):
+        for pair in range(len(row_amax)):
             sts_b32(s_row_amax + ((sub_block.row_block_idx * 4 + pair) * 2 + sub_block.warp % 2) * 4, row_amax[pair], Int32(sub_block.warp_col_vec_idx == 0))
         for k in range(4):
             sts_b32(s_col_amax + ((sub_block.col_vec_idx * 4 + k) * 4 + sub_block.warp // 2) * 4, col_amax[k], Int32(sub_block.warp_row_block_idx == 0))
         cute.arch.sync_threads()
+        num_row_amax = len(row_amax)
         row_amax, col_amax = [], []
-        for pair in range(4):
+        for pair in range(num_row_amax):
             row_addr = s_row_amax + (sub_block.row_block_idx * 4 + pair) * 2 * 4
             row_amax.append(max_u16x2(lds_b32(row_addr), lds_b32(row_addr + 4)))
         for k in range(4):
@@ -209,7 +210,7 @@ class RowwiseKmajor:
             col_amax.append(acc_amax)
         return row_amax, col_amax
 
-    def store_scales(self, row_amax, col_amax, tok_scale_base, kmajor_scale_base, M, sub_block):
+    def store_scales(self, row_amax, col_amax, tok_scale_base, kmajor_scale_base, M, sub_block, packed_scales=()):
         """
         Store the E8M0 scales of the tile's 128 rows and 128 columns, each from one lane, and return
         the reciprocals of the scales of this thread's 8 rows and 8 columns.
@@ -217,11 +218,16 @@ class RowwiseKmajor:
         # this lane scales row row_block_idx * 8 + warp_col_vec_idx (half warp_col_vec_idx % 2 of
         # row_amax[warp_col_vec_idx // 2]) and columns warp_row_block_idx and warp_row_block_idx + 4
         # of its column vector; shuffles then hand each thread the reciprocals it needs
-        row_amax_pair = selp(Int32(sub_block.warp_col_vec_idx < 4), selp(Int32(sub_block.warp_col_vec_idx < 2), row_amax[0], row_amax[1]), selp(Int32(sub_block.warp_col_vec_idx < 6), row_amax[2], row_amax[3]))
-        row_scale, row_rcp_lane = e8m0_scale_bf16x2(row_amax_pair, Int32(sub_block.warp_col_vec_idx % 2))
+        if packed_scales:
+            row_scale, row_rcp_lane = Uint32(0), Uint32(0)
+            for row in range(8):
+                row_scale = selp(Int32(sub_block.warp_col_vec_idx == row), packed_scales[row], row_scale)
+        else:
+            row_amax_pair = selp(Int32(sub_block.warp_col_vec_idx < 4), selp(Int32(sub_block.warp_col_vec_idx < 2), row_amax[0], row_amax[1]), selp(Int32(sub_block.warp_col_vec_idx < 6), row_amax[2], row_amax[3]))
+            row_scale, row_rcp_lane = e8m0_scale_bf16x2(row_amax_pair, Int32(sub_block.warp_col_vec_idx % 2))
         col_scale_lo, col_rcp_lo = e8m0_scale_bf16x2(selp(Int32(sub_block.warp_row_block_idx < 2), col_amax[0], col_amax[1]), Int32(sub_block.warp_row_block_idx % 2))
         col_scale_hi, col_rcp_hi = e8m0_scale_bf16x2(selp(Int32(sub_block.warp_row_block_idx < 2), col_amax[2], col_amax[3]), Int32(sub_block.warp_row_block_idx % 2))
-        row_rcp = [Uint32(cute.arch.shuffle_sync(Int32(row_rcp_lane), offset=(sub_block.lane & 24) | i)) for i in range(8)]
+        row_rcp = [Uint32(cute.arch.shuffle_sync(Int32(row_rcp_lane), offset=(sub_block.lane & 24) | i)) for i in range(8)] if not packed_scales else []
         col_rcp = [Uint32(cute.arch.shuffle_sync(Int32(col_rcp_lo if j < 4 else col_rcp_hi), offset=(j % 4) * 8 + sub_block.warp_col_vec_idx)) for j in range(8)]
         # MN-major scales: tok_scale[r, j] at j * M + r, kmajor_scale[c, b] at b * align(N, 4) + c
         st_b32(tok_scale_base + (Int64(sub_block.pid_col) * M + sub_block.row0 + sub_block.warp_col_vec_idx) * 4, row_scale, Int32(sub_block.warp % 2 == 0))
@@ -230,13 +236,22 @@ class RowwiseKmajor:
             st_b32(scale_addr, col_scale, Int32(sub_block.warp // 2 == 0) & Int32(col < self.N))
         return row_rcp, col_rcp
 
-    def quantize_and_store(self, rows, row_rcp, col_rcp, tok_base, kmajor_base, group_start, num_group_rows, sub_block) -> None:
+    def quantize_and_store(self, rows, row_rcp, col_rcp, tok_base, kmajor_base, group_start, num_group_rows, sub_block, packed_rows=()) -> None:
         """
         Quantize the sub-block and store it rowwise into tok (M, N) and K-major into kmajor, where
         its group's block is (N, num_group_rows) at group_start * N.
         """
         N = self.N
         kmajor_block_base = kmajor_base + group_start * N + (sub_block.row0 - group_start)
+        if packed_rows:
+            for i in range(8):
+                st_v2(tok_base + (sub_block.row0 + i) * N + sub_block.col0, packed_rows[i][0], packed_rows[i][1], sub_block.col_ok)
+            for j in range(8):
+                bf16 = [(rows[i][j // 2] & Uint32(0xFFFF0000)) if j % 2 else rows[i][j // 2] << 16 for i in range(8)]
+                lo = quantize_four_from_bits(*bf16[:4], col_rcp[j])
+                hi = quantize_four_from_bits(*bf16[4:], col_rcp[j])
+                st_v2(kmajor_block_base + Int64(sub_block.col0 + j) * num_group_rows, lo, hi, sub_block.col_ok)
+            return
         tok_words, kmajor_words = [[None, None] for _ in range(8)], [[None, None] for _ in range(8)]
         for row_half in range(2):
             for col_half in range(2):

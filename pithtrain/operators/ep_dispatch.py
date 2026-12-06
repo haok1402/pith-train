@@ -11,10 +11,10 @@ import torch
 import torch.distributed as dist
 
 from pithtrain.contexts import training
-from pithtrain.kernels import ep_dispatch_recv_idx, ep_dispatch_send_idx
+from pithtrain.kernels import ep_dispatch_recv_idx, ep_dispatch_send_idx, pack_fp8_dispatch
 from pithtrain.models.interface import AllToAllSplits, RoutingInfo
 from pithtrain.operators.all_to_all import all_to_all_sync
-from pithtrain.operators.token_scatter import padded_index_gather
+from pithtrain.operators.token_scatter import padded_index_gather, padded_index_scatter_add
 
 __all__ = ["PendingDispatch", "prepare_dispatch", "prepare_dispatch_issue"]
 
@@ -31,6 +31,26 @@ def pinned_meta_buffer(numel: int, dtype: torch.dtype) -> torch.Tensor:
     return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True)
 
 
+class FP8DispatchGather(torch.autograd.Function):
+    """
+    Fuse the indexed gather and rowwise quantization. The BF16 view carries the STE gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden, indices):
+        ctx.save_for_backward(indices)
+        ctx.input_shape = hidden.shape
+        payload = pack_fp8_dispatch(hidden, indices)
+        ctx.mark_non_differentiable(payload)
+        ctx.set_materialize_grads(False)
+        return hidden.new_empty(()).expand(indices.numel(), hidden.shape[1]), payload
+
+    @staticmethod
+    def backward(ctx, grad, _grad_payload):
+        (indices,) = ctx.saved_tensors
+        return padded_index_scatter_add(grad, indices, ctx.input_shape, 1024), None
+
+
 @dataclass(slots=True, eq=False)
 class PendingDispatch:
     hidden_states: torch.Tensor
@@ -44,6 +64,7 @@ class PendingDispatch:
     ep_size: int
     experts_per_rank: int
     ep_group: dist.ProcessGroup
+    fp8: bool = False
     is_finished: bool = False
 
     @torch.compiler.disable
@@ -77,7 +98,11 @@ class PendingDispatch:
 
         num_dedup_tokens = sum(dedup_input_splits)
         dedup_token_idxs = self.dispatch_token_idxs[:num_dedup_tokens]
-        dispatch_tokens = padded_index_gather(self.hidden_states, dedup_token_idxs)
+        payload = None
+        if self.fp8:
+            dispatch_tokens, payload = FP8DispatchGather.apply(self.hidden_states, dedup_token_idxs)
+        else:
+            dispatch_tokens = padded_index_gather(self.hidden_states, dedup_token_idxs)
 
         return dispatch_tokens, RoutingInfo(
             self.topk_weight,
@@ -87,6 +112,7 @@ class PendingDispatch:
             AllToAllSplits(dedup_input_splits, dedup_output_splits),
             AllToAllSplits(input_splits, output_splits),
             expert_counts,
+            payload,
         )
 
 
@@ -99,6 +125,8 @@ def prepare_dispatch_issue(
     ep_size: int,
     experts_per_rank: int,
     ep_group: dist.ProcessGroup,
+    *,
+    fp8: bool = False,
 ) -> PendingDispatch:
     """
     Issue the device side of an expert-parallel dispatch on the current stream without
@@ -128,7 +156,7 @@ def prepare_dispatch_issue(
 
     pending = PendingDispatch(
         hidden_states, topk_weight, dispatch_token_idxs, idxs, expand_idx, meta, meta_host,
-        meta_copied, ep_size, experts_per_rank, ep_group,
+        meta_copied, ep_size, experts_per_rank, ep_group, fp8,
     )  # fmt: skip
     outstanding_dispatches.append(pending)
     return pending
@@ -143,6 +171,8 @@ def prepare_dispatch(
     ep_size: int,
     experts_per_rank: int,
     ep_group: dist.ProcessGroup,
+    *,
+    fp8: bool = False,
 ) -> tuple[torch.Tensor, RoutingInfo]:
     """
     With ep_size > 1 a token sent to several experts on one EP rank is sent once, and expand_idx
@@ -160,7 +190,14 @@ def prepare_dispatch(
         return dispatch_tokens, RoutingInfo(topk_weight, expert_idxs)
 
     pending = prepare_dispatch_issue(
-        hidden_states, topk_ids, topk_weight, num_experts, ep_size, experts_per_rank, ep_group
+        hidden_states,
+        topk_ids,
+        topk_weight,
+        num_experts,
+        ep_size,
+        experts_per_rank,
+        ep_group,
+        fp8=fp8,
     )
     if training.defer_dispatch:
         return pending, None

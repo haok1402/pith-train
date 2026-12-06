@@ -24,21 +24,80 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op, select_
 
 from pithtrain.kernels.cute_compile_sm90 import fake, fake_stream
-from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_v4, lds_b32, match_any, red_add_shared, st_b32, st_b64, sts_b32
+from pithtrain.kernels.cute_ptx_sm90 import asm, atom_add_u64, fence_gpu, lanemask_lt, ld_b32, ld_relaxed, ld_v4, lds_b32, match_any, red_add_shared, st_b32, st_b64, sts_b32, ld_u8, ld_v2, st_u8, st_v2
+from pithtrain.kernels.fp8_e8m0_scale_sm90 import e8m0_scale_bf16x2, quantize_four_from_bits, reduce_bf16x2_amax4
 from pithtrain.kernels.fp8_rowwise_kmajor_sm90 import THREADS, TILE, RowwiseKmajor, fp8cast_rowwise_kmajor_sm90
 from pithtrain.kernels.fp8_scale_layout import mn_major_scale, mn_pad
 from pithtrain.kernels.host_transfer import get_pinned_buffer
 from pithtrain.kernels.token_scatter_sm90 import scatter_by_expert_sm90
 
-__all__ = ["Prep", "ScatterQuant", "scatter_quant_sm90", "supports_scatter_quant"]
+__all__ = ["Prep", "ScatterQuant", "scatter_quant_sm90", "supports_scatter_quant", "pack_fp8_dispatch_sm90"]
 
 PREP_THREADS = 512
 PREP_WARPS = PREP_THREADS // 32
 PREP_CHUNK = 2048  # token slots per prep CTA
 MAX_GROUPS = PREP_THREADS
 ALIGN = 128
+
+
+class PackDispatch:
+    """
+    Gather BF16 rows and write E4M3 bytes followed by E8M0 exponents.
+    """
+
+    def __init__(self, N: int):
+        self.N = N
+        self.blocks = N // TILE
+
+    @cute.jit
+    def __call__(self, source: cute.Tensor, indices: cute.Tensor, packed: cute.Tensor, stream):
+        tiles = indices.shape[0] * self.blocks
+        self.kernel(source, indices, packed).launch(grid=[(tiles + 15) // 16, 1, 1], block=[256, 1, 1], stream=stream)
+
+    @cute.kernel
+    def kernel(self, source: cute.Tensor, indices: cute.Tensor, packed: cute.Tensor):
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        tile, lane = bid * 16 + tid // 16, tid % 16
+        row, block = tile // self.blocks, tile % self.blocks
+        col, row_ok = block * TILE + lane * 8, Int32(row < indices.shape[0])
+        src_row = ld_b32(indices.iterator.toint() + Int64(row) * 8, row_ok, Int32(0))
+        words = ld_v4(source.iterator.toint() + (Int64(src_row) * self.N + col) * 2, row_ok)
+        amax = reduce_bf16x2_amax4(*(word & Uint32(0x7FFF7FFF) for word in words))
+        amax = cutlass.max(amax & Uint32(0xFFFF), amax >> 16)
+        for offset in cutlass.range_constexpr(4):
+            amax = cutlass.max(amax, cute.arch.shuffle_sync_bfly(amax, offset=1 << offset))
+        scale, reciprocal = e8m0_scale_bf16x2(amax, Int32(0))
+        codes = []
+        for j in cutlass.range_constexpr(2):
+            lo, hi = words[2 * j], words[2 * j + 1]
+            codes.append(quantize_four_from_bits(lo << 16, lo & Uint32(0xFFFF0000), hi << 16, hi & Uint32(0xFFFF0000), reciprocal))
+        out = packed.iterator.toint() + Int64(row) * (self.N + self.blocks)
+        st_v2(out + col, codes[0], codes[1], row_ok)
+        st_u8(out + self.N + block, scale >> 23, row_ok & Int32(lane == 0))
+
+
+@dsl_user_op
+def decode4_to_bf16(codes: Uint32, scale: Uint32, *, loc=None, ip=None) -> tuple:
+    """
+    Decode four scaled E4M3 values into two packed BF16 words.
+    """
+    result_type = llvm.StructType.get_literal([T.i32(), T.i32()])
+    packed = asm(result_type, [codes.ir_value(loc=loc, ip=ip), scale.ir_value(loc=loc, ip=ip)],
+        "{\n.reg .b16 c0,c1,h0,h1;\n.reg .b32 h;\n.reg .f32 x,y,s;\n"
+        "mov.b32 s,$3;\nmov.b32 {c0,c1},$2;\n"
+        "cvt.rn.f16x2.e4m3x2 h,c0;\nmov.b32 {h0,h1},h;\n"
+        "cvt.f32.f16 x,h0;\ncvt.f32.f16 y,h1;\nmul.rn.f32 x,x,s;\nmul.rn.f32 y,y,s;\n"
+        "cvt.rn.bf16x2.f32 $0,y,x;\n"
+        "cvt.rn.f16x2.e4m3x2 h,c1;\nmov.b32 {h0,h1},h;\n"
+        "cvt.f32.f16 x,h0;\ncvt.f32.f16 y,h1;\nmul.rn.f32 x,x,s;\nmul.rn.f32 y,y,s;\n"
+        "cvt.rn.bf16x2.f32 $1,y,x;\n}",
+        "=r,=r,r,r")
+    return Uint32(llvm.extractvalue(T.i32(), packed, [0], loc=loc, ip=ip)), Uint32(llvm.extractvalue(T.i32(), packed, [1], loc=loc, ip=ip))
 
 
 class Prep:
@@ -239,9 +298,9 @@ class ScatterQuant(RowwiseKmajor):
     resident while the prep kernel runs and wait in griddepcontrol.wait for its results.
     """
 
-    def __init__(self, N: int, num_groups: int, pdl: bool) -> None:
+    def __init__(self, N: int, num_groups: int, pdl: bool, packed: bool) -> None:
         super().__init__(N, num_groups)
-        self.pdl = pdl
+        self.pdl, self.packed = pdl, packed
 
     @cute.jit
     def __call__(self, mX: cute.Tensor, mExperts: cute.Tensor, mRank: cute.Tensor, mInv: cute.Tensor, mCounts: cute.Tensor, mOffs: cute.Tensor, mReverseShuffle: cute.Tensor, mTok: cute.Tensor, mTokScale: cute.Tensor, mKmajor: cute.Tensor, mKmajorScale: cute.Tensor, stream) -> None:
@@ -266,9 +325,9 @@ class ScatterQuant(RowwiseKmajor):
         M = Int64(ld_b32(offs_base + (G - 1) * 4, Int32(1), Int32(0)))
         row_start = Int64(pid_row) * TILE
         if row_start < M:
-            rows = self.gather_rows(x_base, offs_base, mInv.iterator.toint(), mCounts.iterator.toint(), T, row_start, pid_col, tidx)
+            rows, packed_rows, packed_scales = self.gather_rows(x_base, offs_base, mInv.iterator.toint(), mCounts.iterator.toint(), T, row_start, pid_col, tidx)
             self.store_reverse_shuffle(mExperts.iterator.toint(), mRank.iterator.toint(), offs_base, mReverseShuffle.iterator.toint(), T, pid_row, pid_col, tidx)
-            self.quantize_tile(rows, pid_row, pid_col, tidx, M, bases, s_red.iterator.toint())
+            self.quantize_tile(rows, pid_row, pid_col, tidx, M, bases, s_red.iterator.toint(), packed_rows, packed_scales)
 
     @cute.jit
     def gather_rows(self, x_base, offs_base, inv_base, counts_base, T, row_start, pid_col, tidx):
@@ -284,13 +343,23 @@ class ScatterQuant(RowwiseKmajor):
         col0 = pid_col * TILE + col_vec_idx * 8
         col_ok = Int32(col0 < N)
         group_inv_base = inv_base + Int64(group_idx) * T * 4
-        rows = []
+        rows, packed_rows, packed_scales = [], [], []
         for i in cutlass.range_constexpr(8):
             group_row = row_start + row_block_idx * 8 + i - group_start
             row_ok = Int32(group_row < num_group_tokens)
             src_row = ld_b32(group_inv_base + group_row * 4, row_ok, Int32(0))
-            rows.append(ld_v4(x_base + (Int64(src_row) * N + col0) * 2, row_ok & col_ok))
-        return rows
+            if cutlass.const_expr(self.packed):
+                source = x_base + Int64(src_row) * (N + self.num_col_tiles)
+                codes = ld_v2(source + col0, row_ok & col_ok)
+                exponent = ld_u8(source + N + pid_col, row_ok)
+                zero_scale, _ = e8m0_scale_bf16x2(Uint32(0), Int32(0))
+                scale = select_(row_ok != 0, exponent << 23, zero_scale)
+                rows.append((*decode4_to_bf16(codes[0], scale), *decode4_to_bf16(codes[1], scale)))
+                packed_rows.append(codes)
+                packed_scales.append(scale)
+            else:
+                rows.append(ld_v4(x_base + (Int64(src_row) * N + col0) * 2, row_ok & col_ok))
+        return rows, packed_rows, packed_scales
 
     @cute.jit
     def store_reverse_shuffle(self, experts_base, rank_base, offs_base, reverse_shuffle_base, T, pid_row, pid_col, tidx) -> None:
@@ -340,10 +409,12 @@ def compile_prep(G: int, has_expand: bool) -> Callable:
     return cute.compile(Prep(G, has_expand), fake(Int64, (cute.sym_int(),), (1,), 8), fake(Int64, (cute.sym_int(),), (1,), 8), fake_int32_vector(), fake_int32_vector(), fake(Int32, (G,), (1,), 4), fake(Int32, (G,), (1,), 4), fake(Int32, (G,), (1,), 4), fake_int32_vector(), fake_int32_vector(), fake(Int64, (1,), (1,), 8), fake_stream(), options="--enable-tvm-ffi")
 
 
-def compile_scatter_quant(N: int, G: int, pdl: bool) -> Callable:
+def compile_scatter_quant(N: int, G: int, pdl: bool, packed: bool) -> Callable:
     M = cute.sym_int()
     num_col_tiles = (N + TILE - 1) // TILE
-    return cute.compile(ScatterQuant(N, G, pdl), fake(cutlass.BFloat16, (cute.sym_int(), N), (N, 1)), fake(Int64, (cute.sym_int(),), (1,), 8), fake(Int32, (cute.sym_int(),), (1,), 4), fake(Int32, (cute.sym_int(),), (1,), 4), fake(Int32, (G,), (1,), 4), fake(Int32, (G,), (1,), 4), fake(Int64, (cute.sym_int(),), (1,), 8), fake(cutlass.Float8E4M3FN, (M, N), (N, 1)), fake(cutlass.Float32, (cute.sym_int(), num_col_tiles), (1, cute.sym_int64())), fake(cutlass.Float8E4M3FN, (cute.sym_int64(),), (1,)), fake(cutlass.Float32, (N, cute.sym_int()), (1, mn_pad(N))), fake_stream(), options="--enable-tvm-ffi")
+    source_width = N + num_col_tiles if packed else N
+    source_dtype = cutlass.Uint8 if packed else cutlass.BFloat16
+    return cute.compile(ScatterQuant(N, G, pdl, packed), fake(source_dtype, (cute.sym_int(), source_width), (source_width, 1)), fake(Int64, (cute.sym_int(),), (1,), 8), fake(Int32, (cute.sym_int(),), (1,), 4), fake(Int32, (cute.sym_int(),), (1,), 4), fake(Int32, (G,), (1,), 4), fake(Int32, (G,), (1,), 4), fake(Int64, (cute.sym_int(),), (1,), 8), fake(cutlass.Float8E4M3FN, (M, N), (N, 1)), fake(cutlass.Float32, (cute.sym_int(), num_col_tiles), (1, cute.sym_int64())), fake(cutlass.Float8E4M3FN, (cute.sym_int64(),), (1,)), fake(cutlass.Float32, (N, cute.sym_int()), (1, mn_pad(N))), fake_stream(), options="--enable-tvm-ffi")
 
 
 def run_unfused(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_groups: int, expand_idx: Optional[torch.Tensor], group_counts: Optional[list[int]]) -> tuple:
@@ -368,13 +439,17 @@ def scatter_quant_sm90(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_gr
     global copy_stream, copy_event
     assert padding_alignment == ALIGN, "the K-major FP8 layout needs 128-row groups"
     G = num_groups
-    T, N = expert_idxs.shape[0], gathered.shape[1]
+    packed = gathered.dtype == torch.uint8
+    T, source_width = expert_idxs.shape[0], gathered.shape[1]
+    N = source_width // (TILE + 1) * TILE if packed else source_width
     device = gathered.device
     if expand_idx is None and gathered.shape[0] != T:
         raise ValueError(f"{gathered.shape[0]=} must equal {T=} without expand_idx")
     if expand_idx is not None and expand_idx.shape[0] != T:
         raise ValueError(f"{expand_idx.shape[0]=} must equal {T=}")
-    if not supports_scatter_quant(gathered, expert_idxs, G, expand_idx):
+    if packed and T == 0:
+        return run_unfused(torch.empty((0, N), dtype=torch.bfloat16, device=device), expert_idxs, G, expand_idx, group_counts)
+    if not packed and not supports_scatter_quant(gathered, expert_idxs, G, expand_idx):
         return run_unfused(gathered, expert_idxs, G, expand_idx, group_counts)
 
     # outputs: exact when the host knows the counts, else an upper bound
@@ -412,10 +487,10 @@ def scatter_quant_sm90(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_gr
             copy_event = torch.cuda.Event()
         copy_event.record()
 
-    key = ("scatter_quant", N, G, pdl)
+    key = ("scatter_quant", N, G, pdl, packed)
     fn = COMPILED.get(key)
     if fn is None:
-        fn = COMPILED[key] = compile_scatter_quant(N, G, pdl)
+        fn = COMPILED[key] = compile_scatter_quant(N, G, pdl, packed)
     fn(gathered, expert_idxs, rank, inv, group_token_counts, grouped_mm_offs, reverse_shuffle_idxs, x_fp8, x_scale, x_ch_fp8, x_ch_scale)
 
     if ks is None:
@@ -431,3 +506,21 @@ def scatter_quant_sm90(gathered: torch.Tensor, expert_idxs: torch.Tensor, num_gr
             x_scale = x_scale.as_strided((M, num_col_tiles), (1, M))
             x_ch_scale = x_ch_scale[:, : M // TILE]
     return (x_fp8, x_scale, x_ch_fp8, x_ch_scale), reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor
+
+
+def pack_fp8_dispatch_sm90(source: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """
+    Gather indexed BF16 rows into a contiguous packed E4M3 and E8M0 uint8 payload.
+    """
+    N = source.shape[1]
+    rows, width = indices.numel(), N + N // TILE
+    padded = (rows + 1023) // 1024 * 1024
+    output = torch.empty((padded, width), dtype=torch.uint8, device=source.device)[:rows]
+    if rows:
+        key = ("pack_dispatch", N)
+        fn = COMPILED.get(key)
+        if fn is None:
+            fn = cute.compile(PackDispatch(N), fake(cutlass.BFloat16, (cute.sym_int(), N), (N, 1)), fake(Int64, (cute.sym_int(),), (1,), 8), fake(cutlass.Uint8, (cute.sym_int(), width), (width, 1)), fake_stream(), options="--enable-tvm-ffi")
+            COMPILED[key] = fn
+        fn(source, indices, output)
+    return output

@@ -203,9 +203,14 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
         num_groups: int,
         expand_idx: torch.Tensor | None,
         group_counts: list[int] | None,
+        packed: torch.Tensor | None,
     ):
         quantized_x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor = scatter_quant(
-            gathered, expert_idxs, num_groups, expand_idx, group_counts=group_counts
+            gathered if packed is None else packed,
+            expert_idxs,
+            num_groups,
+            expand_idx,
+            group_counts=group_counts,
         )
         x = gathered.new_zeros(()).expand(quantized_x[0].shape)
         empty = reverse_shuffle_idxs.new_empty(0)
@@ -224,6 +229,7 @@ class FP8ScatterQuantFunc(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -233,13 +239,16 @@ def fp8_scatter_quant(
     num_groups: int,
     expand_idx: torch.Tensor | None = None,
     group_counts: list[int] | None = None,
+    packed: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list, torch.Tensor, tuple[torch.Tensor, ...]]:
     """
     Returns (x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor, quantized_x); see
     FP8ScatterQuantFunc. Hand the experts x, the gradient carrier, together with quantized_x.
     """
     x, reverse_shuffle_idxs, grouped_mm_offs, ks_tensor, ks, quantized_x = (
-        FP8ScatterQuantFunc.apply(gathered, expert_idxs, num_groups, expand_idx, group_counts)
+        FP8ScatterQuantFunc.apply(
+            gathered, expert_idxs, num_groups, expand_idx, group_counts, packed
+        )
     )
     return x, reverse_shuffle_idxs, grouped_mm_offs, ks, ks_tensor, quantized_x
 

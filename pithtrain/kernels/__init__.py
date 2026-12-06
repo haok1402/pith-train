@@ -15,7 +15,7 @@ from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_gemm_fwd, fp8_g
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act, fp8_quant_delta_gate, fp8_quant_swiglu
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_delta_grad, fp8_quant_grad
 from pithtrain.kernels.fp8_scale_layout import act_scale_like
-from pithtrain.kernels.fp8_scatter_quant import scatter_quant
+from pithtrain.kernels.fp8_scatter_quant import fp8_dispatch_supported, pack_fp8_dispatch, scatter_quant
 from pithtrain.kernels.fp8_silu_mul_quant import fp8_silu_mul_bwd, fp8_silu_mul_gu_bwd, fp8_silu_mul_fwd, fp8_silu_mul_gu_fwd
 from pithtrain.kernels.fp8_weight_quant import fp8_pack_gathered_padded_supported, fp8_pack_gathered_transpose, fp8_pack_transpose, fp8_scales, fp8_scales_multi, fp8_shard_amax, fp8_shard_amax_multi, fp8_shard_cast, fp8_quant_weight, fp8_quant_weight_grouped
 from pithtrain.kernels.fp8_wgrad import fp8_dense_supported, fp8_wgrad, fp8_wgrad_accumulation_supported
@@ -71,6 +71,8 @@ __all__.append("fp8_clamped_swiglu_bwd")
 __all__.append("fp8_clamped_swiglu_kmajor")
 __all__.append("fp8_clamped_swiglu_rowwise")
 __all__.append("scatter_quant")
+__all__.append("fp8_dispatch_supported")
+__all__.append("pack_fp8_dispatch")
 __all__.append("fp8_silu_mul_bwd")
 __all__.append("fp8_silu_mul_gu_bwd")
 __all__.append("fp8_silu_mul_fwd")

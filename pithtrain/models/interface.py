@@ -22,6 +22,8 @@ class RoutingInfo(NamedTuple):
     Rows routed to each local expert, on the host, when dispatch already knows them; lets stage 3
     size its grouped GEMMs without another device-to-host sync.
     """
+    dispatch_payload: Optional[torch.Tensor] = None
+    """A packed FP8 forward payload when the BF16 dispatch tensor only carries gradients."""
 
 
 class MLPProtocol(Protocol): ...

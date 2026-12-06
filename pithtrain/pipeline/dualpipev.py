@@ -807,6 +807,7 @@ def overlapped_forward_backward(
             module0_layers[layer_idx],
             dispatch_tokens,
             routing.dispatch_splits if routing is not None else None,
+            routing.dispatch_payload if routing is not None else None,
         )
         chunk_record0.layers[layer_idx0].stage2.splits = record.splits
         if routing is not None and ctx.fwd_comm_work is not None:
