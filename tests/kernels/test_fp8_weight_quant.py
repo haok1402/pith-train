@@ -166,3 +166,35 @@ def test_pack_gathered_transpose(rows: int, cols: int, offset: int, padding: int
     fp8_pack_gathered_transpose(shards, out)
     assert torch.equal(out[: weight.numel()], weight.reshape(-1))
     assert torch.equal(out[weight.numel() :], weight.T.reshape(-1))
+
+
+@pytest.mark.parametrize(
+    "rows,cols,shard_rows,offset,row_padding",
+    [(240, 104, 64, 12, 4), (247, 35, 64, 1, 2), (112, 80, 32, 16, 16)],
+)
+def test_pack_gathered_transpose_trim_and_scales(
+    rows: int, cols: int, shard_rows: int, offset: int, row_padding: int
+) -> None:
+    ranks = 4
+    row_stride = cols + row_padding
+    rank_stride = shard_rows * row_stride + 16
+    bucket = torch.randint(256, (ranks * rank_stride,), dtype=torch.uint8, device=DEV)
+    shards = bucket.as_strided((ranks, shard_rows, cols), (rank_stride, row_stride, 1), offset)
+    out = torch.empty(2 * rows * cols, dtype=torch.uint8, device=DEV)
+    grid_shape = (blocks(rows), blocks(cols))
+    scale = torch.randint(-(1 << 31), 1 << 31, grid_shape, dtype=torch.int32, device=DEV)
+    scale_out = torch.empty(grid_shape, dtype=torch.float32, device=DEV)
+    scale_t = torch.empty(grid_shape[::-1], dtype=torch.float32, device=DEV)
+
+    fp8_pack_gathered_transpose(
+        shards.view(torch.float8_e4m3fn),
+        out,
+        rows=rows,
+        scales=(scale.view(torch.float32), scale_out, scale_t),
+    )
+
+    weight = torch.cat(shards.unbind())[:rows]
+    assert torch.equal(out[: weight.numel()].view(rows, cols), weight)
+    assert torch.equal(out[weight.numel() :].view(cols, rows), weight.T)
+    assert torch.equal(scale_out.view(torch.int32), scale)
+    assert torch.equal(scale_t.view(torch.int32), scale.T)
