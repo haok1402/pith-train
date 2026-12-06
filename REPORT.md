@@ -148,7 +148,10 @@ FP8+DM ring exchanges FP8 KV. FP8+DM head exchanges BF16 Q/K/V before local Delt
 
 Slurm job `9680668` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** · Step-7 paired analysis pending (job `9680669`).
+- **FP8+DM profile** · Nsight step 7 in job `9680669` recorded attention falling from 668 to
+  520 ms/rank and GEMMs from 273 to 159 ms. GDN took 250 ms and the BF16 head and loss took
+  185 ms. Exposed NCCL fell from 91 to 86 ms. GPU idle rose from 28 to 62 ms, and CUDA launch
+  calls rose from 9,034–9,178 to 10,966–11,158 per rank.
 
 #### Head exchange
 
