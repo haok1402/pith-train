@@ -1,4 +1,6 @@
-"""Benchmark Qwen3.5 dense with FSDP2 on GB200."""
+"""
+Benchmark dense Qwen3.5 with FSDP2 on Hopper or Blackwell.
+"""
 
 import argparse
 from functools import partial
@@ -158,20 +160,29 @@ def main():
         help="Retain the final decoder groups covering this many layers",
     )
     parser.add_argument("--forward-prefetch", action="store_true")
+    parser.add_argument("--sequence-length", type=int, choices=(4096, 65536), default=4096)
+    parser.add_argument("--context-parallel-size", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--cp-mode", choices=("ring", "head"), default="ring")
     parser.add_argument("--head-chunk-size", type=int, default=0)
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--profile-step", type=int)
     args = parser.parse_args()
     if args.replay and args.recompute:
         parser.error("choose attention replay or block recompute")
+    long_context = args.sequence_length == 65536
+    if long_context and (args.context_parallel_size == 1 or args.microbatch != 1):
+        parser.error("64K uses context parallelism and one sequence per microbatch")
+    if long_context and args.head_chunk_size <= 0:
+        parser.error("64K requires a chunked head")
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
     cfg.distributed.pipeline_parallel_size = 1
-    cfg.distributed.context_parallel_size = 1
+    cfg.distributed.context_parallel_size = args.context_parallel_size
     cfg.distributed.expert_parallel_size = 1
     t = cfg.training
     t.fp8 = args.precision == "fp8"
     t.fp8_attention = t.fp8
+    t.cp_mode = args.cp_mode
     t.model = Path("examples/pretrain_lm", f"qwen3.5-{args.model}")
     t.prepare = partial(
         prepare,
@@ -180,7 +191,10 @@ def main():
         replay=args.replay,
         profile=args.profile_step is not None,
         cuda_graphs=(
-            t.fp8 and args.model == "0.8b" and not (args.reshard or args.replay or args.recompute)
+            t.fp8
+            and args.model == "0.8b"
+            and args.context_parallel_size == 1
+            and not (args.reshard or args.replay or args.recompute)
         ),
         recompute=args.recompute,
         keep_gathered=args.keep_gathered,
@@ -191,9 +205,9 @@ def main():
     t.lr = 1e-5
     t.max_steps = args.steps
     t.micro_batch_size = args.microbatch
-    t.global_batch_size = 64
+    t.global_batch_size = 8 if long_context else 64
     t.head_chunk_size = args.head_chunk_size
-    t.sequence_length = 4096
+    t.sequence_length = args.sequence_length
     t.benchmark = True
     if args.profile_step is not None:
         t.optimizer = profiled_optimizer

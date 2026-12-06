@@ -7,7 +7,7 @@ from torch import nn
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 
 from pithtrain.contexts import distributed, training
-from pithtrain.kernels import stage_compile_options
+from pithtrain.kernels import delta_matching_external_attention, stage_compile_options
 from pithtrain.models.qwen35_moe import (
     Qwen35MoeAttention,
     Qwen35MoeGatedDeltaNet,
@@ -41,6 +41,14 @@ class Qwen35Attention(Qwen35MoeAttention):
     Apply gated causal attention with optional FP8 Delta-Matching.
     """
 
+    def __init__(self, config: Qwen3_5TextConfig) -> None:
+        super().__init__(config)
+        self.matched_attention = (
+            delta_matching_external_attention(distributed.cp_size)
+            if training.fp8_attention
+            else None
+        )
+
     def attend(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor | None
     ) -> torch.Tensor:
@@ -48,6 +56,8 @@ class Qwen35Attention(Qwen35MoeAttention):
             return super().attend(q, k, v, cu_seqlens)
         if cu_seqlens is not None:
             raise ValueError("Delta-Matching requires unpacked input")
+        if self.matched_attention is not None:
+            return self.matched_attention(q, k, v, group=distributed.cp_group)
         return delta_matching_attn_func(q, k, v)
 
 

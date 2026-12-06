@@ -7,6 +7,7 @@ from pithtrain.kernels.bf16_expert_slots import bf16_expert_gather_rows, bf16_ex
 from pithtrain.kernels.bf16_expert_support import bf16_experts_supported
 from pithtrain.kernels.causal_conv1d import causal_conv1d_bwd, causal_conv1d_fwd, causal_conv1d_empty
 from pithtrain.kernels.clamped_swiglu import clamped_swiglu_bwd, clamped_swiglu_fwd
+from pithtrain.kernels.delta_matching import delta_matching_external_attention
 from pithtrain.kernels.delta_matching import delta_matching_bwd, delta_matching_fwd, delta_matching_fwd_fake, delta_matching_supported
 from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
@@ -145,3 +146,4 @@ __all__.append("delta_matching_fwd")
 __all__.append("delta_matching_fwd_fake")
 __all__.append("delta_matching_bwd")
 __all__.append("delta_matching_supported")
+__all__.append("delta_matching_external_attention")
