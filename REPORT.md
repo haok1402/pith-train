@@ -195,7 +195,26 @@ Slurm job `1689572` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 #### Zigzag ring
 
-Pending.
+**1.419× speedup** · Max loss gap 0.1850
+
+The largest loss gap occurred at step 12. The FP8 repeats differed by 0.2300 at that step, and the BF16 repeats differed by 0.0431. All four losses declined and all gradient norms remained finite.
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 1,850 | 2,626 |
+| MFU | 36.1% | 51.3% |
+| TFLOP/s/GPU | 357.7 | 507.7 |
+| Peak GiB, allocated / reserved | 105.17 / 124.22 | 59.65 / 87.21 |
+| GPUs | 2×8 | 2×8 |
+| CP degree | 4 | 2 |
+| Decoder recompute | 48 blocks | 64 blocks |
+
+- **BF16 recipe** — CP4 ring, microbatch 1, 2-layer FSDP groups, reshard decoder groups, recompute 48 blocks, head chunks 2,048.
+- **FP8+DM recipe** — CP2 ring, microbatch 1, 2-layer FSDP groups, reshard decoder groups, recompute 64 blocks, head chunks 2,048.
+
+Slurm job `1690046` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+
+- **FP8+DM profile** — Step 7 in job `1690045` recorded 15,808–16,240 → 17,448–18,904 GPU and host launches per rank with BF16 at CP4 and FP8 at CP2. Linear GEMMs fell from 8.68 to 4.79 s and attention fell from 4.91 to 3.90 s. FP8 attention issued 4,704 median kernels per rank and remained the largest non-GEMM category. FP8 spent 1.22 s in GDN/conv, 0.53 s in the BF16 head/CE, and 0.45 s in quantization and packing. Exposed NCCL fell from 1.36 to 0.90 s and GPU idle rose from 53 to 59 ms.
 
 #### Head exchange
 
