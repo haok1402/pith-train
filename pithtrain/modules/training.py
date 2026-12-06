@@ -272,11 +272,6 @@ class TrainingCfg(SlottedDefault):
 def init_weights(
     model: nn.Module,
     num_layers: int,
-    fp8_attention: bool = False
-    """
-    Use matched FP8 attention in the Qwen3.5 MoE full-attention layers on Hopper.
-    """
-
     init_std: float = 0.02,
     seed: int = 0,
     *,
