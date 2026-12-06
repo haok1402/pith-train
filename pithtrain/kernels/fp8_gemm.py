@@ -12,7 +12,7 @@ from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act
 from pithtrain.kernels.fp8_rowwise_kmajor import fp8cast_rowwise_kmajor
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_grad
 
-__all__ = ["fp8_channels_as_rows", "fp8_gemm_fwd", "fp8_gemm_bwd", "fp8_fused_experts_supported", "fp8_gemm_nt", "fp8_grouped_wgrad_empty", "fp8_grouped_gemm", "k_grouped_fp8_gemm", "k_grouped_safe_size", "fp8_group_indices", "fp8_quant_grouped"]
+__all__ = ["fp8_channels_as_rows", "fp8_gemm_fwd", "fp8_gemm_bwd", "fp8_dense_wgrad_supported", "fp8_fused_experts_supported", "fp8_gemm_nt", "fp8_grouped_wgrad_empty", "fp8_grouped_gemm", "k_grouped_fp8_gemm", "k_grouped_safe_size", "fp8_group_indices", "fp8_quant_grouped"]
 
 
 def fp8_gemm_nt(a_fp8: torch.Tensor, a_scale: torch.Tensor, b_fp8: torch.Tensor, b_scale: torch.Tensor, m: int, n: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -63,7 +63,14 @@ def fp8_gemm_fwd(input_2d: torch.Tensor, weight_fp8: torch.Tensor, scale_weight:
     return output, input_t_fp8, scale_input_t
 
 
-def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight_t: torch.Tensor, input_t_fp8: torch.Tensor, scale_input_t: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+def fp8_dense_wgrad_supported() -> bool:
+    """
+    Whether the dense FP8 GEMM can accumulate a weight gradient directly into FP32.
+    """
+    return ARCH_MAJOR == 10
+
+
+def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight_t: torch.Tensor, input_t_fp8: torch.Tensor, scale_input_t: torch.Tensor, k: int, main_grad: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
     """
     Backward FP8 linear of y = x @ W.T, returning (grad_input, weight_grad).
 
@@ -72,12 +79,16 @@ def fp8_gemm_bwd(grad_2d: torch.Tensor, weight_t_fp8: torch.Tensor, scale_weight
       pair of fp8_quant_weight).
     - input_t_fp8, scale_input_t: x.T (k, m) blockwise, as fp8_gemm_fwd returns them.
     - k: the input features.
-    - grad_input = grad @ W, fresh (m, k); weight_grad = grad.T @ x, fresh (n, k) (not accumulated);
-      both in grad_2d's dtype.
+    - grad_input = grad @ W, fresh (m, k) in grad_2d's dtype.
+    - weight_grad = grad.T @ x, fresh (n, k) in grad_2d's dtype by default. With contiguous FP32
+      main_grad (n, k), accumulate in place on SM100 and return None for weight_grad.
     """
     M, N = grad_2d.shape
     grad_fp8, scale_grad, grad_t_fp8, scale_grad_t = fp8_quant_grad(grad_2d)
     grad_input = fp8_gemm_nt(grad_fp8, scale_grad, weight_t_fp8, scale_weight_t, M, k, grad_2d.device, grad_2d.dtype)
+    if main_grad is not None:
+        deep_gemm.fp8_fp4_gemm_nt((grad_t_fp8, scale_grad_t), (input_t_fp8, scale_input_t), main_grad, c=main_grad)
+        return grad_input, None
     weight_grad = fp8_gemm_nt(grad_t_fp8, scale_grad_t, input_t_fp8, scale_input_t, N, k, grad_2d.device, grad_2d.dtype)
     return grad_input, weight_grad
 

@@ -38,12 +38,13 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from pithtrain.contexts import training
 from pithtrain.kernels import (
     bf16_experts_supported,
+    fp8_dense_wgrad_supported,
     fp8_fused_experts_supported,
     fp8_grouped_wgrad_empty,
 )
 from pithtrain.operators.embedding import EmbeddingWithMainGrad
 from pithtrain.operators.grouped_linear import FP8GroupedLinear, GroupedLinear
-from pithtrain.operators.linear import BF16Linear
+from pithtrain.operators.linear import BF16Linear, FP8Linear
 from pithtrain.operators.main_grad import MAIN_GRADS
 
 __all__ = ["install_raw_main_grad", "install_side_grads", "install_wgrad_accumulation"]
@@ -54,6 +55,9 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
     Give FSDP-managed linear weights and tied embeddings a main_grad.
     """
     seen_groups = set()
+    linear_types = BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad
+    if not lazy and training.fp8 and fp8_dense_wgrad_supported():
+        linear_types += (FP8Linear,)
     for module in model.modules():
         if not isinstance(module, FSDPModule):
             continue
@@ -71,9 +75,7 @@ def install_wgrad_accumulation(model: nn.Module, *, lazy: bool = False) -> None:
                 owner = info.module
                 if info.param_name != "weight":
                     continue
-                if not isinstance(
-                    owner, (BF16Linear, GroupedLinear, FP8GroupedLinear, EmbeddingWithMainGrad)
-                ):
+                if not isinstance(owner, linear_types):
                     continue
                 if lazy:
                     if isinstance(owner, BF16Linear):

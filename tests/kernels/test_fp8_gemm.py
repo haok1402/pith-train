@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from pithtrain.kernels import (
+    fp8_dense_wgrad_supported,
     fp8_fused_experts_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
@@ -312,6 +313,28 @@ def test_fp8_linear(case: dict) -> None:
     del dx, dy_dq, w_dq
     xt_dq = dequant_blockwise(ref_xt, ref_xt_scale)
     check_fp8_linear(case["id"], "dw", dw, (dequant_rowwise(ref_dyt, ref_dyt_scale), xt_dq), (dy.float().T.contiguous(), x.float().T.contiguous()))  # fmt: skip
+
+
+@pytest.mark.parametrize("case", params("fp8_gemm", keep=lambda c: "projection" in c["axes"]))
+def test_fp8_main_grad(case: dict) -> None:
+    if not fp8_dense_wgrad_supported():
+        pytest.skip("requires direct FP32 FP8 accumulation")
+    axes = case["axes"]
+    m, n, k = axes["M"], axes["N"], axes["K"]
+    x = fp8_linear_input((m, k), 1).requires_grad_()
+    dy = fp8_linear_input((m, n), 2)
+    layer = FP8Linear(k, n, bias=False, device=DEV, dtype=x.dtype)
+    layer.main_grad = torch.zeros(n, k, device=DEV)
+    forward = torch.compile(layer, fullgraph=True)
+    for _ in range(2):
+        forward(x).backward(dy)
+    assert layer.weight.grad is None
+    _, _, dy_t, dy_scale = fp8_quant_grad(dy)
+    _, _, x_t, x_scale = fp8_quant_act(x.detach())
+    exact = dequant_rowwise(dy_t, dy_scale), dequant_blockwise(x_t, x_scale)
+    stats = compare_fp8_linear(layer.main_grad * 0.5, *exact, with_abs=True)
+    assert stats.excess <= FP8_LINEAR_ACCUM
+    assert stats.calc_diff <= FP8_LINEAR_CALC_DIFF
 
 
 WGRAD_CASES = params(
