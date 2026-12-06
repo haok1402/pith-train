@@ -9,12 +9,15 @@ import torch
 import torch.nn.functional as F
 
 from pithtrain.kernels import (
+    fp8_dense_scale_packing_supported,
     fp8_dense_supported,
     fp8_fused_experts_supported,
     fp8_gemm_bwd,
     fp8_gemm_fwd,
+    fp8_gemm_nt,
     fp8_grouped_gemm,
     fp8_grouped_wgrad_empty,
+    fp8_pack_dense_weight_scale,
     fp8_quant_act,
     fp8_quant_delta_gate,
     fp8_quant_delta_grad,
@@ -320,6 +323,30 @@ def test_fp8_linear(case: dict) -> None:
     del dx, dy_dq, w_dq
     xt_dq = dequant_blockwise(ref_xt, ref_xt_scale)
     check_fp8_linear(case["id"], "dw", dw, (dequant_rowwise(ref_dyt, ref_dyt_scale), xt_dq), (dy.float().T.contiguous(), x.float().T.contiguous()))  # fmt: skip
+
+
+@pytest.mark.skipif(not fp8_dense_scale_packing_supported(), reason="requires packed E8M0 scales")
+@pytest.mark.parametrize(
+    "case",
+    params(
+        "fp8_gemm",
+        keep=lambda c: c["model"] == "qwen3.5-27b"
+        and c["axes"].get("projection") in ("in_proj_qkv", "out_proj", "down_proj")
+        and c["axes"]["M"] == MIN_LOCAL,
+    ),
+)
+def test_fp8_packed_weight_scale(case):
+    m, n, k = (case["axes"][key] for key in ("M", "N", "K"))
+    weight = fp8_linear_input((n, k), 17, 0.02)
+    w, scale, wt, scale_t = fp8_quant_weight(weight)
+    for codes, compact in ((w, scale), (wt, scale_t)):
+        rows, cols = codes.shape
+        x = fp8_linear_input((m, cols), 18)
+        x8, xs, _, _ = fp8_quant_act(x)
+        packed = fp8_pack_dense_weight_scale(compact, rows, cols)
+        expected = fp8_gemm_nt(x8, xs, codes, compact, m, rows, x.device, x.dtype)
+        actual = fp8_gemm_nt(x8, xs, codes, packed, m, rows, x.device, x.dtype)
+        assert torch.equal(actual, expected)
 
 
 WGRAD_CASES = params(

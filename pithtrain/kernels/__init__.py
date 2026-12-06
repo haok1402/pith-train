@@ -11,7 +11,7 @@ from pithtrain.kernels.delta_matching import delta_matching_bwd, delta_matching_
 from pithtrain.kernels.ep_dispatch import ep_dispatch_recv_idx, ep_dispatch_send_idx
 from pithtrain.kernels.flash_attn_memoize import memoized_launch
 from pithtrain.kernels.fp8_clamped_swiglu_quant import fp8_clamped_swiglu_bwd, fp8_clamped_swiglu_kmajor, fp8_clamped_swiglu_rowwise
-from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_gemm_fwd, fp8_gemm_bwd, fp8_fused_experts_supported, fp8_gemm_nt, fp8_grouped_wgrad_empty, fp8_grouped_gemm, k_grouped_fp8_gemm, fp8_group_indices, fp8_quant_grouped
+from pithtrain.kernels.fp8_gemm import fp8_channels_as_rows, fp8_dense_scale_packing_supported, fp8_pack_dense_weight_scale, fp8_gemm_fwd, fp8_gemm_bwd, fp8_fused_experts_supported, fp8_gemm_nt, fp8_grouped_wgrad_empty, fp8_grouped_gemm, k_grouped_fp8_gemm, fp8_group_indices, fp8_quant_grouped
 from pithtrain.kernels.fp8_rowwise_blockwise_transpose import fp8_quant_act, fp8_quant_delta_gate, fp8_quant_swiglu
 from pithtrain.kernels.fp8_rowwise_transpose import fp8_quant_delta_grad, fp8_quant_grad
 from pithtrain.kernels.fp8_scale_layout import act_scale_like
@@ -39,6 +39,8 @@ __all__.append("fp8_gemm_nt")
 __all__.append("fp8_wgrad")
 __all__.append("fp8_dense_supported")
 __all__.append("fp8_channels_as_rows")
+__all__.append("fp8_dense_scale_packing_supported")
+__all__.append("fp8_pack_dense_weight_scale")
 __all__.append("fp8_quant_act")
 __all__.append("fp8_quant_delta_gate")
 __all__.append("fp8_quant_swiglu")

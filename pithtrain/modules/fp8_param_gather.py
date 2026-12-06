@@ -29,7 +29,9 @@ from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
 from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam, free_storage
 
 from pithtrain.kernels import (
+    fp8_dense_scale_packing_supported,
     fp8_dense_supported,
+    fp8_pack_dense_weight_scale,
     fp8_pack_gathered_transpose,
     fp8_pack_transpose,
     fp8_scales,
@@ -108,6 +110,22 @@ class FP8ParamState:
 
     def shard_freed(self) -> bool:
         return self.fp8_shard is not None and self.fp8_shard.untyped_storage().size() == 0
+
+    def pack_dense_scales(self) -> None:
+        """
+        Refresh both packed DeepGEMM scales once for the new weight version.
+        """
+        rows, cols = self.shape
+        for name, scale, n, k in (
+            ("weight_packed_scale", self.module.weight_scale, rows, cols),
+            ("weight_t_packed_scale", self.module.weight_scale_t, cols, rows),
+        ):
+            packed = fp8_pack_dense_weight_scale(scale, n, k)
+            current = getattr(self.module, name, None)
+            if current is None:
+                self.module.register_buffer(name, packed, persistent=False)
+            else:
+                current.copy_(packed)
 
     def cast_shard(self) -> None:
         padded = self.fsdp_param.padded_sharded_param_size
@@ -274,6 +292,7 @@ def precompute_fp8_param_scales() -> None:
     Recompute the FP8 scales and the FP8 shard of every installed weight from its fp32 shard.
     Collective over each FSDP shard group, so every rank must call it at the same point.
     """
+    pack_dense = fp8_dense_scale_packing_supported()
     for group, buffer, states in fp8_groups:
         buffer.zero_()
         launches = multi_launches(states)
@@ -290,6 +309,8 @@ def precompute_fp8_param_scales() -> None:
         for state in states:
             if launches is None:
                 fp8_scales(state.amax, *scale_grids(state.module))
+            if pack_dense and len(state.shape) == 2:
+                state.pack_dense_scales()
             state.cast_shard()
             state.version = state.fsdp_param._sharded_local_tensor._version
 
