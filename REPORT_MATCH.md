@@ -10,7 +10,7 @@ when BF16 and FP8 use one shared recipe. The study covers five dense Qwen3.5 siz
 | 2B | 1.224× | 1.220× | 1.255× |
 | 4B | 1.320× | 1.282× | 1.325× |
 | 9B | 1.371× | 1.308× | 1.348× |
-| 27B | 1.342× | 1.327× | 1.368× |
+| 27B | 1.356× | 1.327× | 1.368× |
 
 ## Experimental setup
 
@@ -30,7 +30,7 @@ revision is `3cdfa31f5527b6e99f6b2c1a905d215142a29536`.
 
 ## 4K pretraining
 
-All runs use CP1 and a global batch of 64 sequences.
+All runs use CP1. Global batch is 64 sequences through 9B and 48 at 27B.
 
 ### 0.8B
 
@@ -95,19 +95,22 @@ Run `9673891` · pith-train `9a59cebd537d7538de45ee75b3634585d8d21a7c`
 
 ### 27B
 
-**1.342× speedup** · Max loss gap 0.0584
+**1.356× speedup** · Max loss gap 0.0583
 
 | Metric | BF16 | FP8+DM |
 | --- | ---: | ---: |
-| Tokens/s/GPU | 4,668 | 6,266 |
-| MFU | 29.33% | 39.36% |
-| TFLOP/s/GPU | 733.2 | 984.1 |
-| Peak GiB, allocated / reserved | 162.77 / 174.62 | 154.36 / 166.17 |
+| Tokens/s/GPU | 5,821 | 7,893 |
+| MFU | 36.57% | 49.59% |
+| TFLOP/s/GPU | 914.3 | 1,239.8 |
+| Peak GiB, allocated / reserved | 165.94 / 180.82 | 153.95 / 172.58 |
 
-8 GPUs, microbatch 2, 2-layer FSDP groups resharded after forward, 2,048-token LM-head
-chunks, host-resident AdamW moments between steps.
+12 GPUs, microbatch 2, 2-layer FSDP groups resharded after forward, 2,048-token LM-head
+chunks, GPU-resident AdamW moments.
 
-Run `9689256` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
+Run `9694287` · pith-train `50c31a301580ba2932826f9f9f7b5424df88d281`
+
+The earlier 8-GPU matched comparison used global batch 64 and kept AdamW moments on
+host between steps. It reached 4,668 → 6,266 tokens/s/GPU (1.342×) in run `9689256`.
 
 ## 64K context parallelism
 
@@ -271,10 +274,10 @@ Run `9689441` · pith-train `002fa4780a9c72cd5a272b090de11e092be40dd5`
 
 ## Findings
 
-- **4K.** Speedup rises through 9B at 1.371× and reaches 1.342× at 27B. Both sizes
-  use microbatch 2. The 9B recipe keeps decoder weights gathered and AdamW moments
-  on GPU. The 27B recipe regathers decoder weights and transfers moments for each
-  optimizer step.
+- **4K.** Speedup rises through 9B at 1.371× and reaches 1.356× at 27B. Both sizes
+  use microbatch 2 and keep AdamW moments on GPU. The 9B recipe keeps decoder weights
+  gathered. The 27B recipe reshards two-layer groups after forward and gathers them
+  again in backward.
 - **64K.** Speedup rises with model size for both exchange methods, reaching 1.327×
   with ring and 1.368× with head at 27B. Each speedup uses the BF16 control for its
   own exchange and recipe.
@@ -290,7 +293,7 @@ ran on the same GPUs and used the median of steps 5–8.
 - **0.8B at 4K.** Using eager GDN forwards lowered throughput from 173,285 to
   165,729 tokens/s/GPU (**4.4%**) relative to GDN CUDA graphs. Peak reserved memory
   went from 153.72 to 150.11 GiB. Run `9678708`.
-- **27B at 4K.** The common two-layer FSDP recipe reached 6,730 tokens/s/GPU at
+- **27B at 4K on 8 GPUs.** The common two-layer FSDP recipe reached 6,730 tokens/s/GPU at
   165.84 GiB reserved. The FP8-tuned recipe used four-layer groups, forward prefetch,
   and 4,096-token LM-head chunks. It reached 6,836 tokens/s/GPU at 172.76 GiB. The
   common recipe was **1.6% slower** and reserved **6.92 GiB less** per GPU.
