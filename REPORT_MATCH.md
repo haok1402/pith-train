@@ -1,0 +1,51 @@
+# Dense Qwen3.5 on H200 with matched BF16 settings
+
+The table shows the FP8+DM throughput speedup over BF16 on the same recipe.
+
+| Model | 4K | 64K ring | 64K head |
+| --- | ---: | ---: | ---: |
+| 0.8B | Pending | Pending | 1.218× |
+| 2B | Pending | Pending | Pending |
+| 4B | Pending | 1.275× | 1.330× |
+| 9B | Pending | 1.322× | Pending |
+| 27B | Pending | Pending | Pending |
+
+Each pair uses the BF16 recipe from the independently tuned study, including the same
+microbatch, sharding, recompute, vocabulary-head chunking, and context exchange.
+Both arms use the same seed, synthetic inputs, and H200 allocation.
+The 0.8B 4K comparison disables GDN forward CUDA graphs in both precisions.
+[BF16 recipes and source pins](https://github.com/haok1402/pith-train/blob/c2be29de557f0721c09e6097d9804482cc906639/REPORT.md)
+
+Throughput averages the two arm medians for steps 7–12 in BF16/FP8/FP8/BF16 order.
+Each completed comparison passed the timed JIT audit. Peak memory is in GiB/GPU.
+Each memory pair shows allocated / reserved for BF16, followed by FP8+DM.
+
+## 4K
+
+| Model | BF16 → FP8+DM tok/s/GPU | BF16 → FP8+DM peak GiB/GPU | Max loss gap | Job |
+| --- | ---: | ---: | ---: | ---: |
+| 0.8B | Pending | Pending | — | — |
+| 2B | Pending | Pending | — | — |
+| 4B | Pending | Pending | — | — |
+| 9B | Pending | Pending | — | — |
+| 27B | Pending | Pending | — | — |
+
+## 64K ring
+
+| Model | BF16 → FP8+DM tok/s/GPU | BF16 → FP8+DM peak GiB/GPU | Max loss gap | Job |
+| --- | ---: | ---: | ---: | ---: |
+| 0.8B | Pending | Pending | — | — |
+| 2B | Pending | Pending | — | — |
+| 4B | 9,809 → 12,507 | 105.54 / 127.97 → 97.67 / 116.03 | 0.0182 | `1690041` |
+| 9B | 6,823 → 9,020 | 116.50 / 130.33 → 106.05 / 119.67 | 0.0176 | `1690044` |
+| 27B | Pending | Pending | — | — |
+
+## 64K head
+
+| Model | BF16 → FP8+DM tok/s/GPU | BF16 → FP8+DM peak GiB/GPU | Max loss gap | Job |
+| --- | ---: | ---: | ---: | ---: |
+| 0.8B | 32,594 → 39,686 | 69.15 / 77.86 → 63.81 / 76.36 | 0.0028 | `1690746` |
+| 2B | Pending | Pending | — | — |
+| 4B | 9,991 → 13,290 | 106.53 / 128.88 → 100.79 / 120.38 | 0.0173 | `1689596` |
+| 9B | Pending | Pending | — | — |
+| 27B | Pending | Pending | — | — |
