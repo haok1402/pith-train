@@ -1,5 +1,54 @@
 # The Cost of Quantization and Which Fusions Help
 
+## Full-attention fusions in eager and Torch Compile
+
+The table shows the end-to-end throughput change from enabling both experimental
+full-attention fusions. The first folds Q/K RMSNorm and partial RoPE into the
+Delta-Matching FP8 operand producers. The second folds the output sigmoid gate
+into the quantizer for the output projection.
+
+| Model | Eager | Torch Compile |
+| --- | ---: | ---: |
+| 0.8B | +1.59% | +1.45% |
+| 2B | +0.77% | +1.25% |
+| 4B | +1.44% | −0.64% |
+| 9B | +1.19% | −0.01% |
+| 27B | +0.89% | −0.14% |
+
+All runs used H200 at 4K and CP1. Within each model and mode, the baseline and
+fused runs used the same training recipe. Throughput for each arm is the median
+of steps 7–12. The reference averages the medians of two baseline runs on the
+same allocation, one before and one after the variants. Every reported arm
+passed the timed JIT audit. The eager runs disabled Torch Compile on every rank.
+
+The eager 4B and 9B recipes used a 4,096-token vocabulary-head chunk and
+checkpointed 8 and 16 decoder blocks, respectively. Eager 27B used microbatch 1
+and 24 checkpointed blocks. The compile-dependent 0.8B GDN CUDA graphs were
+disabled in eager mode. Each column measures the fusion effect under its own
+recipe. The original 4B eager recipe measured +55.29% with both fusions near
+the memory limit, where baseline step times varied widely. The headroom repeat
+reported in the table measured +1.44%.
+
+The compiled 0.8B and 2B figures are from the reverse-order repeats. Baseline
+spread fell from 9.85% to 0.51% at 0.8B and from 4.77% to 1.50% at 2B. The
+initial compiled 2B run measured −1.42% with both fusions, so the direction of
+the effect remains uncertain.
+
+In the 4B-shaped local probe, fusing Q/K preparation reduced attention forward
+plus backward time from 9.32 to 7.84 ms in eager mode and from 4.82 to 4.76 ms
+with Torch Compile. Fusing the sigmoid gate reduced gate-plus-projection forward
+time from 634 to 390 µs in eager mode and from 408 to 393 µs with Torch Compile.
+The eager gate alone was within baseline spread at every model size in the
+table. The Q/K prototype showed small numerical differences, with a maximum
+absolute training-loss gap of 0.0250 in the eager 27B run.
+
+Training jobs in table order were `1705418`, `1705419`, `1705560`, `1705561`,
+and `1705639` for eager, and `1704637`, `1704926`, `1703833`, `1703834`, and
+`1704476` for Torch Compile. Local timing jobs were `1705323`, `1704109`, and
+`1703832`.
+
+## SwiGLU, GDN gate, and weight packing
+
 Each panel uses the independently tuned FP8 recipe for its model and context.
 [Independently tuned benchmark](REPORT.md)
 
