@@ -10,7 +10,7 @@ when BF16 and FP8 use one shared recipe. The study covers five dense Qwen3.5 siz
 | 2B | 1.224× | 1.220× | 1.255× |
 | 4B | 1.320× | 1.282× | 1.325× |
 | 9B | 1.371× | 1.308× | 1.348× |
-| 27B | 1.342× | 1.327× | Pending |
+| 27B | 1.342× | 1.327× | 1.368× |
 
 ## Experimental setup
 
@@ -258,4 +258,40 @@ Run `9689292` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 #### Head exchange
 
-Pending.
+**1.368× speedup** · Max loss gap 0.3400
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 3,656 | 5,004 |
+| MFU | 28.27% | 38.69% |
+| TFLOP/s/GPU | 706.8 | 967.2 |
+| Peak GiB, allocated / reserved | 164.72 / 178.25 | 157.54 / 178.17 |
+
+Run `9689441` · pith-train `002fa4780a9c72cd5a272b090de11e092be40dd5`
+
+## Findings
+
+- **4K.** Speedup rises through 9B at 1.371× and reaches 1.342× at 27B. Both sizes
+  use microbatch 2. The 9B recipe keeps decoder weights gathered and AdamW moments
+  on GPU. The 27B recipe regathers decoder weights and transfers moments for each
+  optimizer step.
+- **64K.** Speedup rises with model size for both exchange methods, reaching 1.327×
+  with ring and 1.368× with head at 27B. Each speedup uses the BF16 control for its
+  own exchange and recipe.
+- **Memory.** Both precisions completed all 15 shared recipes. FP8 reserved less
+  memory in 14 cases. At 4B and 4K, FP8 peak allocation fell from 121.52 to 119.32
+  GiB, and peak reservation rose from 136.93 to 139.52 GiB.
+
+## Effect of matching the FP8 recipe
+
+Two FP8-only pilots measured the cost of matching specific BF16 settings. Each pair
+ran on the same GPUs and used the median of steps 5–8.
+
+- **0.8B at 4K.** Using eager GDN forwards lowered throughput from 173,285 to
+  165,729 tokens/s/GPU (**4.4%**) relative to GDN CUDA graphs. Peak reserved memory
+  went from 153.72 to 150.11 GiB. Run `9678708`.
+- **27B at 4K.** The common two-layer FSDP recipe reached 6,730 tokens/s/GPU at
+  165.84 GiB reserved. The FP8-tuned recipe used four-layer groups, forward prefetch,
+  and 4,096-token LM-head chunks. It reached 6,836 tokens/s/GPU at 172.76 GiB. The
+  common recipe was **1.6% slower** and reserved **6.92 GiB less** per GPU.
+  Run `9690410`.
