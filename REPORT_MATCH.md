@@ -8,7 +8,7 @@ when BF16 and FP8 use one shared recipe. The study covers five dense Qwen3.5 siz
 | --- | ---: | ---: | ---: |
 | 0.8B | Pending | 1.151× | 1.203× |
 | 2B | 1.224× | 1.220× | 1.255× |
-| 4B | 1.320× | 1.282× | Pending |
+| 4B | 1.320× | 1.282× | 1.325× |
 | 9B | 1.371× | 1.308× | 1.348× |
 | 27B | 1.342× | 1.327× | Pending |
 
@@ -181,7 +181,16 @@ Run `9689277` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 #### Head exchange
 
-Pending.
+**1.325× speedup** · Max loss gap 0.0113
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 23,044 | 30,534 |
+| MFU | 35.41% | 46.93% |
+| TFLOP/s/GPU | 885.4 | 1,173.1 |
+| Peak GiB, allocated / reserved | 116.78 / 145.33 | 111.01 / 133.33 |
+
+Run `9689407` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 ### 9B
 
