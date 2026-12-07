@@ -6,7 +6,7 @@ when BF16 and FP8 use one shared recipe. The study covers five dense Qwen3.5 siz
 
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
-| 0.8B | Pending | 1.151× | 1.203× |
+| 0.8B | 1.129× | 1.151× | 1.203× |
 | 2B | 1.224× | 1.220× | 1.255× |
 | 4B | 1.320× | 1.282× | 1.325× |
 | 9B | 1.371× | 1.308× | 1.348× |
@@ -34,8 +34,19 @@ All runs use CP1 and a global batch of 64 sequences.
 
 ### 0.8B
 
+**1.129× speedup** · Max loss gap 0.0053
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 151,440 | 170,998 |
+| MFU | 29.86% | 33.72% |
+| TFLOP/s/GPU | 746.5 | 842.9 |
+| Peak GiB, allocated / reserved | 153.40 / 159.10 | 145.31 / 150.11 |
+
 4 GPUs, microbatch 16, 8-layer FSDP groups kept gathered, unchunked LM head, GDN CUDA
 graphs off.
+
+Run `9689421` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 ### 2B
 
