@@ -265,11 +265,15 @@ def main():
     parser.add_argument("--head-chunk-size", type=int, default=0)
     parser.add_argument("--cp", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--cp-mode", choices=("ring", "head"), default="ring")
+    parser.add_argument("--global-batch-size", type=int)
+    parser.add_argument("--optimizer-moments", choices=("gpu", "host"))
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--profile-step", type=int)
     args = parser.parse_args()
     if args.replay and args.recompute:
         parser.error("choose attention replay or block recompute")
+    if args.global_batch_size is not None and args.global_batch_size < 1:
+        parser.error("--global-batch-size must be positive")
     cfg = PretrainLMCfg()
     cfg.dataset = Path("/synthetic")
     cfg.distributed.pipeline_parallel_size = 1
@@ -296,13 +300,17 @@ def main():
         keep_gathered=args.keep_gathered,
         forward_prefetch=args.forward_prefetch,
     )
-    offload_moments = args.model == "27b" and (args.cp > 1 or args.microbatch > 1)
+    moments = args.optimizer_moments
+    if moments is None:
+        offload_moments = args.model == "27b" and (args.cp > 1 or args.microbatch > 1)
+    else:
+        offload_moments = moments == "host"
     t.optimizer = make_adamw_with_cpu_moments if offload_moments else make_adamw_optimizer
     t.scheduler = make_constant_scheduler
     t.lr = 1e-5
     t.max_steps = args.steps
     t.micro_batch_size = args.microbatch
-    t.global_batch_size = 64 if args.cp == 1 else 8
+    t.global_batch_size = args.global_batch_size or (64 if args.cp == 1 else 8)
     t.head_chunk_size = args.head_chunk_size
     t.sequence_length = 4096 if args.cp == 1 else 65536
     swiglu_offload_layers = args.swiglu_offload_layers
