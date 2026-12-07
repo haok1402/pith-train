@@ -8,7 +8,10 @@ The table shows the FP8+DM throughput speedup over BF16 on the same recipe.
 | 2B | 1.235× | 1.237× | 1.258× |
 | 4B | 1.293× | 1.275× | 1.330× |
 | 9B | 1.350× | 1.322× | 1.364× |
-| 27B | 1.391× | Pending | Pending |
+| 27B | 1.391× | 1.409× | 1.432× |
+
+FP8+DM fit in all 15 matched cases and reserved less memory in every case. Its highest
+peak reserved memory was 123.86 GiB/GPU.
 
 Each pair uses the BF16 recipe from the independently tuned study, including the same
 microbatch, sharding, recompute, vocabulary-head chunking, and context exchange.
@@ -38,7 +41,7 @@ Each memory pair shows allocated / reserved for BF16, followed by FP8+DM.
 | 2B | 22,961 → 28,411 | 92.00 / 106.74 → 84.70 / 97.71 | 0.0071 | `1699032` |
 | 4B | 9,809 → 12,507 | 105.54 / 127.97 → 97.67 / 116.03 | 0.0182 | `1690041` |
 | 9B | 6,823 → 9,020 | 116.50 / 130.33 → 106.05 / 119.67 | 0.0176 | `1690044` |
-| 27B | Pending | Pending | — | — |
+| 27B | 1,882 → 2,652 | 80.69 / 114.64 → 77.23 / 108.97 | 0.1846 | `1699027` |
 
 ## 64K head
 
@@ -48,4 +51,4 @@ Each memory pair shows allocated / reserved for BF16, followed by FP8+DM.
 | 2B | 23,350 → 29,366 | 94.63 / 107.39 → 87.05 / 101.42 | 0.0066 | `1699033` |
 | 4B | 9,991 → 13,290 | 106.53 / 128.88 → 100.79 / 120.38 | 0.0173 | `1689596` |
 | 9B | 6,950 → 9,481 | 117.49 / 130.77 → 107.71 / 123.86 | 0.0178 | `1699025` |
-| 27B | Pending | Pending | — | — |
+| 27B | 1,898 → 2,718 | 112.99 / 130.79 → 104.44 / 122.43 | 0.1784 | `1699028` |
