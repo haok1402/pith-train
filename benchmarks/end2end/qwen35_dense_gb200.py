@@ -95,15 +95,15 @@ def profiled_optimizer(cfg, optimizer_factory):
     return optimizers
 
 
-def prepare_with_cpu_swiglu(prepare_model, tokens, model):
+def prepare_with_cpu_swiglu(prepare_model, tokens, layer_count, fp8, model):
     """
-    Keep saved BF16 SwiGLU activations from the first six decoder layers in pinned host memory.
+    Keep saved BF16 SwiGLU activations from the first decoder layers in pinned host memory.
     """
     prepare_model(model)
-    layers = model.layers[:6]
+    layers = model.layers[:layer_count]
     width = layers[0].mlp.gate_proj.out_features
     elements = tokens * width
-    tensors_per_layer = 3
+    tensors_per_layer = 2 if fp8 else 3
     slots_per_slab = 15
     slot_count = len(layers) * tensors_per_layer
     slabs = {}
@@ -120,7 +120,7 @@ def prepare_with_cpu_swiglu(prepare_model, tokens, model):
 
         def save(tensor):
             nonlocal slot
-            activation = tensor.shape in ((tokens, width), (1, tokens, width))
+            activation = tensor.shape[-1:] == (width,) and tensor.numel() == elements
             if not (activation and tensor.is_cuda and tensor.dtype == torch.bfloat16):
                 return tensor.detach()
             if not tensor.is_contiguous() or slot >= first_slot + tensors_per_layer:
@@ -257,6 +257,11 @@ def main():
         help="Retain the final decoder groups covering this many layers",
     )
     parser.add_argument("--forward-prefetch", action="store_true")
+    parser.add_argument(
+        "--swiglu-offload-layers",
+        type=int,
+        help="Offload saved BF16 SwiGLU activations from this many layers",
+    )
     parser.add_argument("--head-chunk-size", type=int, default=0)
     parser.add_argument("--cp", type=int, choices=(1, 2, 4, 8), default=1)
     parser.add_argument("--cp-mode", choices=("ring", "head"), default="ring")
@@ -300,8 +305,15 @@ def main():
     t.global_batch_size = 64 if args.cp == 1 else 8
     t.head_chunk_size = args.head_chunk_size
     t.sequence_length = 4096 if args.cp == 1 else 65536
-    if args.model == "27b" and args.cp == 8 and t.cp_mode == "head" and not t.fp8:
-        t.prepare = partial(prepare_with_cpu_swiglu, t.prepare, t.sequence_length // args.cp)
+    swiglu_offload_layers = args.swiglu_offload_layers
+    if swiglu_offload_layers is None:
+        offload_swiglu = args.model == "27b" and args.cp == 8 and t.cp_mode == "head" and not t.fp8
+        swiglu_offload_layers = 6 if offload_swiglu else 0
+    if swiglu_offload_layers < 0:
+        parser.error("--swiglu-offload-layers must be nonnegative")
+    if swiglu_offload_layers:
+        tokens = t.micro_batch_size * t.sequence_length // args.cp
+        t.prepare = partial(prepare_with_cpu_swiglu, t.prepare, tokens, swiglu_offload_layers, t.fp8)
     t.benchmark = True
     if args.profile_step is not None:
         t.optimizer = partial(profiled_optimizer, optimizer_factory=t.optimizer)
