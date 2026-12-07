@@ -1,6 +1,8 @@
-# Matched-recipe dense Qwen3.5 on GB200
+# Dense Qwen3.5 on GB200 with matched training recipes
 
-FP8+Delta-Matching throughput relative to BF16 with the same training recipe in each pair.
+We measured whether FP8+Delta-Matching fits and how much training throughput it gains
+when BF16 and FP8 use one shared recipe. The study covers five dense Qwen3.5 sizes at
+4K, and at 64K with both ring and head context exchange.
 
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
@@ -10,17 +12,21 @@ FP8+Delta-Matching throughput relative to BF16 with the same training recipe in 
 | 9B | 1.371× | 1.308× | 1.348× |
 | 27B | Pending | Pending | Pending |
 
-Each pair starts from the BF16 recipe in [the tuned report](REPORT.md). GPU count, input
-sequence and global batch, microbatch size, context exchange, FSDP grouping and retention,
-LM-head chunking, optimizer placement, CUDA graph policy, and decoder checkpointing are held
-fixed within a pair. The precision switch selects the linear and attention kernels and
-the eligible weight gather dtype. All pairs use zero decoder checkpointing. The Delta-Matching revision is
-`3cdfa31f5527b6e99f6b2c1a905d215142a29536`.
+## Experimental setup
 
-Throughput is the mean of two arm medians over steps 7–12, using the BF16, FP8, FP8, BF16
-order on the same GPUs. The timed steps exclude compilation and graph capture. Memory is
-peak reserved GiB per GPU. Results from the tuned report are reused where the recipes
-already match.
+For each case we picked one BF16-feasible recipe and ran it in both precisions. GPU
+count, context exchange, batch sizes, FSDP grouping and retention, LM-head chunking,
+optimizer placement, and CUDA graph policy are shared within each pair. All runs use
+zero decoder checkpointing. The precision switch selects the FP8 linear kernels,
+FP8 weight gather for supported layers, and Delta-Matching attention. The embedding
+and LM-head projection use BF16 in both arms.
+
+Each comparison ran BF16, FP8, FP8, BF16 in sequence on the same GB200 GPUs, starting
+from the same seeded weights and synthetic training inputs. Throughput is the mean of
+two arm medians over steps 7–12. Those steps exclude compilation and graph capture.
+Peak memory is the maximum across ranks and both arms of each precision. MFU uses
+the GB200 BF16 dense peak of 2.5 PFLOP/s for both precisions. The Delta-Matching
+revision is `3cdfa31f5527b6e99f6b2c1a905d215142a29536`.
 
 ## 4K pretraining
 
@@ -33,7 +39,14 @@ graphs off.
 
 ### 2B
 
-**1.224×** · 86,317 → 105,639 tokens/s/GPU · 130.53 → 123.07 GiB reserved.
+**1.224× speedup** · Max loss gap 0.0047
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 86,317 | 105,639 |
+| MFU | 40.42% | 49.46% |
+| TFLOP/s/GPU | 1,010.4 | 1,236.6 |
+| Peak GiB, allocated / reserved | 123.98 / 130.53 | 118.63 / 123.07 |
 
 4 GPUs, microbatch 8, 12-layer FSDP groups kept gathered, unchunked LM head.
 
@@ -41,7 +54,14 @@ Run `9680459` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 ### 4B
 
-**1.320×** · 36,957 → 48,786 tokens/s/GPU · 136.93 → 139.52 GiB reserved.
+**1.320× speedup** · Max loss gap 0.0215
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 36,957 | 48,786 |
+| MFU | 38.94% | 51.40% |
+| TFLOP/s/GPU | 973.5 | 1,285.0 |
+| Peak GiB, allocated / reserved | 121.52 / 136.93 | 119.32 / 139.52 |
 
 4 GPUs, microbatch 4, 8-layer FSDP groups kept gathered, unchunked LM head.
 
@@ -49,7 +69,14 @@ Run `9689275` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 ### 9B
 
-**1.371×** · 21,641 → 29,670 tokens/s/GPU · 148.02 → 145.43 GiB reserved.
+**1.371× speedup** · Max loss gap 0.0051
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 21,641 | 29,670 |
+| MFU | 42.18% | 57.83% |
+| TFLOP/s/GPU | 1,054.5 | 1,445.7 |
+| Peak GiB, allocated / reserved | 124.27 / 148.02 | 125.20 / 145.43 |
 
 4 GPUs, microbatch 2, 8-layer FSDP groups kept gathered, unchunked LM head.
 
@@ -70,13 +97,27 @@ All runs use microbatch 1 and a global batch of 8 sequences.
 
 #### Ring exchange
 
-**1.151×** · 75,372 → 86,742 tokens/s/GPU · 104.98 → 102.23 GiB reserved.
+**1.151× speedup** · Max loss gap 0.0031
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 75,372 | 86,742 |
+| MFU | 28.52% | 32.82% |
+| TFLOP/s/GPU | 713.0 | 820.5 |
+| Peak GiB, allocated / reserved | 91.80 / 104.98 | 88.16 / 102.23 |
 
 Run `9680668` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 #### Head exchange
 
-**1.203×** · 75,465 → 90,818 tokens/s/GPU · 107.25 → 101.35 GiB reserved.
+**1.203× speedup** · Max loss gap 0.0043
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 75,465 | 90,818 |
+| MFU | 28.55% | 34.36% |
+| TFLOP/s/GPU | 713.8 | 859.1 |
+| Peak GiB, allocated / reserved | 92.54 / 107.25 | 87.98 / 101.35 |
 
 Run `9681864` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
@@ -86,13 +127,27 @@ Run `9681864` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 #### Ring exchange
 
-**1.220×** · 52,003 → 63,465 tokens/s/GPU · 112.41 → 109.22 GiB reserved.
+**1.220× speedup** · Max loss gap 0.0051
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 52,003 | 63,465 |
+| MFU | 33.77% | 41.22% |
+| TFLOP/s/GPU | 844.3 | 1,030.4 |
+| Peak GiB, allocated / reserved | 100.74 / 112.41 | 95.44 / 109.22 |
 
 Run `9680666` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 #### Head exchange
 
-**1.255×** · 53,731 → 67,447 tokens/s/GPU · 112.99 → 111.69 GiB reserved.
+**1.255× speedup** · Max loss gap 0.0073
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 53,731 | 67,447 |
+| MFU | 34.89% | 43.80% |
+| TFLOP/s/GPU | 871.1 | 1,093.5 |
+| Peak GiB, allocated / reserved | 101.48 / 112.99 | 96.34 / 111.69 |
 
 Run `9681544` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
@@ -115,13 +170,27 @@ kept gathered, forward prefetch, 4,096-token LM-head chunks.
 
 #### Ring exchange
 
-**1.308×** · 15,228 → 19,912 tokens/s/GPU · 157.99 → 143.26 GiB reserved.
+**1.308× speedup** · Max loss gap 0.0167
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 15,228 | 19,912 |
+| MFU | 37.04% | 48.43% |
+| TFLOP/s/GPU | 926.0 | 1,210.8 |
+| Peak GiB, allocated / reserved | 138.26 / 157.99 | 128.72 / 143.26 |
 
 Run `9674903` · pith-train `49d577c5e4f58f5f9ecd720dfdad78f65cb005f6`
 
 #### Head exchange
 
-**1.348×** · 15,429 → 20,805 tokens/s/GPU · 153.30 → 142.31 GiB reserved.
+**1.348× speedup** · Max loss gap 0.0208
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 15,429 | 20,805 |
+| MFU | 37.53% | 50.60% |
+| TFLOP/s/GPU | 938.2 | 1,265.0 |
+| Peak GiB, allocated / reserved | 139.25 / 153.30 | 128.72 / 142.31 |
 
 Run `9674774` · pith-train `49d577c5e4f58f5f9ecd720dfdad78f65cb005f6`
 
