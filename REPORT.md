@@ -8,7 +8,7 @@ The table below compares throughput across model sizes and contexts using FP8+DM
 | 2B | 1.276× | 1.240× | 1.257× |
 | 4B | 1.300× | 1.275× | 1.330× |
 | 9B | 1.345× | 1.322× | 1.364× |
-| 27B | 1.314× | 1.422× | 1.421× |
+| 27B | 1.421× | 1.422× | 1.421× |
 
 Both MFUs use the H200 BF16 dense peak of 0.99 PFLOP/s.
 Throughput averages the two arm medians for steps 7–12.
@@ -104,33 +104,35 @@ Slurm job `1690674` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 ### 27B
 
-**1.314× speedup** · Max loss gap 0.0330
+**1.421× speedup** · Max loss gap 0.0397
 
 | Metric | BF16 | FP8+DM |
 | --- | ---: | ---: |
-| Tokens/s/GPU | 2,549 | 3,350 |
-| MFU | 40.4% | 53.2% |
-| TFLOP/s/GPU | 400.3 | 526.2 |
-| Peak GiB, allocated / reserved | 112.60 / 124.58 | 106.17 / 118.20 |
+| Tokens/s/GPU | 2,698 | 3,833 |
+| MFU | 42.8% | 60.8% |
+| TFLOP/s/GPU | 423.8 | 602.0 |
+| Peak GiB, allocated / reserved | 114.21 / 124.95 | 118.39 / 130.46 |
 | GPUs | 2×8 | 2×8 |
 | CP degree | 1 | 1 |
-| Decoder recompute | none | none |
+| Decoder recompute | 24 blocks | 16 blocks |
 
-- **BF16 recipe** — CP1, microbatch 1, 2-layer FSDP groups, reshard decoder groups except final groups covering 24 layers, recompute none, head chunks 2,048.
-- **FP8+DM recipe** — CP1, microbatch 1, 2-layer FSDP groups, reshard decoder groups except final groups covering 24 layers, recompute none, head chunks 2,048.
+- **BF16 recipe** — CP1, microbatch 2, 2-layer FSDP groups, reshard decoder groups, recompute 24 blocks, head chunks 2,048.
+- **FP8+DM recipe** — CP1, microbatch 2, 2-layer FSDP groups, reshard decoder groups, recompute 16 blocks, head chunks 2,048.
 
-Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+Slurm job `1695539` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-- **FP8+DM profile** — Step 7 in job `1689583` recorded 20,702 → 28,977 GPU and host launches per rank. Linear GEMMs fell from 4.42 to 2.92 s, attention fell from 199 to 125 ms, and exposed FSDP fell from 474 to 239 ms. FP8 spent 352 ms in quantization and packing, 299 ms in GDN/conv, and 247 ms in the BF16 head/CE. GPU idle rose from 24 to 40 ms.
+- **FP8+DM profile** — Step 7 in job `1695540` recorded 11,178 → 15,705 GPU kernels and host launches per rank. Linear GEMMs fell from 4.44 to 2.70 s and attention fell from 199 to 125 ms. FP8 spent 291 ms in GDN/conv, 264 ms in the BF16 head/CE and 284 ms in quantization and packing. Exposed FSDP was 197 → 192 ms and GPU idle was 29 → 33 ms.
 
-#### Why the 4K speedup tapers at 27B
+#### Why the original 4K speedup tapered at 27B
 
-Linear GEMMs took 66.4% of the 9B BF16 step and 66.6% of the 27B step. The
-FP8 GEMM speedup fell from 1.67× to 1.51×. At 9B, the FP8 recipe could double
-the microbatch from two to four and halve the number of microbatches per step.
-At 27B, microbatch two exceeded H200 memory in both precisions without decoder
-recompute. The published recipes use microbatch one. FP8 also cut exposed
-FSDP time from 474 to 239 ms at 27B.
+The original 27B recipes used microbatch one and no decoder recompute. Job
+`1689582` measured 2,549 → 3,350 tok/s/GPU (1.314×), with a max loss gap of
+0.0330 and 124.58 → 118.20 GiB reserved. Linear GEMMs took 66.4% of the 9B
+BF16 step and 66.6% of the original 27B step. The FP8 GEMM speedup fell from
+1.67× to 1.51×. At 9B, FP8 doubled the microbatch from two to four. At 27B,
+microbatch two exceeded H200 memory in both precisions in the initial
+checkpoint-free fit test. FP8 cut exposed FSDP time from 474 to 239 ms in the
+original 27B recipe.
 
 With operands prepared on the same H200, the 27B MLP forward and input-gradient
 GEMMs ran 1.83–1.91× faster at 4,096 token rows. The FP32 weight gradients had
@@ -146,12 +148,21 @@ An accumulated FP32 gradient for the `17,408 × 5,120` weight has about 680 MiB
 of logical output reads and writes per call in either precision. More token
 rows amortize that traffic over more multiply-adds. The SM90 FP8 kernel also
 applies block scales to each 128-token partial product. Weight gradients took
-1.15 s per rank, or 24% of the profiled 27B FP8 step. A scale-aligned `128 × 128`
-tile cut the sampled MLP weight-gradient times by 18–19% at 4,096 rows with
-bitwise-identical outputs. That identifies an implementation opportunity on
-the same hardware that imposes the microbatch memory limit. Kernel probes
-`1695258` and `1695297` exclude quantization and distributed communication.
+1.15 s per rank, or 24% of the original profiled 27B FP8 step. A scale-aligned
+`128 × 128` tile cut the sampled MLP weight-gradient times by 18–19% at 4,096 rows
+with bitwise-identical outputs. Kernel probes `1695258` and `1695297` use prepared
+operands. The tile trial in training landed at 3,417 tok/s/GPU, within the two
+control repeats of 3,408 and 3,424 tok/s/GPU (job `1695372`).
 [SM90 weight-gradient kernel](https://github.com/haok1402/pith-train/blob/d699e4fd71e4e3b699e2637db59ddbd020d81150/pithtrain/kernels/fp8_wgrad_sm90.py#L299)
+
+In the 9B microbatch control, FP8 throughput rose from 10,816 to 14,471 tok/s/GPU
+when microbatch size increased from one to four at fixed sharding and vocabulary
+head settings (job `1695255`). At 27B, full-block recompute made microbatch two
+fit within the memory budget. The larger microbatch amortizes the FP32 gradient
+output traffic and the launches over twice as many tokens. The tested selective
+mixer replay recipe also fit microbatch two at higher memory use and lower
+throughput (job `1695254`). With the tuned microbatch-two recipes, the 27B
+profiled GEMM gain rose to 1.64× and the four-arm step speedup rose to 1.421×.
 
 ## 64K context parallelism
 
@@ -392,7 +403,7 @@ Slurm job `1689837` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 ## Fusion and quantization findings
 
-Across the 4K profiles, FP8 linear GEMM time fell by 34–44%. The vocabulary head,
+Across the 4K profiles, FP8 linear GEMM time fell by 39–44%. The vocabulary head,
 GDN, and quantization still took a substantial share of the step. At 64K, attention
 became one of the largest costs in both context exchanges. Profile the complete step
 at the target sequence length and topology since those settings change which fusion
@@ -423,6 +434,16 @@ The saving falls to the avoided read if another consumer still needs the BF16 wr
 For GDN, computing inverse RMS on the tile already loaded for quantization can save
 one value read, or **256 bytes per token per 128-channel head**. Save the inverse RMS
 for backward as before.
+
+##### Amortize FP32 weight-gradient accumulation
+
+A weight-gradient GEMM for an `N × K` weight and `T` token rows does `2TNK` FLOPs.
+An accumulating call reads and writes an FP32 `N × K` output, or `8NK` logical
+bytes. The compute per byte of output traffic is therefore `T/4`, independent of
+weight width. Larger microbatches amortize that cost and the launch over more
+tokens. Benchmark the gain against the activation memory, recompute, and sharding
+costs needed to fit them. The first write can skip reading the old gradient.
+[SM90 weight-gradient accumulation](https://github.com/haok1402/pith-train/blob/d699e4fd71e4e3b699e2637db59ddbd020d81150/pithtrain/kernels/fp8_wgrad_sm90.py#L357)
 
 ##### Consume gathered weights in GEMM-ready layouts
 
