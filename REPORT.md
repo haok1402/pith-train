@@ -123,6 +123,36 @@ Slurm job `1689582` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 - **FP8+DM profile** — Step 7 in job `1689583` recorded 20,702 → 28,977 GPU and host launches per rank. Linear GEMMs fell from 4.42 to 2.92 s, attention fell from 199 to 125 ms, and exposed FSDP fell from 474 to 239 ms. FP8 spent 352 ms in quantization and packing, 299 ms in GDN/conv, and 247 ms in the BF16 head/CE. GPU idle rose from 24 to 40 ms.
 
+#### Why the 4K speedup tapers at 27B
+
+Linear GEMMs took 66.4% of the 9B BF16 step and 66.6% of the 27B step. The
+FP8 GEMM speedup fell from 1.67× to 1.51×. At 9B, the FP8 recipe could double
+the microbatch from two to four and halve the number of microbatches per step.
+At 27B, microbatch two exceeded H200 memory in both precisions without decoder
+recompute. The published recipes use microbatch one. FP8 also cut exposed
+FSDP time from 474 to 239 ms at 27B.
+
+With operands prepared on the same H200, the 27B MLP forward and input-gradient
+GEMMs ran 1.83–1.91× faster at 4,096 token rows. The FP32 weight gradients had
+a different scaling curve. These are BF16 time divided by FP8 time for each
+weight-gradient kernel.
+
+| 27B MLP weight gradient | 4,096 token rows | 8,192 token rows | 16,384 token rows |
+| --- | ---: | ---: | ---: |
+| Up projection | 0.855× | 1.154× | 1.447× |
+| Down projection | 0.847× | 1.169× | 1.450× |
+
+An accumulated FP32 gradient for the `17,408 × 5,120` weight has about 680 MiB
+of logical output reads and writes per call in either precision. More token
+rows amortize that traffic over more multiply-adds. The SM90 FP8 kernel also
+applies block scales to each 128-token partial product. Weight gradients took
+1.15 s per rank, or 24% of the profiled 27B FP8 step. A scale-aligned `128 × 128`
+tile cut the sampled MLP weight-gradient times by 18–19% at 4,096 rows with
+bitwise-identical outputs. That identifies an implementation opportunity on
+the same hardware that imposes the microbatch memory limit. Kernel probes
+`1695258` and `1695297` exclude quantization and distributed communication.
+[SM90 weight-gradient kernel](https://github.com/haok1402/pith-train/blob/d699e4fd71e4e3b699e2637db59ddbd020d81150/pithtrain/kernels/fp8_wgrad_sm90.py#L299)
+
 ## 64K context parallelism
 
 65,536 tokens per sequence. Global batch 8.
