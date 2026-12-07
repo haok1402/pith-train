@@ -6,7 +6,7 @@ FP8+Delta-Matching throughput relative to BF16 with the same training recipe in 
 | --- | ---: | ---: | ---: |
 | 0.8B | Pending | 1.151× | 1.203× |
 | 2B | 1.224× | 1.220× | 1.255× |
-| 4B | Pending | Pending | Pending |
+| 4B | 1.320× | Pending | Pending |
 | 9B | 1.371× | 1.308× | 1.348× |
 | 27B | Pending | Pending | Pending |
 
@@ -41,7 +41,11 @@ Run `9680459` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 ### 4B
 
+**1.320×** · 36,957 → 48,786 tokens/s/GPU · 136.93 → 139.52 GiB reserved.
+
 4 GPUs, microbatch 4, 8-layer FSDP groups kept gathered, unchunked LM head.
+
+Run `9689275` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 ### 9B
 
