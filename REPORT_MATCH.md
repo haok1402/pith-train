@@ -7,7 +7,7 @@ The table shows the FP8+DM throughput speedup over BF16 on the same recipe.
 | 0.8B | 1.085× | 1.200× | 1.218× |
 | 2B | 1.235× | 1.237× | 1.258× |
 | 4B | 1.293× | 1.275× | 1.330× |
-| 9B | 1.350× | 1.322× | Pending |
+| 9B | 1.350× | 1.322× | 1.364× |
 | 27B | 1.391× | Pending | Pending |
 
 Each pair uses the BF16 recipe from the independently tuned study, including the same
@@ -47,5 +47,5 @@ Each memory pair shows allocated / reserved for BF16, followed by FP8+DM.
 | 0.8B | 32,594 → 39,686 | 69.15 / 77.86 → 63.81 / 76.36 | 0.0028 | `1690746` |
 | 2B | 23,350 → 29,366 | 94.63 / 107.39 → 87.05 / 101.42 | 0.0066 | `1699033` |
 | 4B | 9,991 → 13,290 | 106.53 / 128.88 → 100.79 / 120.38 | 0.0173 | `1689596` |
-| 9B | Pending | Pending | — | — |
+| 9B | 6,950 → 9,481 | 117.49 / 130.77 → 107.71 / 123.86 | 0.0178 | `1699025` |
 | 27B | Pending | Pending | — | — |
