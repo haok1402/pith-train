@@ -8,7 +8,7 @@ The table shows the FP8+DM throughput speedup over BF16 on the same recipe.
 | 2B | 1.235× | 1.237× | 1.258× |
 | 4B | 1.293× | 1.275× | 1.330× |
 | 9B | 1.350× | 1.322× | Pending |
-| 27B | Pending | Pending | Pending |
+| 27B | 1.391× | Pending | Pending |
 
 Each pair uses the BF16 recipe from the independently tuned study, including the same
 microbatch, sharding, recompute, vocabulary-head chunking, and context exchange.
@@ -28,7 +28,7 @@ Each memory pair shows allocated / reserved for BF16, followed by FP8+DM.
 | 2B | 41,088 → 50,744 | 59.21 / 66.54 → 55.79 / 61.15 | 0.0042 | `1699031` |
 | 4B | 18,566 → 24,009 | 112.12 / 128.60 → 104.89 / 117.81 | 0.0195 | `1699022` |
 | 9B | 10,750 → 14,517 | 111.48 / 119.60 → 106.93 / 114.34 | 0.0045 | `1699024` |
-| 27B | Pending | Pending | — | — |
+| 27B | 2,700 → 3,755 | 114.21 / 124.95 → 105.52 / 117.43 | 0.0448 | `1699026` |
 
 ## 64K ring
 
