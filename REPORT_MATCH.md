@@ -8,9 +8,9 @@ when BF16 and FP8 use one shared recipe. The study covers five dense Qwen3.5 siz
 | --- | ---: | ---: | ---: |
 | 0.8B | Pending | 1.151× | 1.203× |
 | 2B | 1.224× | 1.220× | 1.255× |
-| 4B | 1.320× | Pending | Pending |
+| 4B | 1.320× | 1.282× | Pending |
 | 9B | 1.371× | 1.308× | 1.348× |
-| 27B | Pending | Pending | Pending |
+| 27B | 1.342× | Pending | Pending |
 
 ## Experimental setup
 
@@ -84,8 +84,19 @@ Run `9673891` · pith-train `9a59cebd537d7538de45ee75b3634585d8d21a7c`
 
 ### 27B
 
+**1.342× speedup** · Max loss gap 0.0584
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 4,668 | 6,266 |
+| MFU | 29.33% | 39.36% |
+| TFLOP/s/GPU | 733.2 | 984.1 |
+| Peak GiB, allocated / reserved | 162.77 / 174.62 | 154.36 / 166.17 |
+
 8 GPUs, microbatch 2, 2-layer FSDP groups resharded after forward, 2,048-token LM-head
 chunks, host-resident AdamW moments between steps.
+
+Run `9689256` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 ## 64K context parallelism
 
@@ -157,7 +168,16 @@ Run `9681544` · pith-train `1a9d2311bc46487ac7b93fd0f39681fe0f6610b0`
 
 #### Ring exchange
 
-Pending.
+**1.282× speedup** · Max loss gap 0.0143
+
+| Metric | BF16 | FP8+DM |
+| --- | ---: | ---: |
+| Tokens/s/GPU | 21,519 | 27,596 |
+| MFU | 33.07% | 42.41% |
+| TFLOP/s/GPU | 826.8 | 1,060.2 |
+| Peak GiB, allocated / reserved | 115.78 / 143.18 | 109.78 / 132.32 |
+
+Run `9689277` · pith-train `626ec71c32c07a52d34ffd58bd8444f5ee85b9ef`
 
 #### Head exchange
 
