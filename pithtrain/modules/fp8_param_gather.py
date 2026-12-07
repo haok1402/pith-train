@@ -166,7 +166,7 @@ class FP8ParamState:
                 )
             if shards is None:
                 (gathered,) = all_gather_outputs
-                shards = gathered.reshape(1, -1, self.shape[-1])
+                shards = gathered.view(-1, self.shape[-1])[: self.shape[0]].unsqueeze(0)
         if shards is not None:
             fp8_pack_gathered_transpose(shards, self.packed, rows=self.shape[0], scales=scales)
             if scales is not None:
