@@ -313,7 +313,9 @@ def main():
         parser.error("--swiglu-offload-layers must be nonnegative")
     if swiglu_offload_layers:
         tokens = t.micro_batch_size * t.sequence_length // args.cp
-        t.prepare = partial(prepare_with_cpu_swiglu, t.prepare, tokens, swiglu_offload_layers, t.fp8)
+        t.prepare = partial(
+            prepare_with_cpu_swiglu, t.prepare, tokens, swiglu_offload_layers, t.fp8
+        )
     t.benchmark = True
     if args.profile_step is not None:
         t.optimizer = partial(profiled_optimizer, optimizer_factory=t.optimizer)
