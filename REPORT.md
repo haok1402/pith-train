@@ -8,7 +8,7 @@ FP8+DM throughput speedups over BF16 by model and context.
 | 2B | 1.224× | 1.220× | 1.255× |
 | 4B | 1.318× | 1.284× | 1.317× |
 | 9B | 1.371× | 1.308× | 1.348× |
-| 27B | 1.349× | 1.356× | 1.451× |
+| 27B | 1.367× | 1.356× | 1.451× |
 
 Both MFUs use the GB200 BF16 dense peak of 2.5 PFLOP/s.
 Throughput averages the two arm medians for steps 7–12.
@@ -16,7 +16,7 @@ Peak memory is the maximum across ranks and the two runs for each precision.
 
 ## 4K pretraining
 
-4,096 tokens per sequence. Global batch 64.
+4,096 tokens per sequence. Global batch 64 through 9B and 48 at 27B.
 
 ### 0.8B
 
@@ -116,24 +116,46 @@ Slurm job `9673891` · pith-train `9a59cebd537d7538de45ee75b3634585d8d21a7c` · 
 
 ### 27B
 
-**1.349× speedup** · Max loss gap 0.0584
+**1.367× speedup** · Max loss gap 0.0435
 
 | Metric | BF16 | FP8+DM |
 | --- | ---: | ---: |
-| Tokens/s/GPU | 5,713 | 7,707 |
-| MFU | 35.89% | 48.42% |
-| TFLOP/s/GPU | 897.3 | 1,210.5 |
-| Peak GiB, allocated / reserved | 162.77 / 174.62 | 154.32 / 172.78 |
-| GPUs | 8 | 8 |
+| Tokens/s/GPU | 5,807 | 7,938 |
+| MFU | 36.49% | 49.87% |
+| TFLOP/s/GPU | 912.2 | 1,246.7 |
+| Peak GiB, allocated / reserved | 165.94 / 180.82 | 154.67 / 176.45 |
+| GPUs | 12 | 12 |
 | CP degree | 1 | 1 |
 | Decoder recompute | none | none |
 
 - **BF16 recipe** · CP1, microbatch 2, 2-layer FSDP groups, reshard, 2,048-token head chunks.
 - **FP8+DM recipe** · CP1, microbatch 2, 4-layer FSDP groups, reshard, forward prefetch, 4,096-token head chunks.
 
-Slurm job `9676671` · pith-train `a6fb82be270945e63e2291bf48d2343b82f9396a` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
+Slurm job `9692878` · pith-train `50c31a301580ba2932826f9f9f7b5424df88d281` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
-Both recipes use fused GPU AdamW with host-resident moments between steps.
+Both recipes keep AdamW moments on GPU.
+
+#### Scaling from 8 to 12 GPUs
+
+Both comparisons use global batch 48, microbatch 2, zero decoder checkpointing, and
+the same FSDP and LM-head settings for each precision. The 8-GPU control keeps AdamW
+moments on host between steps. The 12-GPU recipe keeps them on GPU.
+
+| GPUs | BF16 tokens/s | FP8+DM tokens/s | FP8 speedup |
+| --- | ---: | ---: | ---: |
+| 8 | 43,900 | 59,123 | 1.347× |
+| 12 | 69,690 | 95,253 | 1.367× |
+
+Aggregate throughput rises **1.59× in BF16** and **1.61× in FP8+DM**. These figures
+include the change in GPU count and AdamW moment placement.
+
+Slurm job `9692384` · pith-train `da1b65cf0e564f35ab2959f5edf74fd670ced490`
+
+#### Eight-GPU profile at global batch 64
+
+The original 8-GPU comparison reached 5,713 → 7,707 tokens/s/GPU (1.349×) with
+host-resident AdamW moments between steps. Slurm job `9676671` used PithTrain
+`a6fb82be270945e63e2291bf48d2343b82f9396a`.
 
 - **FP8+DM profile** · Separate step-7 captures in jobs `9676279` and `9675961` recorded
   GEMMs falling from 3,546 to 2,081 ms/rank and attention from 202 to 98 ms.
