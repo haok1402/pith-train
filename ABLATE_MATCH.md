@@ -24,10 +24,10 @@ over ranks and logged steps.
 | Model and context | SwiGLU | GDN gate | Weight pack | All three |
 | --- | ---: | ---: | ---: | ---: |
 | 0.8B 4K | 1.000× | 1.007× | — | — |
-| 2B 4K | — | — | — | — |
-| 4B 4K | — | — | — | — |
+| 2B 4K | 1.004× | 0.999× | — | — |
+| 4B 4K | 1.006× | 0.994× | 0.990× | 1.021× |
 | 9B 4K | — | — | — | — |
-| 27B 4K | — | — | — | — |
+| 27B 4K | 1.014× | 1.003× | — | — |
 | 9B 64K ring | — | — | — | — |
 | 9B 64K head | — | — | — | — |
 
@@ -55,7 +55,13 @@ Slurm job `1702000` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · 
 
 **Weight packing and combined**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 80,770 | — | 75.46 | — |
+| Separate weight packing | 83,028 | Pending repeat | 75.46 | 0.0000 |
+| Stage all three | 85,825 | Pending repeat | 75.49 | 0.0000 |
+
+Slurm job `1702177` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 ### 2B
 
@@ -65,15 +71,23 @@ Pending.
 
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
-| Fused control | 49,493 | — | 61.15 | — |
-| Stage SwiGLU | 49,670 | Pending repeat | 61.17 | 0.0000 |
-| Stage GDN gate | 49,930 | Pending repeat | 61.15 | 0.0000 |
+| Fused control | 49,891 | — | 61.15 | — |
+| Stage SwiGLU | 49,670 | 1.004× | 61.17 | 0.0000 |
+| Stage GDN gate | 49,930 | 0.999× | 61.15 | 0.0000 |
+
+Fused control repeats differed by 1.60%.
 
 Slurm job `1702002` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 **Weight packing and combined**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 50,813 | — | 61.15 | — |
+| Separate weight packing | Pending | — | — | — |
+| Stage all three | Pending | — | — | — |
+
+Slurm job `1702194` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 ### 4B
 
@@ -83,9 +97,11 @@ Pending.
 
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
-| Fused control | 23,945 | — | 117.60 | — |
-| Stage SwiGLU | 23,837 | Pending repeat | 118.26 | 0.0000 |
-| Stage GDN gate | 24,126 | Pending repeat | 117.86 | 0.0000 |
+| Fused control | 23,977 | — | 117.81 | — |
+| Stage SwiGLU | 23,837 | 1.006× | 118.26 | 0.0000 |
+| Stage GDN gate | 24,126 | 0.994× | 117.86 | 0.0000 |
+
+Fused control repeats differed by 0.27%.
 
 Slurm job `1701962` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -93,9 +109,11 @@ Slurm job `1701962` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
-| Fused control | 23,579 | — | 117.60 | — |
-| Separate weight packing | Pending | — | — | — |
-| Stage all three | Pending | — | — | — |
+| Fused control | 23,733 | — | 117.81 | — |
+| Separate weight packing | 23,981 | 0.990× | 117.81 | 0.0000 |
+| Stage all three | 23,235 | 1.021× | 118.41 | 0.0000 |
+
+Fused control repeats differed by 1.30%.
 
 Slurm job `1702113` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -109,7 +127,7 @@ Slurm job `1702113` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 14,483 | — | 114.34 | — |
 | Stage SwiGLU | 14,348 | Pending repeat | 114.35 | 0.0000 |
-| Stage GDN gate | Pending | — | — | — |
+| Stage GDN gate | 14,461 | Pending repeat | 114.34 | 0.0000 |
 
 Slurm job `1701977` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -118,8 +136,8 @@ Slurm job `1701977` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 14,693 | — | 114.34 | — |
-| Separate weight packing | Pending | — | — | — |
-| Stage all three | Pending | — | — | — |
+| Separate weight packing | 14,582 | Pending repeat | 114.34 | 0.0000 |
+| Stage all three | 14,397 | Pending repeat | 114.35 | 0.0000 |
 
 Slurm job `1702115` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -131,9 +149,11 @@ Slurm job `1702115` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · 
 
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
-| Fused control | 3,752 | — | 117.15 | — |
-| Stage SwiGLU | 3,713 | Pending repeat | 118.57 | 0.0000 |
-| Stage GDN gate | Pending | — | — | — |
+| Fused control | 3,765 | — | 117.42 | — |
+| Stage SwiGLU | 3,713 | 1.014× | 118.57 | 0.0028 |
+| Stage GDN gate | 3,753 | 1.003× | 117.27 | 0.0028 |
+
+Fused control repeats differed by 0.69%.
 
 Slurm job `1701981` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -157,8 +177,8 @@ Ring uses the same recipe in both reports and shares a measurement.
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 8,999 | — | 119.22 | — |
-| Stage SwiGLU | Pending | — | — | — |
-| Stage GDN gate | Pending | — | — | — |
+| Stage SwiGLU | 8,970 | Pending repeat | 120.01 | 0.0024 |
+| Stage GDN gate | 9,006 | Pending repeat | 119.73 | 0.0024 |
 
 Slurm job `1702023` · pith-train `ccc5b70983d2bdf6966b61887de0f35dce05748c` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -175,8 +195,8 @@ Pending.
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 9,553 | — | 123.93 | — |
-| Stage SwiGLU | Pending | — | — | — |
-| Stage GDN gate | Pending | — | — | — |
+| Stage SwiGLU | 9,442 | Pending repeat | 123.80 | 0.0000 |
+| Stage GDN gate | 9,518 | Pending repeat | 123.89 | 0.0000 |
 
 Slurm job `1702025` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -203,8 +223,10 @@ and scales bitwise on these shapes. Ratios are staged time divided by fused time
 A separate BF16 intermediate adds one write and one read, or four bytes per
 element. SwiGLU backward stages two such gradients. For `T` token rows and
 intermediate width `I`, the forward and backward boundaries therefore add
-`4TI` and `8TI` logical bytes, respectively. If the intermediate also feeds
-another consumer, the producer may still have to write it. The GDN gate
+`4TI` and `8TI` logical bytes. At the 4B shape of 16,384 rows and width 9,216,
+that is 576 MiB forward and 1,152 MiB backward per layer per microbatch.
+If the intermediate also feeds another consumer, the producer may still
+have to write it. The GDN gate
 comparison shares the existing inverse RMS calculation. The speedups include
 effects from layout, launch count, and cache behavior. Job `1701918`.
 
