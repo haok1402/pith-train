@@ -5,7 +5,7 @@ The table shows the FP8+DM throughput speedup over BF16 on the same recipe.
 | Model | 4K | 64K ring | 64K head |
 | --- | ---: | ---: | ---: |
 | 0.8B | 1.085× | Pending | 1.218× |
-| 2B | Pending | Pending | Pending |
+| 2B | 1.235× | Pending | Pending |
 | 4B | 1.293× | 1.275× | 1.330× |
 | 9B | Pending | 1.322× | Pending |
 | 27B | Pending | Pending | Pending |
@@ -25,7 +25,7 @@ Each memory pair shows allocated / reserved for BF16, followed by FP8+DM.
 | Model | BF16 → FP8+DM tok/s/GPU | BF16 → FP8+DM peak GiB/GPU | Max loss gap | Job |
 | --- | ---: | ---: | ---: | ---: |
 | 0.8B | 76,090 → 82,534 | 77.90 / 80.21 → 73.30 / 75.46 | 0.0039 | `1699029` |
-| 2B | Pending | Pending | — | — |
+| 2B | 41,088 → 50,744 | 59.21 / 66.54 → 55.79 / 61.15 | 0.0042 | `1699031` |
 | 4B | 18,566 → 24,009 | 112.12 / 128.60 → 104.89 / 117.81 | 0.0195 | `1699022` |
 | 9B | Pending | Pending | — | — |
 | 27B | Pending | Pending | — | — |
