@@ -151,6 +151,24 @@ include the change in GPU count and AdamW moment placement.
 
 Slurm job `9692384` · pith-train `da1b65cf0e564f35ab2959f5edf74fd670ced490`
 
+#### Additional 12-GPU tuning
+
+An FP8-only pilot raised throughput from 7,780 to 7,883 tokens/s/GPU by increasing
+LM-head chunks from 4,096 to 8,192 tokens. Peak reserved memory increased from
+176.35 to 178.53 GiB/GPU. Eight-layer FSDP groups exceeded GPU memory in the same
+sweep (job `9694292`).
+
+The larger head chunk and a direct pack from uneven FP8 gather shards both fit
+with GPU-resident AdamW moments in the four-arm comparisons.
+
+| FP8 recipe | BF16 tokens/s/GPU | FP8+DM tokens/s/GPU | FP8 speedup |
+| --- | ---: | ---: | ---: |
+| 8,192-token head chunks | 5,800 | 7,898 | 1.362× |
+| 8,192-token head chunks and direct uneven-shard packing | 5,848 | 7,957 | 1.361× |
+
+The headline recipe reached the highest tuned speedup at 1.367×. The two follow-ups
+ran in jobs `9696139` and `9697062`, respectively.
+
 #### Eight-GPU profile at global batch 64
 
 The original 8-GPU comparison reached 5,713 → 7,707 tokens/s/GPU (1.349×) with

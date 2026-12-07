@@ -109,6 +109,11 @@ chunks, GPU-resident AdamW moments.
 
 Run `9694287` · pith-train `50c31a301580ba2932826f9f9f7b5424df88d281`
 
+An additional 12-GPU run with direct packing of uneven FP8 weight shards reached
+5,695 → 7,830 tokens/s/GPU (1.375×). Relative to the headline run, BF16 throughput
+fell 2.2% and FP8 throughput fell 0.8%, raising the ratio. The headline uses the
+higher FP8 throughput. Run `9697246` · experimental revision `28ac420`.
+
 The earlier 8-GPU matched comparison used global batch 64 and kept AdamW moments on
 host between steps. It reached 4,668 → 6,266 tokens/s/GPU (1.342×) in run `9689256`.
 
