@@ -10,22 +10,28 @@ in forward and backward. The weight variant separates packing and transposition
 on shapes that use direct packing, while retaining the FP8 all-gather. The
 combined variant stages all three. SwiGLU and weight packing apply across
 model families. The GDN output-gate measurement applies to models with
-Gated DeltaNet blocks.
+Gated DeltaNet blocks. The attention fusions discussed in the precision
+benchmark remain fixed in this study.
 
 Fusion speedup is fused tokens/s/GPU divided by staged tokens/s/GPU. Each
-pair of fused controls brackets two variants in the same allocation. Rates use the
-median of steps 7–12 and each arm passes the timed JIT audit. The loss gap
-compares each arm to the fused repeats at the same step.
+pair of fused controls brackets two variants in the same allocation. Rates use
+the median of steps 7–12 on the same synthetic inputs and seed, and the
+fused rate averages the two medians.
+All reported runs pass the timed JIT audit. The loss gap compares each arm to
+the fused repeats at the same step. Peak reserved memory uses the maximum
+over ranks and logged steps.
 
 | Model and context | SwiGLU | GDN gate | Weight pack | All three |
 | --- | ---: | ---: | ---: | ---: |
-| 0.8B 4K | — | — | — | — |
+| 0.8B 4K | 1.000× | 1.007× | — | — |
 | 2B 4K | — | — | — | — |
 | 4B 4K | — | — | — | — |
 | 9B 4K | — | — | — | — |
 | 27B 4K | — | — | — | — |
 | 9B 64K ring | — | — | — | — |
 | 9B 64K head | — | — | — | — |
+
+A dash in the summary indicates a pending comparison.
 
 ## 4K pretraining
 
@@ -39,9 +45,11 @@ compares each arm to the fused repeats at the same step.
 
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
-| Fused control | 85,136 | — | 75.46 | — |
-| Stage SwiGLU | 86,205 | Pending repeat | 75.48 | 0.0000 |
-| Stage GDN gate | 85,579 | Pending repeat | 75.45 | 0.0010 |
+| Fused control | 86,164 | — | 75.46 | — |
+| Stage SwiGLU | 86,205 | 1.000× | 75.48 | 0.0000 |
+| Stage GDN gate | 85,579 | 1.007× | 75.45 | 0.0010 |
+
+Fused control repeats differed by 2.39%.
 
 Slurm job `1702000` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -59,7 +67,7 @@ Pending.
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 49,493 | — | 61.15 | — |
 | Stage SwiGLU | 49,670 | Pending repeat | 61.17 | 0.0000 |
-| Stage GDN gate | Pending | — | — | — |
+| Stage GDN gate | 49,930 | Pending repeat | 61.15 | 0.0000 |
 
 Slurm job `1702002` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
@@ -77,13 +85,19 @@ Pending.
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 23,945 | — | 117.60 | — |
 | Stage SwiGLU | 23,837 | Pending repeat | 118.26 | 0.0000 |
-| Stage GDN gate | Pending | — | — | — |
+| Stage GDN gate | 24,126 | Pending repeat | 117.86 | 0.0000 |
 
 Slurm job `1701962` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 **Weight packing and combined**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 23,579 | — | 117.60 | — |
+| Separate weight packing | Pending | — | — | — |
+| Stage all three | Pending | — | — | — |
+
+Slurm job `1702113` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 ### 9B
 
@@ -94,14 +108,20 @@ Pending.
 | FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
 | --- | ---: | ---: | ---: | ---: |
 | Fused control | 14,483 | — | 114.34 | — |
-| Stage SwiGLU | Pending | — | — | — |
+| Stage SwiGLU | 14,348 | Pending repeat | 114.35 | 0.0000 |
 | Stage GDN gate | Pending | — | — | — |
 
 Slurm job `1701977` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 **Weight packing and combined**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 14,693 | — | 114.34 | — |
+| Separate weight packing | Pending | — | — | — |
+| Stage all three | Pending | — | — | — |
+
+Slurm job `1702115` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 ### 27B
 
@@ -109,7 +129,13 @@ Pending.
 
 **Activation producers**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 3,752 | — | 117.15 | — |
+| Stage SwiGLU | 3,713 | Pending repeat | 118.57 | 0.0000 |
+| Stage GDN gate | Pending | — | — | — |
+
+Slurm job `1701981` · pith-train `d699e4fd71e4e3b699e2637db59ddbd020d81150` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 **Weight packing and combined**
 
@@ -128,7 +154,13 @@ Ring uses the same recipe in both reports and shares a measurement.
 
 **Activation producers**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 8,999 | — | 119.22 | — |
+| Stage SwiGLU | Pending | — | — | — |
+| Stage GDN gate | Pending | — | — | — |
+
+Slurm job `1702023` · pith-train `ccc5b70983d2bdf6966b61887de0f35dce05748c` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 **Weight packing and combined**
 
@@ -140,7 +172,13 @@ Pending.
 
 **Activation producers**
 
-Pending.
+| FP8 path | Tok/s/GPU | Fusion speedup | Peak reserved GiB/GPU | Max loss gap |
+| --- | ---: | ---: | ---: | ---: |
+| Fused control | 9,553 | — | 123.93 | — |
+| Stage SwiGLU | Pending | — | — | — |
+| Stage GDN gate | Pending | — | — | — |
+
+Slurm job `1702025` · pith-train `788c85064dbaa35912a9092a5edf30a93671991b` · Delta-Matching `3cdfa31f5527b6e99f6b2c1a905d215142a29536`
 
 **Weight packing and combined**
 
@@ -149,27 +187,36 @@ Pending.
 ## Kernel measurements
 
 CUDA graph event timings on one H200. The fused and staged producer comparisons
-use the same operands. Staged SwiGLU and GDN outputs matched the fused FP8 codes
+use the same operands and per-rank token counts as the training recipes.
+Staged SwiGLU and GDN outputs matched the fused FP8 codes
 and scales bitwise on these shapes. Ratios are staged time divided by fused time.
 
 | Model | Token rows | SwiGLU forward / backward | GDN gate forward / backward |
 | --- | ---: | ---: | ---: |
-| 0.8B | 32,768 | 1.53× / 1.64× | 1.31× / 1.21× |
-| 2B | 16,384 | 1.51× / 1.64× | 1.27× / 1.24× |
-| 4B | 16,384 | 1.57× / 1.64× | 1.31× / 1.20× |
-| 9B | 8,192 | 1.49× / 1.63× | 1.27× / 1.22× |
-| 27B | 8,192 | 1.57× / 1.65× | 1.31× / 1.21× |
+| 0.8B 4K | 32,768 | 1.53× / 1.64× | 1.31× / 1.21× |
+| 2B 4K | 16,384 | 1.51× / 1.64× | 1.27× / 1.24× |
+| 4B 4K | 16,384 | 1.57× / 1.64× | 1.31× / 1.20× |
+| 9B 4K | 8,192 | 1.49× / 1.63× | 1.27× / 1.22× |
+| 27B 4K | 8,192 | 1.57× / 1.65× | 1.31× / 1.21× |
+| 9B 64K | 16,384 | 1.59× / 1.65× | 1.31× / 1.20× |
 
 A separate BF16 intermediate adds one write and one read, or four bytes per
-element. SwiGLU backward stages two such gradients. This explains the traffic
-the fused paths can avoid. Kernel time also depends on layout, occupancy, and
-cache behavior. Job `1701918`.
+element. SwiGLU backward stages two such gradients. For `T` token rows and
+intermediate width `I`, the forward and backward boundaries therefore add
+`4TI` and `8TI` logical bytes, respectively. If the intermediate also feeds
+another consumer, the producer may still have to write it. The GDN gate
+comparison shares the existing inverse RMS calculation. The speedups include
+effects from layout, launch count, and cache behavior. Job `1701918`.
 
 ### Weight packing
 
 The fast path reads each eligible gathered slice and emits both packed layouts.
 The staged path copies the forward layout first, then reads it again for the
-transpose. Both paths preserve the FP8 bytes and the all-gather wire format.
+transpose. For a weight with `E` one-byte elements, that adds `E` logical
+bytes to the `3E` needed for one source read and two layout writes. Both paths
+preserve the FP8 bytes and the all-gather wire format. The staged training
+variant uses separate tensor copies, so the ratio also includes differences in
+copy and transpose implementation.
 
 | Model | MLP up speedup | GDN QKV speedup |
 | --- | ---: | ---: |
@@ -182,6 +229,11 @@ transpose. Both paths preserve the FP8 bytes and the all-gather wire format.
 Fallback indicates a shard geometry that already uses separate copies in
 the existing path. Job `1702041`.
 
+The fused pack ran 3.40–4.59× faster than separate copies in a repeat.
+Using the fastest of three tiled Triton transposes for the separate path
+reduced that range to 3.10–4.01×. All outputs matched byte for byte.
+Only the packing probe uses this tiled alternative. Job `1702146`.
+
 ### Quantization, dequantization, and GEMM
 
 The MLP down-projection probe times the full activation quantizer, which emits
@@ -192,11 +244,12 @@ this per-microbatch activation measurement.
 
 | Model | Activation quantization (µs) | FP8 GEMM (µs) | BF16 GEMM (µs) |
 | --- | ---: | ---: | ---: |
-| 0.8B | 122.1 | 175.5 | 292.5 |
-| 2B | 104.9 | 293.1 | 538.9 |
-| 4B | 157.0 | 559.2 | 1065.0 |
-| 9B | 105.2 | 591.5 | 1114.9 |
-| 27B | 153.0 | 1058.5 | 2054.6 |
+| 0.8B 4K | 122.1 | 175.5 | 292.5 |
+| 2B 4K | 104.9 | 293.1 | 538.9 |
+| 4B 4K | 157.0 | 559.2 | 1065.0 |
+| 9B 4K | 105.2 | 591.5 | 1114.9 |
+| 27B 4K | 153.0 | 1058.5 | 2054.6 |
+| 9B 64K | 208.9 | 1199.0 | 2367.9 |
 
 The 0.8B FP8 GEMM was 1.67× as fast as BF16. Adding
 standalone activation quantization raised the serial total to 297.6 µs
@@ -208,16 +261,19 @@ For a fixed activation, wider outputs or reuse across projections amortize
 its preparation. These serial sums describe one down projection.
 
 A staged implementation that dequantizes explicitly also has to write BF16
-operands. The probe separates activation and weight materialization so a cached
-weight can be accounted for independently.
+operands. That adds at least three logical bytes per element at the conversion
+boundary, one FP8 byte read and two BF16 bytes written, plus scale reads. The
+GEMM then consumes the BF16 operands. The probe separates activation and
+weight materialization so a cached weight can be accounted for independently.
 
 | Model | Explicit activation dequant (µs) | Explicit weight dequant (µs) |
 | --- | ---: | ---: |
-| 0.8B | 129.5 | 5.6 |
-| 2B | 82.8 | 8.8 |
-| 4B | 123.9 | 20.1 |
-| 9B | 83.4 | 40.0 |
-| 27B | 116.9 | 68.7 |
+| 0.8B 4K | 129.5 | 5.6 |
+| 2B 4K | 82.8 | 8.8 |
+| 4B 4K | 123.9 | 20.1 |
+| 9B 4K | 83.4 | 40.0 |
+| 27B 4K | 116.9 | 68.7 |
+| 9B 64K | 164.9 | 40.2 |
 
 Job `1702040` measures these stages separately. Production native FP8 GEMMs
 apply the scales inside the operation. The explicit dequant reference measures
