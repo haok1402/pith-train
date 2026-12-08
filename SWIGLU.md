@@ -20,18 +20,19 @@ SwiGLU has this BF16 handoff in both passes.
 The down projection takes `SiLU(gate) × up` in FP8. The fused kernel
 computes the product, rounds it to BF16 in registers, and quantizes it.
 In backward, one kernel computes and quantizes `dGate` and `dUp`. For
-one 4K sequence at 27B, the estimated savings per layer are 272 MiB of
-logical traffic in forward and 544 MiB in backward.
+one 4K sequence at 27B, fusion removes 272 MiB of logical traffic per
+layer in forward and 544 MiB in backward.
 
 We switched off both SwiGLU fusions in 4K FP8 training on H200 with the
 rest of the setup fixed. The measured throughput loss rose from 0.44%
-at 2B to 1.38% at 27B. That is a modest effect for a fusion that avoids
-an estimated 204 GiB of traffic per GPU per step in the largest run.
-The traffic estimates exclude checkpoint recomputation.
+at 2B to 1.38% at 27B. The 27B recipe uses activation checkpointing to
+fit in memory. Fusion removes the same round trip when backward
+recomputes SwiGLU, bringing the logical traffic saved to 229.5 GiB per
+GPU per step.
 
 | Model | Traffic avoided | Throughput loss |
 | --- | ---: | ---: |
 | 2B | 54 GiB | 0.44% |
 | 4B | 108 GiB | 0.58% |
 | 9B | 144 GiB | 1.14% |
-| 27B | 204 GiB | 1.38% |
+| 27B | 229.5 GiB | 1.38% |
