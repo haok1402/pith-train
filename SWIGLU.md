@@ -36,3 +36,8 @@ recomputes SwiGLU. Counting those replays brings the 27B total to
 | 4B | 108 GiB | 0.58% |
 | 9B | 144 GiB | 1.14% |
 | 27B | 229.5 GiB | 1.38% |
+
+The SwiGLU results motivate evaluating similar operator fusions in the
+forward and backward diagrams. Counting intermediate reads and writes
+identifies promising candidates, and end-to-end measurements show how
+each fusion affects training throughput.
