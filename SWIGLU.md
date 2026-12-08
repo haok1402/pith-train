@@ -4,10 +4,9 @@ Take the handoff between SwiGLU and the MLP’s down projection. For one 4K
 sequence at 27B, the SwiGLU product would occupy 136 MiB in BF16. The fused
 kernel writes FP8 directly, avoiding a theoretical **272 MiB** of reads and
 writes per layer. Backward avoids two gradient round trips of the same size,
-saving another **544 MiB** per layer.
-
-These savings can compound with activation checkpointing. When backward
-recomputes the forward pass, the same fusion avoids the intermediate again.
+saving another **544 MiB** per layer. These savings can compound with
+activation checkpointing. When backward recomputes the forward pass, the
+same fusion avoids the intermediate again.
 
 How much training time does that save? We turned off SwiGLU fusion in 4K
 FP8 pretraining on H200 and kept the rest of the setup fixed.
