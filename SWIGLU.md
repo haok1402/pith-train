@@ -9,11 +9,12 @@ activation checkpointing. When backward recomputes the forward pass, the
 same fusion avoids the intermediate again.
 
 How much does that matter for training? On H200 at 4K, turning off SwiGLU
-fusion reduced end-to-end FP8 throughput by **0.6–1.4%** across the three
-models with the rest of the training setup held fixed.
+fusion reduced end-to-end FP8 throughput with the rest of the setup held
+fixed. Traffic estimates count logical reads and writes avoided by fusion
+per GPU per step, before checkpoint replay.
 
-| Model | Traffic avoided per GPU per step, before replay | Fused → staged tokens/s/GPU | FP8 throughput change |
-| --- | ---: | ---: | ---: |
-| 4B | 108 GiB | 23,977 → 23,837 | −0.58% |
-| 9B | 144 GiB | 14,514 → 14,348 | −1.14% |
-| 27B | 204 GiB | 3,765 → 3,713 | −1.38% |
+| Model | Traffic avoided | Throughput loss |
+| --- | ---: | ---: |
+| 4B | 108 GiB | 0.58% |
+| 9B | 144 GiB | 1.14% |
+| 27B | 204 GiB | 1.38% |
