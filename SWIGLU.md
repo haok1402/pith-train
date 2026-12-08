@@ -1,19 +1,13 @@
 ## How Kernel Fusion Reduces Quantization Overhead
 
-Take the handoff between SwiGLU and the MLP’s down projection. At 27B,
-SwiGLU produces 17,408 features per token. Two 4,096-token sequences per
-GPU per microbatch give a 272 MiB BF16 tensor. Writing it out and reading
-it back for FP8 quantization moves **544 MiB** per layer. The fused kernel
-rounds the SwiGLU product to BF16 in registers and writes the scaled FP8
-layouts directly.
+Take the handoff between SwiGLU and the MLP’s down projection. For one 4K
+sequence at 27B, the SwiGLU product would occupy 136 MiB in BF16. The fused
+kernel writes FP8 directly, avoiding a theoretical **272 MiB** of reads and
+writes per layer. Backward avoids two gradient round trips of the same size,
+saving another **544 MiB** per layer.
 
-Backward produces two gradients of the same size, one for each input to
-SwiGLU. Fusing their quantization avoids another **1,088 MiB** of reads and
-writes per layer at this shape. Checkpointing reruns the forward kernel, so
-fusion saves traffic again. The 24 checkpointed blocks at 27B bring the
-estimated saving from 204 to **229.5 GiB per GPU per step**. These counts
-describe tensor reads and writes. Cache reuse and overlap affect how much
-of that saving reaches the full step.
+These savings can compound with activation checkpointing. When backward
+recomputes the forward pass, the same fusion avoids the intermediate again.
 
 How much training time does that save? We turned off SwiGLU fusion in 4K
 FP8 pretraining on H200 and kept the rest of the setup fixed.
