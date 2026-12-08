@@ -1,26 +1,18 @@
 ## How Kernel Fusion Reduces Quantization Overhead
 
-When one kernel writes a BF16 tensor and the next reads it to quantize
-it, the handoff moves four bytes per element. A fused producer can avoid
-that round trip while preserving BF16 rounding and emitting the same
-scaled FP8 layouts. For one 4K sequence at 27B, the forward and backward
-diagrams show these opportunities.
+When one kernel writes a BF16 tensor and the next reads it, the handoff
+moves four bytes per element. A fusion can avoid that round trip while
+preserving BF16 rounding and producing the same outputs. Consider one
+operator in each diagram for a single 4K sequence at 27B.
 
 - In forward, post-mixer RMSNorm produces the 4,096 × 5,120 input to
   the gate–up projection. Quantizing it inside RMSNorm could avoid 80 MiB
   of logical traffic per block. The skip connection still uses the BF16
   residual.
-- The attention output gate produces 4,096 × 6,144 BF16 values in
-  forward. Fusing the sigmoid, multiply, and quantization could avoid
-  96 MiB of logical traffic per full-attention block.
 - In backward, the down-projection GEMM produces a 4,096 × 17,408 BF16
   gradient, `dHidden`. Passing it directly into the SwiGLU backward
   calculation after rounding on-chip could avoid 272 MiB of logical
   traffic per block.
-
-The same four-byte cost applies if a dequantizer writes a BF16 operand
-for a GEMM to read. The native FP8 GEMMs in the diagram already apply
-the scales inside the multiply.
 
 ## A closer look at SwiGLU
 
