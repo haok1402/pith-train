@@ -34,6 +34,3 @@ recomputes SwiGLU. Counting those replays brings the 27B total to
 | 4B | 108 GiB | 0.58% |
 | 9B | 144 GiB | 1.14% |
 | 27B | 229.5 GiB | 1.38% |
-
-Fuse quantization into the producer when its BF16 output is used only
-for conversion, preserving the original rounding and scales.
