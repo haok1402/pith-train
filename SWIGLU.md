@@ -1,4 +1,4 @@
-## How Kernel Fusion Reduces Quantization Overhead
+## Fusion to Reduce Quantization Overhead
 
 When one kernel produces a BF16 activation and the next quantizes it to
 FP8, the write and reread move four bytes per element. Fusing the
