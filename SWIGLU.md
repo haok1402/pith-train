@@ -23,10 +23,11 @@ In backward, one kernel computes and quantizes `dGate` and `dUp`. For
 one 4K sequence at 27B, the estimated savings per layer are 272 MiB of
 logical traffic in forward and 544 MiB in backward.
 
-We measured the throughput loss from switching off both SwiGLU fusions
-in 4K FP8 training on H200 with the rest of the setup fixed. The traffic
-savings are estimates per GPU per step and exclude checkpoint
-recomputation at 27B.
+We switched off both SwiGLU fusions in 4K FP8 training on H200 with the
+rest of the setup fixed. The measured throughput loss rose from 0.44%
+at 2B to 1.38% at 27B. That is a modest effect for a fusion that avoids
+an estimated 204 GiB of traffic per GPU per step in the largest run.
+The traffic estimates exclude checkpoint recomputation.
 
 | Model | Traffic avoided | Throughput loss |
 | --- | ---: | ---: |
