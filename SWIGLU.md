@@ -12,9 +12,8 @@ tokens and MLP width `I`, fusion avoids `4TI` bytes in forward and `8TI`
 in backward. These are logical reads and writes. Cache reuse and overlap
 determine how much of that traffic translates into step time.
 
-We measured the cost of staging the BF16 intermediates in both passes
-in 4K Qwen3.5 pretraining on H200. Both arms used FP8, `torch.compile`,
-and the same BF16-matched settings for each model.
+To measure the cost, we turned off the fusion in 4K FP8 pretraining on H200
+and kept the rest of the training setup fixed.
 
 | Model | Logical traffic avoided per GPU per step | Fused → staged tokens/s/GPU | FP8 throughput change |
 | --- | ---: | ---: | ---: |
