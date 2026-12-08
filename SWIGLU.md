@@ -9,10 +9,11 @@ operator in each diagram for a single 4K sequence at 27B.
   the gate–up projection. Quantizing it inside RMSNorm could avoid 80 MiB
   of logical traffic per block. The skip connection still uses the BF16
   residual.
-- In backward, the down-projection GEMM produces a 4,096 × 17,408 BF16
-  gradient, `dHidden`. Passing it directly into the SwiGLU backward
-  calculation after rounding on-chip could avoid 272 MiB of logical
-  traffic per block.
+- In backward, the attention output gate produces a 4,096 × 6,144 BF16
+  gradient, `dO`, for the attention quantizer. Fusing its computation
+  with quantization could avoid 96 MiB of logical traffic per
+  full-attention block. The separate gradient for the gate still feeds
+  the query projection backward.
 
 ## A closer look at SwiGLU
 
