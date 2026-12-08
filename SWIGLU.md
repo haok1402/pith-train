@@ -13,26 +13,31 @@ operator in each diagram for a single 4K sequence at 27B.
   with quantization could avoid 96 MiB of logical traffic per
   full-attention block.
 
+SwiGLU has the same BF16 write-and-read pattern in both passes, so we
+used it to measure the effect of eliminating those transfers on training
+throughput.
+
 ## A closer look at SwiGLU
 
-The forward diagram draws SwiGLU and its quantizer as separate steps. The
-fused path combines them before the MLP’s down projection. For one 4K
-sequence at 27B, the SwiGLU product would occupy 136 MiB in BF16. The fused
-kernel writes FP8 directly, avoiding a theoretical 272 MiB of reads and
-writes per layer. In backward, the measured fusion combines the SwiGLU
-derivative with quantization of `dGate` and `dUp`, avoiding two gradient
-round trips and saving another 544 MiB per layer.
+SwiGLU applies SiLU to the gate activation and multiplies it by the up
+activation. The down projection takes that product in FP8. The fused
+kernel computes the product, rounds it to BF16 in registers, and quantizes
+it before writing it out. For one 4K sequence at 27B, this avoids a
+theoretical 272 MiB of reads and writes per layer. In backward, one kernel
+computes and quantizes `dGate` and `dUp`, avoiding another 544 MiB per layer.
 
-In an isolated 27B-shaped probe with 8,192 tokens on one H200, fusion cut
-forward time from **348 to 221 µs** and backward time from **633 to 384 µs**.
-For the full training step, we switched off both SwiGLU fusions together
-in 4K FP8 training on H200 and kept the rest of the setup fixed. Traffic
-estimates count logical reads and writes avoided per GPU per step,
-excluding the extra savings when checkpointing reruns SwiGLU during
-backward at 27B.
+We timed the forward and backward SwiGLU kernels separately at each
+model’s 4K training shape on H200. Across the four models, fusion cut
+SwiGLU forward time by 33–36% and backward time by about 39%. For the
+full training step, we switched off both fusions together and kept the
+rest of the FP8 setup fixed. At 2B, the measured loss was smaller than the
+spread between fused repeats. Traffic estimates count logical reads and
+writes avoided per GPU per step, excluding the extra savings when
+checkpointing reruns SwiGLU during backward at 27B.
 
 | Model | Traffic avoided | Throughput loss |
 | --- | ---: | ---: |
+| 2B | 54 GiB | 0.44% |
 | 4B | 108 GiB | 0.58% |
 | 9B | 144 GiB | 1.14% |
 | 27B | 204 GiB | 1.38% |
