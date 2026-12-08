@@ -22,8 +22,7 @@ and the same BF16-matched settings for each model.
 | 9B | 144 GiB | 14,514 → 14,348 | −1.14% |
 | 27B | 204 GiB | 3,765 → 3,713 | −1.38% |
 
-The table excludes checkpoint replay. Replaying SwiGLU once per microbatch
-in each of the 24 checkpointed 27B blocks adds an estimated 25.5 GiB of
-avoided traffic per GPU per step. The measured 61 ms step penalty from
-staging includes checkpointing in both arms and corresponds to an estimated
-1.9 percentage points of the 39.1% FP8 gain over BF16.
+Checkpointing reruns SwiGLU during backward, so the same fusion saves
+traffic again. At 27B, replaying 24 blocks brings the estimated saving
+from 204 to **229.5 GiB per GPU per step**. The measured 61 ms step penalty
+from staging already includes checkpoint replay.
