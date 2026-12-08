@@ -26,14 +26,11 @@ it before writing it out. For one 4K sequence at 27B, this avoids a
 theoretical 272 MiB of reads and writes per layer. In backward, one kernel
 computes and quantizes `dGate` and `dUp`, avoiding another 544 MiB per layer.
 
-We timed the forward and backward SwiGLU kernels separately at each
-model’s 4K training shape on H200. Across the four models, fusion cut
-SwiGLU forward time by 33–36% and backward time by about 39%. For the
-full training step, we switched off both fusions together and kept the
-rest of the FP8 setup fixed. At 2B, the measured loss was smaller than the
-spread between fused repeats. Traffic estimates count logical reads and
-writes avoided per GPU per step, excluding the extra savings when
-checkpointing reruns SwiGLU during backward at 27B.
+To measure the end-to-end effect, we switched off both SwiGLU fusions
+together in 4K FP8 training on H200 and kept the rest of the setup fixed.
+Traffic estimates count logical reads and writes avoided per GPU per step,
+excluding the extra savings when checkpointing reruns SwiGLU during
+backward at 27B.
 
 | Model | Traffic avoided | Throughput loss |
 | --- | ---: | ---: |
