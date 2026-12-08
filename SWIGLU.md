@@ -1,21 +1,25 @@
 ## How Kernel Fusion Reduces Quantization Overhead
 
-In the forward diagram, **Post-mixer RMSNorm** writes a BF16 activation
-that **Quantize MLP input** reads once to prepare the gate–up input.
-For a 4K sequence at 27B, the write and read cost
-4,096 × 5,120 × 4 bytes, or **80 MiB** of logical traffic per layer. A
-fusion could save that traffic by rounding to BF16 in registers and
-emitting the same FP8 layouts and scales for forward and backward. The
-skip connection still uses the BF16 residual.
+When one kernel writes a BF16 tensor and the next reads it to quantize
+it, the handoff moves four bytes per element. A fused producer can avoid
+that round trip while preserving BF16 rounding and emitting the same
+scaled FP8 layouts. Consider two handoffs in the forward diagram for one
+4K sequence at 27B.
 
-**Block scales in GEMM**, shown in the backward diagram, is already part
-of the FP8 path. Expanding an FP8 operand in a separate kernel would add a
-BF16 write and read, four logical bytes per element, on top of reading the
-FP8 codes and scales. The GEMM applies the scales internally. It still
-writes its result in the required precision, such as BF16 in forward.
-Both SwiGLU benchmark arms use the same GEMMs.
+- **Post-mixer RMSNorm → quantize MLP input.** The normalized gate–up
+  input has 4,096 × 5,120 elements. Quantizing it inside RMSNorm could
+  avoid **80 MiB** of logical traffic per block. The skip connection
+  still uses the BF16 residual.
+- **Attention output gate → quantize the output projection’s input.**
+  The gate produces 4,096 × 6,144 BF16 values. Fusing the sigmoid,
+  multiply, and quantization could avoid **96 MiB** of logical traffic
+  per full-attention block.
 
-### A closer look at SwiGLU
+The same four-byte cost applies if a dequantizer writes a BF16 operand
+for a GEMM to read. The native FP8 GEMMs in the diagram already apply
+the scales inside the multiply.
+
+## A closer look at SwiGLU
 
 The forward diagram draws SwiGLU and its quantizer as separate steps. The
 fused path combines them before the MLP’s down projection. For one 4K
