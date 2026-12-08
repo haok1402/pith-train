@@ -25,10 +25,10 @@ layer in forward and 544 MiB in backward.
 
 We switched off both SwiGLU fusions in 4K FP8 training on H200 with the
 rest of the setup fixed. The measured throughput loss rose from 0.44%
-at 2B to 1.38% at 27B. The 27B recipe uses activation checkpointing to
-fit in memory. Fusion removes the same round trip when backward
-recomputes SwiGLU, bringing the logical traffic saved to 229.5 GiB per
-GPU per step.
+at 2B to 1.38% at 27B. Activation checkpointing compounds the savings
+because fusion removes the same BF16 round trip whenever backward
+recomputes SwiGLU. Counting those replays brings the 27B total to
+229.5 GiB of logical traffic saved per GPU per step.
 
 | Model | Traffic avoided | Throughput loss |
 | --- | ---: | ---: |
