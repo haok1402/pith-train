@@ -2,8 +2,8 @@
 
 When one kernel writes a BF16 tensor and the next reads it, the handoff
 moves four bytes per element. A fusion can avoid that round trip while
-preserving BF16 rounding and producing the same outputs. Consider one
-operator in each diagram for a single 4K sequence at 27B.
+preserving BF16 rounding and producing the same outputs. Both examples
+below use one 4K sequence at 27B.
 
 - In forward, post-mixer RMSNorm produces the 4,096 × 5,120 input to
   the gate–up projection. Quantizing it inside RMSNorm could avoid 80 MiB
@@ -13,24 +13,19 @@ operator in each diagram for a single 4K sequence at 27B.
   with quantization could avoid 96 MiB of logical traffic per
   full-attention block.
 
-SwiGLU has the same BF16 write-and-read pattern in both passes, so we
-used it to measure the effect of eliminating those transfers on training
-throughput.
+SwiGLU has this BF16 handoff in both passes.
 
 ## A closer look at SwiGLU
 
-SwiGLU applies SiLU to the gate activation and multiplies it by the up
-activation. The down projection takes that product in FP8. The fused
-kernel computes the product, rounds it to BF16 in registers, and quantizes
-it before writing it out. For one 4K sequence at 27B, this avoids a
-theoretical 272 MiB of reads and writes per layer. In backward, one kernel
-computes and quantizes `dGate` and `dUp`, avoiding another 544 MiB per layer.
+The down projection takes `SiLU(gate) × up` in FP8. The fused kernel
+computes the product, rounds it to BF16 in registers, and quantizes it.
+In backward, one kernel computes and quantizes `dGate` and `dUp`. For
+one 4K sequence at 27B, the estimated savings per layer are 272 MiB of
+logical traffic in forward and 544 MiB in backward.
 
-To measure the end-to-end effect, we switched off both SwiGLU fusions
-together in 4K FP8 training on H200 and kept the rest of the setup fixed.
-Traffic estimates count logical reads and writes avoided per GPU per step,
-excluding the extra savings when checkpointing reruns SwiGLU during
-backward at 27B.
+In 4K FP8 training on H200, we switched off both SwiGLU fusions together
+and kept the rest of the setup fixed. The table estimates traffic saved
+per GPU per step, excluding checkpoint recomputation at 27B.
 
 | Model | Traffic avoided | Throughput loss |
 | --- | ---: | ---: |
